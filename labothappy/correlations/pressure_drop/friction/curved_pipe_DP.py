@@ -10,10 +10,10 @@ EVAP / COND : the pipe two-phase correlations of pipe_DP ('Friedel', 'MSH', 'Cho
        curved_pipe_condensing_DP).
 """
 import warnings
-from labothappy.correlations.pressure_drop.curved_pipe_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.curved_pipe_DP_correlation_bank import (
     curved_pipe_ito_SP_DP, curved_pipe_sigalotti_SP_DP, curved_pipe_cioncolini_boiling_DP, curved_pipe_ruffell_boiling_DP,
     curved_pipe_fsadni_condensing_DP, D_over_2R)
-from labothappy.correlations.pressure_drop.pipe_DP import pipe_DP
+from labothappy.correlations.pressure_drop.friction.pipe_DP import pipe_DP
 from labothappy.correlations.convection.correlation_warnings import ValidityRangeWarning
 
 _CURVED = {

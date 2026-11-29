@@ -54,8 +54,9 @@ from labothappy.toolbox.heat_exchangers.hex_MB_charge_sensitive.hex_geometry imp
 
 from labothappy.correlations.convection.heat_transfer_coefficient_dispatch import (
     heat_transfer_coefficient, choose_htc_correlation, htc_correlation_parameters)
-from labothappy.correlations.pressure_drop.pressure_drop_dispatch import (
-    pressure_drop, port_pressure_drop, choose_dp_correlation, dp_correlation_parameters)
+from labothappy.correlations.pressure_drop.friction.pressure_drop_dispatch import (
+    pressure_drop, choose_dp_correlation, dp_correlation_parameters)
+from labothappy.correlations.pressure_drop.local_losses.ports import port_pressure_drop
 from labothappy.correlations.properties.thermal_conductivity import conducticity_R1233zd
 
 # Bounds used by the external pinch analysis (kept from the original model)

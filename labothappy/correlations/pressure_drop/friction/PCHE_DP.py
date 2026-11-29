@@ -26,17 +26,17 @@ Returns the frictional pressure drop [Pa] over the full channel length geom['L']
 (Replaces the former content of this file, an unused copy of pipe_DP.py; PCHE was routed to pipe_DP.)
 """
 
-from labothappy.correlations.pressure_drop.PCHE_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.PCHE_DP_correlation_bank import (
     PCHE_lee_jiang_zigzag_SP_DP)
-from labothappy.correlations.pressure_drop.PCHE_DP_correlation_bank import PCHE_ngo_zigzag_SP_DP
-from labothappy.correlations.pressure_drop.PCHE_DP_correlation_bank import PCHE_ngo_S_fin_SP_DP
-from labothappy.correlations.pressure_drop.PCHE_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.PCHE_DP_correlation_bank import PCHE_ngo_zigzag_SP_DP
+from labothappy.correlations.pressure_drop.friction.PCHE_DP_correlation_bank import PCHE_ngo_S_fin_SP_DP
+from labothappy.correlations.pressure_drop.friction.PCHE_DP_correlation_bank import (
     PCHE_kim_no_2012_zigzag_SP_DP, PCHE_kim_no_2011_zigzag_SP_DP, PCHE_liu_straight_SP_DP,
     PCHE_meshram_zigzag_SP_DP)
-from labothappy.correlations.pressure_drop.PCHE_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.PCHE_DP_correlation_bank import (
     PCHE_katz_zigzag_SP_DP, PCHE_kim_sg_zigzag_SP_DP, PCHE_baik_zigzag_SP_DP,
     PCHE_saeed_zigzag_SP_DP, PCHE_chen_zigzag_SP_DP, PCHE_bae_two_phase_DP)
-from labothappy.correlations.pressure_drop.pipe_DP import pipe_DP
+from labothappy.correlations.pressure_drop.friction.pipe_DP import pipe_DP
 
 _PCHE_SP_DP = {
     'Lee_Jiang': PCHE_lee_jiang_zigzag_SP_DP,

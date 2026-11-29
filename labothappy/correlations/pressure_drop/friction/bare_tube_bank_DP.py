@@ -10,7 +10,7 @@ the old convection/tube_bank_htc.py).
 
 Geometry and conditions: see bare_tube_bank_DP_correlation_bank (TFHE geometry names).
 """
-from labothappy.correlations.pressure_drop.bare_tube_bank_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.bare_tube_bank_DP_correlation_bank import (
     tube_bank_zukauskas_SP_DP, tube_bank_ishihara_two_phase_DP)
 
 _TUBE_BANK_SP_DP = {

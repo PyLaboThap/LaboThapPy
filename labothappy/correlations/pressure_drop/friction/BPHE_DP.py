@@ -1,12 +1,10 @@
 import numpy as np
-import warnings
 
 #%% SINGLE PHASE : FRICTION DP
 
-from labothappy.correlations.pressure_drop.BPHE_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.BPHE_DP_correlation_bank import (
     chevron_deg, BPHE_sinnott_SP_DP, BPHE_martin_SP_DP, BPHE_kumar_SP_DP,
     BPHE_thonon_SP_DP, BPHE_muley_manglik_SP_DP)
-from labothappy.correlations.convection.correlation_warnings import AssumedParameterWarning
 
 _BPHE_SP_DP = {
     'Sinnott': BPHE_sinnott_SP_DP,
@@ -58,9 +56,9 @@ def BPHE_SP_DP(AS, geom, cond, choice=None):
 
 #%% TWO-PHASE : BOILING
 
-from labothappy.correlations.pressure_drop.BPHE_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.BPHE_DP_correlation_bank import (
     BPHE_lockhart_martinelli_DP, BPHE_amalfi_boiling_DP)
-from labothappy.correlations.pressure_drop.BPHE_DP_correlation_bank import BPHE_hsieh_lin_boiling_DP
+from labothappy.correlations.pressure_drop.friction.BPHE_DP_correlation_bank import BPHE_hsieh_lin_boiling_DP
 
 _BPHE_EVAP_DP = {
     'Lockhart_Martinelli': BPHE_lockhart_martinelli_DP,
@@ -94,8 +92,8 @@ def BPHE_boiling_DP(AS, geom, cond, choice=None):
 
 #%% TWO-PHASE : CONDENSING
 
-from labothappy.correlations.pressure_drop.BPHE_DP_correlation_bank import BPHE_han_condensing_DP
-from labothappy.correlations.pressure_drop.BPHE_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.BPHE_DP_correlation_bank import BPHE_han_condensing_DP
+from labothappy.correlations.pressure_drop.friction.BPHE_DP_correlation_bank import (
     BPHE_kuo_condensing_DP, BPHE_yan_lio_lin_condensing_DP)
 
 _BPHE_COND_DP = {
@@ -133,29 +131,6 @@ def BPHE_condensing_DP(AS, geom, cond, choice=None):
 
 #%% PORT DP
 
-def BPHE_port_DP(geom, cond):
-    """
-    Port / manifold pressure loss of ONE side of a plate heat exchanger [Pa],
-    for the whole exchanger (inlet + outlet ports together, not per cell).
-
-        dP_port = 1.3 * G_port^2 / (2 rho) * n_passes      (Kumar 1984, as used by Sinnott)
-
-    G_port : cond['G_port'] if given, else m_dot / (pi D_port^2 / 4) with
-             geom['D_port'] [m] (port diameter) and cond['m_dot'] (side flow).
-    rho    : cond['D'], evaluated by the caller (inlet state is a good choice).
-    Without port information the loss is NOT estimated: a warning is raised
-    and 0 is returned.
-    """
-    if 'G_port' in cond:
-        G_port = cond['G_port']
-    elif 'D_port' in geom:
-        G_port = cond['m_dot'] / (np.pi * geom['D_port']**2 / 4)
-    else:
-        warnings.warn("BPHE_port_DP: no port size ('D_port' or 'G_port'): port loss set to 0.",
-                      AssumedParameterWarning)
-        return 0.0
-    return 1.3 * G_port**2 / (2 * cond['D']) * geom.get('n_passes', 1)
-
 #%% GLOBAL DISPATCHER
 
 _STATE_DISPATCH_DP = {
@@ -166,7 +141,7 @@ _STATE_DISPATCH_DP = {
 
 def BPHE_DP(AS, geom, cond, flow_state, choices=None):
     """Perte de charge par frottement d'un côté d'un échangeur à plaques brasées [Pa],
-    sur toute la longueur d'écoulement (les pertes aux ports sont à part : BPHE_port_DP).
+    sur toute la longueur d'écoulement (les pertes aux ports sont à part : local_losses/ports.py, BPHE_port_DP).
     flow_state : 'SP', 'EVAP' ou 'COND'
     choices    : dict {'SP': nom, 'EVAP': nom, 'COND': nom}.
                  None, vide, 'auto' (ou valeur vide / 'auto' pour un état) = sélection automatique."""

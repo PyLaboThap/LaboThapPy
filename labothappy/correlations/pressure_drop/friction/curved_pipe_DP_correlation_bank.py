@@ -20,7 +20,7 @@ literature, not from your previous spiral_ducts_DP.py: compare them with it befo
 import warnings
 import numpy as np
 
-from labothappy.correlations.pressure_drop.pipe_DP_correlation_bank import friction_factor_churchill
+from labothappy.correlations.pressure_drop.friction.pipe_DP_correlation_bank import friction_factor_churchill
 from labothappy.correlations.convection.curved_pipe_HTC_correlation_bank import _D, _R_curv, _L, _need_cond
 from labothappy.correlations.convection.correlation_warnings import (
     ValidityRangeWarning, FluidWarning)

@@ -13,7 +13,7 @@ import numpy as np
 import CoolProp.CoolProp as CP
 from CoolProp.CoolProp import PropsSI
 
-from labothappy.correlations.pressure_drop.dp_corr_distributor import compute_dp
+from labothappy.correlations.pressure_drop.friction.pipe_DP import pipe_DP
 from labothappy.correlations.properties.two_phase import compute_two_phase_density
 from labothappy.correlations.void_fraction.void_fraction import compute_void_fraction, VOID_FRACTION_MODELS
 
@@ -82,8 +82,11 @@ class TankSpliter(BaseComponent):
                          velocity change (rho/2 (v_ex^2 - v_su^2)) is added. Default False.
         void_fraction_model (str): 'Zivi' (default), 'Homogeneous' or any model of VOID_FRACTION_MODELS
                                    that does not need the mass flux (not in NEEDS_FLOW).
-        dp_corr (dict): Pressure-drop correlation names (keys of DP_CORRELATIONS in
-                        dp_corr_distributor) for the inlet body, per regime.
+        dp_corr (dict): Pressure-drop correlation names of the pipe dispatcher (pipe_DP) for the
+                        inlet body and the outlet tubes, per regime. Single phase: 'Churchill',
+                        'Swamee_Jain', 'Haaland', 'Konakov', 'Petukhov', 'Cheng_CO2'; two phase:
+                        'MSH', 'Friedel', 'Lockhart_Martinelli', 'Homogeneous', 'Chisholm',
+                        'Gronnerud', 'Choi'; None or 'auto' = automatic choice of pipe_DP.
                         Default {'single-phase': 'Churchill', 'two-phase': 'MSH'}.
 
     **Inputs**:
@@ -324,14 +327,25 @@ class TankSpliter(BaseComponent):
 
         "Friction correlation: same for inlet body and outlet tubes (properties at inlet conditions)"
         corr = dp_corr['two-phase' if st['two_phase'] else 'single-phase']
+        # Flow state of the pipe dispatcher: adiabatic two-phase flow uses the two-phase friction
+        # models ('EVAP' and 'COND' give the same frictional pressure drop)
+        state = 'EVAP' if st['two_phase'] else 'SP'
+        # Conditions of the pipe correlations (bulk properties at inlet conditions)
+        cond_base = {'p': p, 'rho': rho, 'mu': mu}
+        if st['two_phase']:
+            cond_base['x'] = st['x']
+        # The two-phase correlations move the AbstractState (saturation properties): the state of
+        # the inlet connector is restored after the pressure drop calculations
+        AS = self.su.AS
+        p_AS, h_AS = AS.p(), AS.hmass()
 
-        "1) Inlet body: friction (correlation from dp_corr_distributor)"
+        "1) Inlet body: friction (pipe dispatcher pipe_DP)"
         Re_su = rho * v_su * D_su / mu      # Only reported in DP_detail
-        geom_su = {'A_flow': A_su,          # Flow section of the inlet body [m^2]
-                   'D_h': D_su,             # Hydraulic diameter [m]
-                   'roughness': eps,        # Absolute roughness [m]
-                   'chevron_angle': None}   # Not a plate: plate-only correlations raise an error
-        dp_su = compute_dp(self.su.AS, m_dot, geom_su, L_su, corr, void_fraction_model)
+        geom_su = {'D_t_i': D_su,           # Inner diameter [m]
+                   'L': L_su,               # Length [m]
+                   'K': eps}                # Absolute roughness [m]
+        cond_su = dict(cond_base, G=m_dot / A_su)    # Mass flux in the inlet body [kg/m2/s]
+        dp_su = pipe_DP(AS, geom_su, cond_su, state, {state: corr})
 
         "2) Transition: local loss (contraction/expansion) + optional extra coefficient"
         # Pressure drop due to the transition is computed based on the area ratio and the included angle.
@@ -344,15 +358,16 @@ class TankSpliter(BaseComponent):
         v_ref = v_ex if basis == 'outlet' else np.full_like(v_ex, v_su)     # np.full_like to broadcast to the same shape as v_ex
         dp_trans = K * rho * v_ref**2 / 2 + K_extra * rho * v_ex**2 / 2
 
-        "3) Outlet tubes: friction (correlation from dp_corr_distributor, one tube per outlet)"
+        "3) Outlet tubes: friction (pipe dispatcher pipe_DP, one tube per outlet)"
         Re_ex = rho * v_ex * D_ex / mu      # Only reported in DP_detail
         dp_ex = np.zeros(len(D_ex))
         for i in range(len(D_ex)):
-            geom_ex = {'A_flow': A_ex[i],         # Flow section of outlet tube i [m^2]
-                       'D_h': D_ex[i],            # Hydraulic diameter [m]
-                       'roughness': eps,          # Absolute roughness [m]
-                       'chevron_angle': None}     # Not a plate: plate-only correlations raise an error
-            dp_ex[i] = compute_dp(self.su.AS, m_dot_ex[i], geom_ex, L_ex[i], corr, void_fraction_model)
+            geom_ex = {'D_t_i': D_ex[i],          # Inner diameter of outlet tube i [m]
+                       'L': L_ex[i],              # Length of outlet tube i [m]
+                       'K': eps}                  # Absolute roughness [m]
+            cond_ex = dict(cond_base, G=m_dot_ex[i] / A_ex[i])   # Mass flux in tube i [kg/m2/s]
+            dp_ex[i] = pipe_DP(AS, geom_ex, cond_ex, state, {state: corr})
+        AS.update(CP.HmassP_INPUTS, h_AS, p_AS)   # inlet connector state restored
 
         "4) Optional reversible static-pressure change due to acceleration"
         dp_acc = rho / 2 * (v_ex**2 - v_su**2) if include_acc else np.zeros_like(v_ex)

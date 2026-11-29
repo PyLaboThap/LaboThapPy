@@ -14,8 +14,8 @@ No entrance / exit / turn losses (they matter in a spiral exchanger: not include
 """
 import warnings
 from labothappy.correlations.convection.correlation_warnings import ValidityRangeWarning
-from labothappy.correlations.pressure_drop.pipe_DP_correlation_bank import friction_factor_churchill
-from labothappy.correlations.pressure_drop.curved_pipe_DP_correlation_bank import _curved_sp_dp
+from labothappy.correlations.pressure_drop.friction.pipe_DP_correlation_bank import friction_factor_churchill
+from labothappy.correlations.pressure_drop.friction.curved_pipe_DP_correlation_bank import _curved_sp_dp
 from labothappy.correlations.convection.curved_pipe_HTC_correlation_bank import _D, _L, _need_cond
 from labothappy.correlations.convection.SPHE_HTC_correlation_bank import _AR
 

@@ -1,12 +1,12 @@
 # Adapt the import paths to where the dispatchers live.
-from labothappy.correlations.pressure_drop.BPHE_DP import BPHE_DP, BPHE_port_DP
-from labothappy.correlations.pressure_drop.STHE_DP import STHE_DP
-from labothappy.correlations.pressure_drop.pipe_DP import pipe_DP
-from labothappy.correlations.pressure_drop.TFHE_DP import TFHE_DP
-from labothappy.correlations.pressure_drop.curved_pipe_DP import curved_pipe_DP
-from labothappy.correlations.pressure_drop.SPHE_DP import SPHE_DP
-from labothappy.correlations.pressure_drop.PCHE_DP import PCHE_DP
-from labothappy.correlations.pressure_drop.bare_tube_bank_DP import (
+from labothappy.correlations.pressure_drop.friction.BPHE_DP import BPHE_DP
+from labothappy.correlations.pressure_drop.friction.STHE_DP import STHE_DP
+from labothappy.correlations.pressure_drop.friction.pipe_DP import pipe_DP
+from labothappy.correlations.pressure_drop.friction.TFHE_DP import TFHE_DP
+from labothappy.correlations.pressure_drop.friction.curved_pipe_DP import curved_pipe_DP
+from labothappy.correlations.pressure_drop.friction.SPHE_DP import SPHE_DP
+from labothappy.correlations.pressure_drop.friction.PCHE_DP import PCHE_DP
+from labothappy.correlations.pressure_drop.friction.bare_tube_bank_DP import (
     bare_tube_bank_DP, select_bare_tube_bank_DP)
 
 _VALID_STATES = ('SP', 'EVAP', 'COND')
@@ -25,7 +25,7 @@ def _is_bare_tube_bank(htx, side, geom):
 
 def pressure_drop(AS, geom, cond, correlation):
     """Frictional pressure drop [Pa] of one side of one cell, over the FULL flow length of the side
-    (the model scales it to the cell). Port losses are not included: see port_pressure_drop.
+    (the model scales it to the cell). Port losses are not included: see local_losses/ports.py (port_pressure_drop).
 
     cond is a dictionary built by the model (_cond_dict): it holds G, phase and flow_state, and every
     field of CellConditions by name; for a single-phase pressure drop it also holds mu, D / rho (density).
@@ -82,16 +82,6 @@ def pressure_drop(AS, geom, cond, correlation):
                               "three-level scheme ('BPHE', 'STHE', 'PCHE', 'TFHE', 'SPHE', 'SCHE', 'HCHE').")
 
 
-def port_pressure_drop(geom, cond):
-    """Port / manifold pressure loss [Pa] of one side, for the WHOLE exchanger (not per cell).
-    cond must hold m_dot and D (density, evaluated at the inlet state), or G_port; geom may hold
-    D_port and n_passes. Returns 0 (with a warning) when no port size is available.
-    All other types (STHE, PCHE, TFHE, SPHE, SCHE, HCHE): 0 (nozzle, header and head losses are not modelled)."""
-    if geom.get('HTX_Type') == 'BPHE':
-        return float(BPHE_port_DP(geom, cond))
-    return 0.0
-
-
 # =============================================================================
 # NAME OF THE AUTOMATIC CHOICE (used by hex_MB to fix one correlation per phase)
 # =============================================================================
@@ -116,12 +106,12 @@ def auto_dp_correlation(AS, geom, cond):
     str : name of the correlation, valid as an explicit choice for pressure_drop.
     """
     # Selection functions of the dispatchers (imported here to keep this helper self-contained)
-    from labothappy.correlations.pressure_drop.BPHE_DP import (
+    from labothappy.correlations.pressure_drop.friction.BPHE_DP import (
         select_plate_DP, select_plate_evaporation_DP, select_plate_condensation_DP)
-    from labothappy.correlations.pressure_drop.STHE_DP import select_shell_DP
-    from labothappy.correlations.pressure_drop.pipe_DP import (
+    from labothappy.correlations.pressure_drop.friction.STHE_DP import select_shell_DP
+    from labothappy.correlations.pressure_drop.friction.pipe_DP import (
         select_pipe_DP, select_pipe_two_phase_DP)
-    from labothappy.correlations.pressure_drop.PCHE_DP import select_PCHE_DP
+    from labothappy.correlations.pressure_drop.friction.PCHE_DP import select_PCHE_DP
 
     htx = geom.get('HTX_Type')
     # Same flow state as pressure_drop: a 'vapor-wet' cell has a single-phase pressure drop
@@ -185,10 +175,10 @@ def _dp_case_tables(htx, side, state, curved=False, bare=False):
     htx: HTX_Type; side: 'shell' / 'tube' (STHE), 'fin' / 'tube' (TFHE), None otherwise;
     state: 'SP', 'EVAP', 'COND' (a 'vapor-wet' cell is 'SP'); curved: not used (same
     signature as _htc_case_tables)."""
-    from labothappy.correlations.pressure_drop import BPHE_DP as BPHE_DP_module
-    from labothappy.correlations.pressure_drop import STHE_DP, pipe_DP, PCHE_DP, TFHE_DP
-    from labothappy.correlations.pressure_drop import curved_pipe_DP, SPHE_DP
-    from labothappy.correlations.pressure_drop import bare_tube_bank_DP as bare_bank
+    from labothappy.correlations.pressure_drop.friction import BPHE_DP as BPHE_DP_module
+    from labothappy.correlations.pressure_drop.friction import STHE_DP, pipe_DP, PCHE_DP, TFHE_DP
+    from labothappy.correlations.pressure_drop.friction import curved_pipe_DP, SPHE_DP
+    from labothappy.correlations.pressure_drop.friction import bare_tube_bank_DP as bare_bank
 
     pipe_tables = {'SP': pipe_DP._PIPE_SP_DP, 'EVAP': pipe_DP._PIPE_EVAP_DP,
                    'COND': pipe_DP._PIPE_COND_DP}

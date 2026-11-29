@@ -9,10 +9,10 @@ side 'tube' : SP / EVAP / COND inside the tubes: pipe correlations (pipe_DP).
 Pressure drops are those of the FULL flow length of the side (the model scales them to the cells).
 """
 import warnings
-from labothappy.correlations.pressure_drop.TFHE_DP_correlation_bank import TFHE_pismennyi_DP
-from labothappy.correlations.pressure_drop.TFHE_DP_correlation_bank import TFHE_esdu_high_fin_DP
-from labothappy.correlations.pressure_drop.TFHE_DP_correlation_bank import TFHE_wang_plain_fin_DP
-from labothappy.correlations.pressure_drop.pipe_DP import pipe_DP
+from labothappy.correlations.pressure_drop.friction.TFHE_DP_correlation_bank import TFHE_pismennyi_DP
+from labothappy.correlations.pressure_drop.friction.TFHE_DP_correlation_bank import TFHE_esdu_high_fin_DP
+from labothappy.correlations.pressure_drop.friction.TFHE_DP_correlation_bank import TFHE_wang_plain_fin_DP
+from labothappy.correlations.pressure_drop.friction.pipe_DP import pipe_DP
 from labothappy.correlations.convection.TFHE_HTC import _ensure_gas_props
 from labothappy.correlations.convection.correlation_warnings import ValidityRangeWarning
 

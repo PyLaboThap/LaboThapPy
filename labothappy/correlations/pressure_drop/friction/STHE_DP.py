@@ -5,9 +5,9 @@ same style as STHE_HTC_dispatcher. The automatic choice mirrors select_shell_HTC
 the pressure drop of the shell side come from the same family of correlations.
 """
 
-from labothappy.correlations.pressure_drop.STHE_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.STHE_DP_correlation_bank import (
     STHE_kern_shell_DP, STHE_donohue_shell_DP, STHE_bell_delaware_shell_DP)
-from labothappy.correlations.pressure_drop.STHE_DP_correlation_bank import STHE_ishihara_two_phase_DP
+from labothappy.correlations.pressure_drop.friction.STHE_DP_correlation_bank import STHE_ishihara_two_phase_DP
 from labothappy.correlations.convection.STHE_HTC import select_shell_HTC, _missing
 
 _STHE_SP_DP = {

@@ -26,14 +26,14 @@ import numpy as np
 import matplotlib.pyplot as plt
 import CoolProp.CoolProp as CP
 
-from labothappy.correlations.pressure_drop.pipe_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.pipe_DP_correlation_bank import (
     friction_factor_churchill,
     friction_factor_swamee_jain,
     friction_factor_haaland,
     friction_factor_konakov,
     friction_factor_petukhov)
 
-from labothappy.correlations.pressure_drop.pipe_DP import (
+from labothappy.correlations.pressure_drop.friction.pipe_DP import (
     pipe_DP
 )
 

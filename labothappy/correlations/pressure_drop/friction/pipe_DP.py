@@ -5,7 +5,7 @@ In-pipe (tube-side) pressure drop dispatcher: flow state (SP / EVAP / COND) -> c
 
 import warnings
 
-from labothappy.correlations.pressure_drop.pipe_DP_correlation_bank import (
+from labothappy.correlations.pressure_drop.friction.pipe_DP_correlation_bank import (
     pipe_churchill_SP_DP, pipe_swamee_jain_SP_DP, pipe_haaland_SP_DP, pipe_konakov_SP_DP, pipe_petukhov_SP_DP,
     pipe_cheng_CO2_SP_DP,
     pipe_friedel_boiling_DP, pipe_msh_boiling_DP, pipe_choi_boiling_DP, pipe_homogeneous_boiling_DP,

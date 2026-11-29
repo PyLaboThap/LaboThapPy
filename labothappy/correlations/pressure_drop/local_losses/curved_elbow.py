@@ -7,7 +7,7 @@ author: Elise Neven (elise.neven@uliege.be)
 import math
 from labothappy.correlations.properties.dimensionless import compute_reynolds
 from labothappy.correlations.properties.two_phase import get_saturated_phase_properties
-from labothappy.correlations.pressure_drop.pipe_DP import (
+from labothappy.correlations.pressure_drop.friction.pipe_DP import (
     friction_factor_swamee_jain,
 )
 from labothappy.correlations.void_fraction.void_fraction import void_fraction_homogeneous
