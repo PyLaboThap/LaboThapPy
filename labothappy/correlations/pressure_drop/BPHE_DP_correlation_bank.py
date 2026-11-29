@@ -402,14 +402,15 @@ def BPHE_amalfi_boiling_DP(AS, geom, cond):
 
 def BPHE_han_condensing_DP(AS, geom, cond):
     """
-    Han, Lee & Kim (2003), J. Korean Phys. Soc. 43(1), 66-73 (to be checked).
+    Han, Lee & Kim (2003), J. Korean Phys. Soc. 43(1), 66-73 (checked on the paper 2026-11-29).
     Frictional pressure drop of a condensing flow in a brazed plate heat exchanger.
-    Port losses are NOT included (see plate_port_DP).
+    Port, static head and acceleration losses are NOT included: the authors removed them from the
+    measured total (paper Eq. 11-18).
 
-        f    = Ge3 Re_eq^Ge4
+        f    = Ge3 Re_eq^Ge4                                  (Eq. 23-25)
         Ge3  = 3521.1  (p_co/Dh)^4.17   theta^-7.75
         Ge4  = -1.024  (p_co/Dh)^0.0925 theta^-1.3
-        dP_f = f (L/Dh) G^2 / rho_m
+        dP_f = f (L/Dh) G_eq^2 / rho_l                        (Eq. 12, without N_cp)
 
     cond : G (mass flux in ONE channel) [kg/m2/s], x (mean quality of the cell) [-], p [Pa]
     geom : Dh [m], Lambda (corrugation pitch) [m],
@@ -420,10 +421,11 @@ def BPHE_han_condensing_DP(AS, geom, cond):
     Differences with the previous version (to be checked against the paper):
       - Re_eq = G_eq Dh / mu_l with G_eq = G [(1-x) + x sqrt(rho_l/rho_v)] (equivalent Reynolds number,
         as in the Han condensation HTC); before: G Dh / mu.
-      - rho_m = homogeneous density 1 / (x/rho_v + (1-x)/rho_l), and G^2 / rho_m; before: G^2 (rho_v + rho_l),
-        which is not a pressure (kg^3 m^-7 s^-2).
-      - L is the total path length, as in the other plate DP functions; before: L_v N_cp, where N_cp (number
-        of channels per pass) multiplied the pressure drop by the number of channels.
+      - G_eq^2 / rho_l (paper Eq. 12, rho_f = saturated liquid density); before 2026-11-29: G^2 / rho_m
+        (homogeneous), and before that G^2 (rho_v + rho_l), which is not a pressure.
+      - L is the total path length, as in the other plate DP functions. The paper writes L_v N_cp
+        (N_cp = number of refrigerant channels, test BPHE of 4 thermal plates / 5 channels): N_cp is
+        NOT applied (LaboThapPy choice, Basile 2026-11-29).
       - theta = angle from the flow direction (Han's pi/2 - beta), as in the Han condensation HTC.
     """
     G = cond['G']
@@ -452,9 +454,8 @@ def BPHE_han_condensing_DP(AS, geom, cond):
     Ge4 = -1.024 * (p_co / Dh) ** 0.0925 * theta ** (-1.3)
     f = Ge3 * Re_eq ** Ge4
 
-    # Frictional pressure drop over the full flow length
-    rho_m = 1.0 / (x / rho_v + (1.0 - x) / rho_l)
-    return f * (L / Dh) * G**2 / rho_m
+    # Frictional pressure drop over the full flow length (Eq. 12, without N_cp)
+    return f * (L / Dh) * G_eq**2 / rho_l
 
 
 

@@ -15,7 +15,8 @@ _BPHE_SP_DP = {
     'Muley_Manglik': BPHE_muley_manglik_SP_DP,
     'Martin': BPHE_martin_SP_DP,
 }
-_PERP_CONVENTION = {'Kumar', 'Thonon'}   # angle from the perpendicular (to be verified)
+_PERP_CONVENTION = {'Kumar', 'Thonon'}   # angle from the perpendicular: Kumar (1984) checked (beta = 90 deg = troughs
+                                         # parallel to the flow); Thonon assumed the same (paper not available)
 
 def select_plate_DP(geom, cond):
     """Automatic choice of the single-phase friction correlation (heuristic).
@@ -137,7 +138,7 @@ def BPHE_port_DP(geom, cond):
     Port / manifold pressure loss of ONE side of a plate heat exchanger [Pa],
     for the whole exchanger (inlet + outlet ports together, not per cell).
 
-        dP_port = 1.3 * G_port^2 / (2 rho) * n_passes      (Sinnott)
+        dP_port = 1.3 * G_port^2 / (2 rho) * n_passes      (Kumar 1984, as used by Sinnott)
 
     G_port : cond['G_port'] if given, else m_dot / (pi D_port^2 / 4) with
              geom['D_port'] [m] (port diameter) and cond['m_dot'] (side flow).

@@ -4,15 +4,14 @@ In-pipe (tube-side) frictional pressure drop, in the (AS, geom, cond) formalism.
 Correlations and friction factors from the labothappy pipe pressure drop library (E. Neven), written here
 without the AbstractState-based interface: the fluid state comes in `cond`.
 
-Each function returns the pressure drop over the FULL flow length geom['L'] [Pa]: friction + gravity
-(geom['gamma'], default 0, positive = upward flow). No acceleration (it depends on the quality change of the
-cell and cannot be scaled with the length fraction of the cell), no return bends or head losses.
+Each function returns the FRICTIONAL pressure drop over the FULL flow length geom['L'] [Pa]. Gravity,
+acceleration, return bends and head losses are not included (they are separate terms).
 
 cond : G (mass flux in ONE tube) [kg/m2/s] (or m_dot + geom n_t, n_passes), mu [Pa s], rho or D [kg/m3]
        (single phase); p [Pa], x [-] (two-phase; optional cond['mu_l'], cond['mu_v'], cond['sigma'] overrides
        for fluids without a CoolProp transport / surface tension model)
 geom : D_t_i (or D_t_o and t_t), L (total tube flow path: straight length x passes) [m],
-       K (absolute roughness) [m], default 0; gamma [deg] (inclination), default 0
+       K (absolute roughness) [m], default 0
 """
 
 import math
@@ -124,10 +123,6 @@ def friction_factor_cheng_CO2(G, d_hyd, P, h, mu):
 
 #%% HELPERS
 
-def _gravity(geom, rho):
-    return G_GRAVITY * rho * geom['L'] * math.sin(math.radians(geom.get('gamma', 0.0)))
-
-
 def _friction_dp(f, G, rho, D, L):
     return f * (L / D) * G**2 / (2.0 * rho)
 
@@ -139,7 +134,7 @@ def _sp_dp(AS, geom, cond, friction):
     rho = cond['rho'] if 'rho' in cond else cond['D']
     Re = G * D / cond['mu']
     f = friction(K, D, Re, G, cond)
-    return _friction_dp(f, G, rho, D, L) + _gravity(geom, rho)
+    return _friction_dp(f, G, rho, D, L)
 
 #%% SINGLE PHASE
 
@@ -187,13 +182,11 @@ def pipe_cheng_CO2_SP_DP(AS, geom, cond):
 #%% TWO-PHASE (EVAPORATION / CONDENSATION)
 
 def _two_phase_dp(AS, geom, cond, model):
-    """model(G, x, s, D, L, K, cond) -> frictional dP; gravity added with the homogeneous density."""
+    """model(G, x, s, D, L, K, cond) -> frictional dP."""
     D, L, K = _tube_ID(geom), geom['L'], geom.get('K', 0.0)
     G, x = _tube_G(geom, cond), min(max(cond['x'], 1e-6), 1 - 1e-6)
     s = _sat_props(AS, cond['p'], cond)
-    dP = model(G, x, s, D, L, K, cond)
-    rho_h = 1.0 / (x / s['rho_v'] + (1 - x) / s['rho_l'])
-    return dP + _gravity(geom, rho_h)
+    return model(G, x, s, D, L, K, cond)
 
 
 def _friedel(G, x, s, D, L, K, cond):
@@ -350,7 +343,6 @@ def pipe_xu_fang_condensing_DP(AS, geom, cond):
         - 'D_t_i' or ('D_t_o', 't_t') : tube inner diameter [m]
         - 'L' : total flow length (straight length x passes) [m]
         - 'K' : absolute roughness [m], default 0.0
-        - 'gamma' : inclination angle [deg], default 0.0 (positive = upward flow)
     cond : dict
         Operating conditions with keys:
         - 'G' : mass flux in ONE tube [kg/m2/s] (or 'm_dot' with geom 'n_t', 'n_passes')
@@ -361,8 +353,7 @@ def pipe_xu_fang_condensing_DP(AS, geom, cond):
     Returns
     -------
     dp : float
-        Pressure drop [Pa] over geom['L'] = frictional + gravity (geom['gamma']),
-        no acceleration term (consistent with other pipe DP functions in this file).
+        Frictional pressure drop [Pa] over geom['L'].
 
     Reference
     ---------
@@ -454,9 +445,8 @@ def pipe_xu_fang_condensing_DP(AS, geom, cond):
                + 0.00775 * x**-0.475 * Fr**0.535 * We**0.188)
     phi_lo2 = term_vapour + term_liquid * bracket
 
-    # 9. Frictional pressure drop + gravity term with homogeneous density
-    dp_friction = phi_lo2 * dp_lo
-    return dp_friction + _gravity(geom, rho_h)
+    # 9. Frictional pressure drop
+    return phi_lo2 * dp_lo
 
 
 def pipe_chisholm_DP(AS, geom, cond):
@@ -476,7 +466,6 @@ def pipe_chisholm_DP(AS, geom, cond):
         - 'D_t_i' [m] (or 'D_t_o' [m] and 't_t' [m])
         - 'L' [m]: full flow length
         - 'K' [m]: absolute roughness (default 0)
-        - 'gamma' [deg]: inclination angle (default 0, positive = upward)
     cond : dict
         Condition dictionary with keys:
         - 'p' [Pa]: pressure
@@ -486,8 +475,7 @@ def pipe_chisholm_DP(AS, geom, cond):
     Returns
     -------
     float
-        Total pressure drop over geom['L'] [Pa] = friction + gravity (geom['gamma']),
-        no acceleration.
+        Frictional pressure drop over geom['L'] [Pa].
 
     Reference
     ---------
@@ -566,14 +554,8 @@ def pipe_chisholm_DP(AS, geom, cond):
     bracket = B * (x ** exponent) * ((1.0 - x) ** exponent) + (x ** (2.0 - n))
     phi2 = 1.0 + ((Gamma ** 2) - 1.0) * bracket
 
-    # 8. Calculate frictional pressure drop
-    dp_friction = phi2 * dp_lo
-
-    # Calculate homogeneous density [kg/m3] for the gravity term
-    rho_h = 1.0 / (x / rho_v + (1.0 - x) / rho_l)
-
-    # Return total pressure drop: frictional + gravity
-    return dp_friction + _gravity(geom, rho_h)
+    # 8. Frictional pressure drop
+    return phi2 * dp_lo
 
 
 def pipe_gronnerud_boiling_DP(AS, geom, cond):
@@ -594,7 +576,6 @@ def pipe_gronnerud_boiling_DP(AS, geom, cond):
         - 'D_t_i' or ('D_t_o', 't_t') : tube inner diameter [m]
         - 'L' : total flow length (straight length x passes) [m]
         - 'K' : absolute roughness [m], default 0.0
-        - 'gamma' : inclination angle [deg], default 0.0 (positive = upward flow)
     cond : dict
         Operating conditions dictionary with keys:
         - 'G' : mass flux in ONE tube [kg/m2/s] (or 'm_dot' with geom['n_t'], geom['n_passes'])
@@ -604,8 +585,7 @@ def pipe_gronnerud_boiling_DP(AS, geom, cond):
     Returns
     -------
     dp : float
-        Total pressure drop [Pa] over geom['L'] = frictional (Gronnerud) + gravity (geom['gamma']),
-        no acceleration term (consistent with the other pipe DP functions in this file).
+        Frictional pressure drop [Pa] over geom['L'] (Gronnerud).
 
     Reference
     ---------
@@ -626,7 +606,6 @@ def pipe_gronnerud_boiling_DP(AS, geom, cond):
     - Single-phase friction factor uses Churchill (1977) via friction_factor_churchill (Darcy),
       whereas the reference fluids library uses its own Colebrook solution.
     - Surface tension is not required by this correlation.
-    - Homogeneous density is used for the gravity term: rho_h = 1 / (x/rho_v + (1-x)/rho_l).
     """
     # --- 1. Read geometry and conditions (common to all pipe DP functions) ---
     D = _tube_ID(geom)                     # tube inner diameter [m]
@@ -676,14 +655,8 @@ def pipe_gronnerud_boiling_DP(AS, geom, cond):
     f_lo = friction_factor_churchill(K, D, Re_lo)  # Darcy friction factor [-]
     dp_lo = _friction_dp(f_lo, G, rho_l, D, L)     # liquid-only frictional DP [Pa]
 
-    # --- 8. Two-phase frictional DP + gravity (Gronnerud 1972, as implemented in fluids) ---
-    dp_friction = phi_gd * dp_lo           # two-phase frictional DP [Pa]
-
-    # Homogeneous density for gravity term
-    rho_h = 1.0 / (x / rho_v + (1.0 - x) / rho_l)
-    dp_gravity = _gravity(geom, rho_h)     # gravity DP [Pa]
-
-    return dp_friction + dp_gravity
+    # --- 8. Two-phase frictional DP (Gronnerud 1972, as implemented in fluids) ---
+    return phi_gd * dp_lo
 
 
 def pipe_kim_mudawar_condensing_DP(AS, geom, cond):
@@ -699,7 +672,6 @@ def pipe_kim_mudawar_condensing_DP(AS, geom, cond):
         Geometry dictionary with keys:
         - 'D_t_i' or ('D_t_o', 't_t') : tube inner diameter [m]
         - 'L' : total flow length [m]
-        - 'gamma' : inclination angle [deg], default 0 (positive = upward)
     cond : dict
         Flow conditions with keys:
         - 'G' : mass flux in one tube [kg/m2/s] (or 'm_dot' with 'n_t', 'n_passes')
@@ -709,8 +681,7 @@ def pipe_kim_mudawar_condensing_DP(AS, geom, cond):
     Returns
     -------
     dP : float
-        Total pressure drop over geom['L'] [Pa] = frictional + gravity (geom['gamma']),
-        no acceleration term (consistent with other pipe DP functions in this file).
+        Frictional pressure drop over geom['L'] [Pa].
 
     Reference
     ---------
@@ -835,13 +806,7 @@ def pipe_kim_mudawar_condensing_DP(AS, geom, cond):
 
     # 10. Two-phase multiplier and frictional pressure drop (Kim & Mudawar 2012)
     phi_l2 = 1.0 + C / X + 1.0 / (X ** 2)
-    dp_friction = phi_l2 * dp_l
-
-    # 11. Homogeneous density for gravity term
-    rho_h = 1.0 / (x / rho_v + (1 - x) / rho_l)
-
-    # 12. Total pressure drop = friction + gravity (no acceleration)
-    return dp_friction + _gravity(geom, rho_h)
+    return phi_l2 * dp_l
 
 
 #%% PUBLIC NAMES: <phase> TAG, as the pipe HTC (same implementation for evaporation and condensation)

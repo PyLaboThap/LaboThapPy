@@ -65,15 +65,17 @@ def TFHE_esdu_high_fin_DP(AS, geom, cond):
     Gas-side pressure drop of a staggered bank of high-fin tubes with circular (annular) fins,
     using the ESDU method.
 
-    DP = n_series (K_acc + n_rows_crossed K_f) rho V_max^2 / 2
+    DP = n_series n_rows_crossed K_f rho V_max^2 / 2
     K_f = 4.567 Re^-0.242 A_increase^0.504 (P_normal / D_t_o)^-0.376 (P_parallel / D_t_o)^-0.546
-    K_acc = 1 + (A_min / A_face)^2 (entrance + exit), A_face = w L_t (ht / fluids use
-    P_normal L_t (tubes_per_row + 1), the same for a bundle without corbels).
+
+    The K_acc = 1 + (A_min / A_face)^2 term of ht / fluids is NOT included (removed 2026-11-29):
+    per Shah & Sekulic (2023) ch. 4 Eq. 4.431 (Kays & London), for individually finned tubes the
+    entrance / exit losses are lumped in the friction factor and (1 + sigma^2) multiplies the
+    density ratio (rho_i / rho_o - 1): it is the momentum (acceleration) term, computed by the model.
 
     Definitions: Re = rho V_max D_t_o / mu, V_max = gas velocity in the minimum flow area A_min
     (min of the transverse and diagonal gaps, fins included, as ht / fluids); bulk gas
-    properties. Returns the pressure drop [Pa] of the WHOLE bank (all rows) INCLUDING the
-    entrance / exit term K_acc (the Pis'mennyi DP of this file is friction only).
+    properties. Returns the FRICTIONAL pressure drop [Pa] of the WHOLE bank (all rows).
 
     Parameters
     ----------
@@ -92,7 +94,6 @@ def TFHE_esdu_high_fin_DP(AS, geom, cond):
         - 'n_t' : float, total number of tubes [-]
         - 'P_V' : float, transverse pitch (90 deg to gas flow) [m]
         - 'P_H' : float, longitudinal pitch (along gas flow) [m]
-        - 'w' : float, bundle width [m]
         - 'n_parallel' : float, optional, number of parallel banks [-]
         - 'n_series' : float, optional, number of banks in series [-]
         - 'theta' : float, optional, layout angle [deg]: 0/90 inline, 30/45/60 staggered (default 45)
@@ -105,8 +106,7 @@ def TFHE_esdu_high_fin_DP(AS, geom, cond):
     Returns
     -------
     float
-        Total pressure drop [Pa] of the whole bank (all rows) including the entrance/exit
-        acceleration term.
+        Frictional pressure drop [Pa] of the whole bank (all rows).
 
     Reference
     ---------
@@ -223,29 +223,18 @@ def TFHE_esdu_high_fin_DP(AS, geom, cond):
             ValidityRangeWarning
         )
 
-    # Step 1 (specific to DP): Face area of the bank
-    # Bundle width * tube length (without corbels)
-    w = geom['w']
-    A_face = w * L_tube
-
-    # Step 2 (specific to DP): Contraction ratio
-    contraction_ratio = A_min / A_face
-
-    # Step 3 (specific to DP): Friction coefficient per row
+    # Step 1 (specific to DP): Friction coefficient per row
     term_re = 4.567 * (Re ** -0.242)
     term_area = A_increase ** 0.504
     term_transverse = (pitch_normal / D) ** -0.376
     term_parallel = (pitch_parallel / D) ** -0.546
     K_f = term_re * term_area * term_transverse * term_parallel
 
-    # Step 4 (specific to DP): Entrance + exit (acceleration) coefficient
-    K_acc = 1 + (contraction_ratio ** 2)
-
-    # Step 5 (specific to DP): Total pressure drop of the bank
+    # Step 2 (specific to DP): Frictional pressure drop of the bank
     dynamic_head = rho * (V_max ** 2) / 2
-    DP_bank = (K_acc + tube_rows * K_f) * dynamic_head
+    DP_bank = tube_rows * K_f * dynamic_head
 
-    # Step 6 (specific to DP): Return pressure drop multiplied by banks in series
+    # Step 3 (specific to DP): Return pressure drop multiplied by banks in series
     n_series = geom.get('n_series', 1)
     return n_series * DP_bank
 

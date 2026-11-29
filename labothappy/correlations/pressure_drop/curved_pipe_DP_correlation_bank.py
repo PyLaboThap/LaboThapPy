@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 Frictional pressure drop in curved (helically / spirally coiled) channels, (AS, geom, cond) formalism.
-Prefix HCHE_..._DP. Every function returns the pressure drop over the FULL flow length geom['L'] [Pa]
-(friction + gravity); no entrance / exit / bend losses, no acceleration.
+Prefix HCHE_..._DP. Every function returns the FRICTIONAL pressure drop over the FULL flow length geom['L'] [Pa]
+(gravity, acceleration, entrance / exit and bend losses are separate terms, not included).
 
 geom : Dh (or D, D_t_i)  hydraulic diameter [m];  R_curv (or D_coil, P_coil) radius of curvature [m];
-       L developed length [m];  K roughness [m] (default 0);  gamma [deg] (inclination, default 0)
+       L developed length [m];  K roughness [m] (default 0)
 cond : G [kg/m2/s] mass flux of ONE channel, mu [Pa s], rho or D [kg/m3]
 
 Curved-channel friction (Darcy), curv = Dh / (2 R), Re = G Dh / mu, De = Re sqrt(curv):
@@ -24,8 +24,6 @@ from labothappy.correlations.pressure_drop.pipe_DP_correlation_bank import frict
 from labothappy.correlations.convection.curved_pipe_HTC_correlation_bank import _D, _R_curv, _L, _need_cond
 from labothappy.correlations.convection.correlation_warnings import (
     ValidityRangeWarning, FluidWarning)
-
-G_GRAVITY = 9.81
 
 
 def curved_friction_factor(Re, curv, K, D, f_lam_Re=64.0):
@@ -59,7 +57,7 @@ def _curved_sp_dp(geom, cond, f_lam_Re=64.0):
     rho = cond['rho'] if 'rho' in cond else cond['D']
     G, Re = cond['G'], cond['G'] * D / cond['mu']
     f = curved_friction_factor(Re, D / (2.0 * R), geom.get('K', 0.0), D, f_lam_Re)
-    return f * (L / D) * G ** 2 / (2.0 * rho) + G_GRAVITY * rho * L * np.sin(np.radians(geom.get('gamma', 0.0)))
+    return f * (L / D) * G ** 2 / (2.0 * rho)
 
 
 def curved_pipe_ito_SP_DP(AS, geom, cond):
@@ -113,7 +111,7 @@ def curved_pipe_sigalotti_SP_DP(AS, geom, cond):
             warnings.warn(f"Sigalotti DP turbulent: Re = {Re:.3g} outside 1.5e4-1e5 (White, Eq. 17).",
                           ValidityRangeWarning)
         f = 0.08 * Re ** -0.25 + 0.012 * np.sqrt(curv)
-    return _dp_fanning(f, G, rho, L, D) + G_GRAVITY * rho * L * np.sin(np.radians(geom.get('gamma', 0.0)))
+    return _dp_fanning(f, G, rho, L, D)
 
 
 def _ito_turb_lo(G, D, mu, rho, L, curv):
