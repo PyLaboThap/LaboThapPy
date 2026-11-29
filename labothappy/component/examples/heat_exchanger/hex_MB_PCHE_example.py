@@ -59,8 +59,8 @@ if test_case == "test_CO2":
               'n_ch_p': 112, # n channels per plate
               'n_p': 256, # n plates
               'R_p': 1, # n_hot_channel_row / n_cold_channel_row
-              't_2': 0.63*1e-3, # Horizontal pitch
-              't_3': 1*1e-3, # Plate thickness
+              't_2': 0.63*1e-3, # Ridge between two channels (channel pitch = D_ch + t_2)
+              't_3': 1*1e-3, # Solid between two stacked channel layers (plate thickness = D_ch/2 + t_3)
               'type_channel' : 'Zigzag'} 
     
     Corr_H = {"SC" : "Gnielinski", "1P" : "Gnielinski"}
@@ -106,8 +106,8 @@ if test_case == "TCO2_recup":
               'n_ch_p': 736, # n channels per plate
               'n_p': 563, # n plates
               'R_p': 1, # n_hot_channel_row / n_cold_channel_row
-              't_2': 0.0012282802564224898, # Horizontal pitch
-              't_3': 0.0009428803890487963, # Plate_thickness
+              't_2': 0.0012282802564224898, # Ridge between two channels (channel pitch = D_ch + t_2)
+              't_3': 0.0009428803890487963, # Solid between two stacked channel layers (plate thickness = D_ch/2 + t_3)
               'type_channel' : 'Zigzag',
               "AS_Type" : "HEOS"} 
 

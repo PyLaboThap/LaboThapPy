@@ -270,8 +270,12 @@ class HXGeometry:
 
     @staticmethod
     def _side_geom(p, base, htx):
+        """Geometry dictionary of one side. base['gamma'] [deg]: inclination of the side from the horizontal (> 0
+        upward); base['L_z']: length of the side along that inclination -> g['dz'] = L_z sin(gamma) [m], total
+        elevation change of the side from its inlet to its outlet (passes not taken into account)."""
         g = {**p, **base}
         g['HTX_Type'] = htx
+        g['dz'] = g.get('L_z', 0.0) * np.sin(np.radians(g.get('gamma', 0.0)))
         return g
 
 
@@ -326,7 +330,9 @@ class BPHEGeometry(HXGeometry):
 
         sides = {}
         for pre, A in (('H', p['A_H']), ('C', p['A_C'])):
-            g = self._side_geom(p, {'Dh': p['Dh_' + pre], 'L': p['l'], 'K': K, 'gamma': 0.0, 'A': A,
+            # inclination of the first pass [deg] (> 0 upward): vertical plates, hot side down, cold side up
+            gamma = p.get('gamma_' + pre, -90.0 if pre == 'H' else 90.0)
+            g = self._side_geom(p, {'Dh': p['Dh_' + pre], 'L': p['l'], 'K': K, 'gamma': gamma, 'L_z': p['l_v'], 'A': A,
                                     'n_ch_side': p['n_ch_' + pre], 'beta': p['beta']}, 'BPHE')
             sides[pre] = SideGeometry(g, A, p['A_flow_' + pre], p['V_ch_' + pre], p['V_port_' + pre])
         return GeometryResult(sides['H'], sides['C'], R_extra=wall_resistance('BPHE', p, A=sides['H'].A))
@@ -341,6 +347,33 @@ class _TubeGeometry(HXGeometry):
         L_flow = p['L_t'] * p['n_passes'] * n_s
         A_flow = A_one * p['n_t'] * n_p / p['n_passes']        # G = (n_passes/n_p) m / (A_one n_t)
         return D_t_i, A_one, L_flow, A_flow
+
+    @staticmethod
+    def _bank_flow_areas(p):
+        """(A_min, A_face) [m2] of ONE bank of tubes in crossflow (TFHE outer side), with the definitions of the
+        friction correlations: annular fins = ESDU (TFHE_esdu_high_fin_DP: blockage D + 2 f_density h_fin t_f,
+        face w L_t); square (plate) fins = Wang (TFHE_wang_plain_fin_DP: collar D + 2 t_f, face P_V (n_tpr + 1)
+        L_t); bare tubes (finned = 0) = Zukauskas (tube_bank_zukauskas_SP_DP: face n_tpr P_V L_t).
+        Staggered layouts (theta 30 / 45 / 60): minimum of the transverse and diagonal gaps."""
+        D, L, S_T, S_L = p['D_t_o'], p['L_t'], p['P_V'], p['P_H']
+        n_tpr = p['n_t'] / (p['n_rows'] * p['n_passes'])                    # tubes per row
+        finned = p.get('finned', 1) not in (0, False, '0', 'no', 'No', 'False', 'false')
+        if finned and str(p.get('fin_type', '')).lower() == 'square':
+            D_c = D + 2 * p['t_f']
+            A_face = S_T * (n_tpr + 1) * L
+            A_min = A_face - p['t_f'] * L * p['f_density'] * (S_T * (n_tpr + 1) - D_c * n_tpr) - n_tpr * D_c * L
+            return A_min, A_face
+        if finned:
+            blockage = D + 2 * p['f_density'] * (p['D_f_o'] - D) / 2 * p['t_f']
+            A_face = p['w'] * L
+        else:
+            blockage = D
+            A_face = n_tpr * S_T * L
+        A_min = n_tpr * L * (S_T - blockage)
+        if p.get('theta', 45) in (30, 45, 60):
+            S_D = np.sqrt(S_L ** 2 + (S_T / 2) ** 2)
+            A_min = min(A_min, 2 * n_tpr * L * (S_D - blockage))
+        return A_min, A_face
 
 
 class STHEGeometry(_TubeGeometry):
@@ -367,12 +400,14 @@ class STHEGeometry(_TubeGeometry):
         R_fs = p['R_f_S'] / A_out if p.get('R_f_S') else 0.0
         R_ft = p['R_f_T'] / A_in if p.get('R_f_T') else 0.0
         outer_is_hot = p['shell_side'] == 'H'
+        # shell side: Kern crossflow area D_s (P_T - D_t_o) / P_T B (as STHE_kern_shell_DP), x n_parallel
+        A_flow_shell = p['D_s'] * (p['PR'] - 1.0) / p['PR'] * p['B'] * n_p
         sides = {}
         for pre, is_outer in (('H', outer_is_hot), ('C', not outer_is_hot)):
             A = A_out if is_outer else A_in
-            g = self._side_geom(p, {'Dh': D_t_i, 'L': L_flow, 'K': K, 'gamma': 0.0, 'A': A,
-                                    'side': 'shell' if is_outer else 'tube'}, 'STHE')
-            sides[pre] = SideGeometry(g, A, A_flow, V_shell if is_outer else V_tube)
+            g = self._side_geom(p, {'Dh': D_t_i, 'L': L_flow, 'K': K, 'gamma': p.get('gamma_' + pre, 0.0), 'A': A,
+                                    'L_z': p['L_t'], 'side': 'shell' if is_outer else 'tube'}, 'STHE')
+            sides[pre] = SideGeometry(g, A, A_flow_shell if is_outer else A_flow, V_shell if is_outer else V_tube)
         contact = STHEMultipassContact(p['n_passes'], p['shell_side']) if p.get('n_passes', 1) > 1 else None
         R_wall = wall_resistance('STHE', p, L=p['L_t'], n_tot=n_tot)
         return GeometryResult(sides['H'], sides['C'], R_extra=R_fs + R_ft + R_wall, contact=contact)
@@ -415,12 +450,16 @@ class TFHEGeometry(_TubeGeometry):
         # tube conduction (k_wall is a required parameter of the finned tubes)
         R_cond = wall_resistance('TFHE', p, L=p['L_t'], n_tot=p['n_t'] * n_s * n_p)
         outer_is_hot = p['fin_side'] == 'H'
+        A_min, A_face = self._bank_flow_areas(p)              # outer side, ONE bank
         sides = {}
         for pre, is_outer in (('H', outer_is_hot), ('C', not outer_is_hot)):
             A = p['A_f'] if is_outer else p['A_t']
-            g = self._side_geom(p, {'Dh': D_t_i, 'L': L_flow, 'K': K, 'gamma': 0.0, 'A': A,
+            g = self._side_geom(p, {'Dh': D_t_i, 'L': L_flow, 'K': K, 'gamma': p.get('gamma_' + pre, 0.0), 'A': A,
+                                    'L_z': p['n_rows'] * p['P_H'] if is_outer else p['L_t'],
                                     'side': 'fin' if is_outer else 'tube'}, 'TFHE')
-            sides[pre] = SideGeometry(g, A, A_flow, p['V_F'] if is_outer else p['V_T'])
+            if is_outer:                                # crossflow bank: G on the minimum free flow area
+                g['A_min'], g['A_face'] = A_min, A_face
+            sides[pre] = SideGeometry(g, A, A_min * n_p if is_outer else A_flow, p['V_F'] if is_outer else p['V_T'])
         return GeometryResult(sides['H'], sides['C'], R_extra=R_cond)
 
 
@@ -479,7 +518,7 @@ class PCHEGeometry(HXGeometry):
         for pre in ('H', 'C'):
             N_side = N * frac[pre]
             A = N_side * P_wet * p['L_ch'] * n_s * n_p
-            g = self._side_geom(p, {'L': p['L_ch'] * n_s, 'K': K, 'gamma': 0.0, 'A': A, 'Dh': D_h,
+            g = self._side_geom(p, {'L': p['L_ch'] * n_s, 'K': K, 'gamma': p.get('gamma_' + pre, 0.0), 'L_z': p['L_ch'] * n_s, 'A': A, 'Dh': D_h,
                                     'D_t_i': D_h, 'n_passes': 1, 'L_t': p['L_ch'] * n_s,
                                     'n_t': N_side * n_p}, 'PCHE')
             sides[pre] = SideGeometry(g, A, A_ch * N_side * n_p, N_side * A_ch * p['L_ch'] * n_s * n_p)
@@ -549,7 +588,7 @@ class SPHEGeometry(HXGeometry):
             p['Dh_' + pre], p[pre + '_V_tot'] = Dh, L * A_ch * n_p
             lo, hi = p['radial_limits'][el]
             R_mean = spiral_mean_curvature_radius(p['r0_in'] + 0.5 * (lo + hi), sg['a'], p['theta_end'][el])
-            g = self._side_geom(p, {'Dh': Dh, 'L': L, 'K': K, 'gamma': 0.0, 'A': A,
+            g = self._side_geom(p, {'Dh': Dh, 'L': L, 'K': K, 'gamma': p.get('gamma_' + pre, 0.0), 'L_z': L, 'A': A,
                                     'R_curv': R_mean, 'b': b, 'H': p['H'], 'D_t_i': Dh,
                                     'L_t': L, 'n_passes': 1, 'n_t': n_p, 'A_ch': A_ch}, 'SPHE')
             sides[pre] = SideGeometry(g, A, A_ch * n_p, A_ch * L * n_p)
@@ -680,7 +719,7 @@ class SCHEGeometry(HXGeometry):
         for pre, el, L, A_ch, Dh, A in (('H', 'hot', L_H, H_A, p['Dh_H'], A_h), ('C', 'cold', L_C, C_A, p['Dh_C'], A_c)):
             lo, hi = RL[el]
             R_mean = spiral_mean_curvature_radius(r0 + 0.5 * (lo + hi), a, TE[el])
-            gm = self._side_geom(p, {'Dh': Dh, 'L': L, 'K': K, 'gamma': 0.0, 'A': A, 'R_curv': R_mean,
+            gm = self._side_geom(p, {'Dh': Dh, 'L': L, 'K': K, 'gamma': p.get('gamma_' + pre, 0.0), 'L_z': L, 'A': A, 'R_curv': R_mean,
                                      'D_t_i': Dh, 'L_t': L, 'n_passes': 1, 'n_t': n_ch * n_p,
                                      'A_ch': A_ch}, 'SCHE')
             sides[pre] = SideGeometry(gm, A, A_ch * n_ch * n_p, A_ch * n_ch * L * n_p)

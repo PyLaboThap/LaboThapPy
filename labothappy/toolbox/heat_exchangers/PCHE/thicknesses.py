@@ -18,17 +18,22 @@ def PCHE_thicknesses(D_c, P_des, T_des):
     P_des : Design Pressure [Pa]
     T_des : Design fluid temperature [K]
 
-    Outputs
+    Outputs (notation of the paper, Fig. 3; x 1.5 margin)
     -------
-    t_1 : Inter-channel horizontal thickness [m]
-    t_2 : Plate thickness [m]
-    
+    t1 : Wall thickness above AND below a channel [m] (horizontal walls, Eqs. 1-5: membrane + bending).
+         The plate thickness is t = D_c/2 + 2 t1, so the solid between two stacked channel
+         layers is 2 t1 (= LaboThapPy t_3).
+    t2 : Ridge between two neighbouring channels [m] (ASME "stayed plate", Eq. 6: it is NOT the
+         plate of the PCHE). The channel pitch is p = D_c + t2 (= LaboThapPy t_2).
+
     Reference
     ---------
     Structural Assessment of Printed Circuit Heat Exchangers in Supercritical CO2 
     Waste Heat Recovery Systems for Ship Applications (2022)
     
     WANG Jian, YAN Xinping, LU Mingjian, SUN Yuwei, WANG Jiawei
+    Journal of Thermal Science 31(3), 689-700, doi:10.1007/s11630-022-1493-0 (Fig. 3, Table 3: p 3, t 2,
+    D 2, t1 0.5, t2 1 mm).
     """
 
     E = 0.7 # Diffusion welding factor : 0.7 is a recommended value from source

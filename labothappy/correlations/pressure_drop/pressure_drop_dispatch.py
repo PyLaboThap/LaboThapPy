@@ -1,4 +1,13 @@
-# Adapt the import paths to where the dispatchers live.
+"""
+Pressure drop of one side of a heat exchanger, term by term (2026-11-29):
+  friction  (T1 + T2 + T6 + T10 + T11)  pressure_drop/friction/ (per-type dispatchers and banks), routed here
+  momentum  (T8 single phase, T9 two phase)  pressure_drop/momentum.py, distributed along the flow
+  gravity   (T7)  pressure_drop/gravity.py, distributed along the flow (elevation dz of the cell, from the model)
+  ports     (T4, localized at the ends)  pressure_drop/local_losses/ports.py, added by the model
+cell_pressure_drop gives the distributed terms of one cell.
+"""
+from labothappy.correlations.pressure_drop.momentum import momentum_pressure_drop
+from labothappy.correlations.pressure_drop.gravity import gravity_pressure_drop
 from labothappy.correlations.pressure_drop.friction.BPHE_DP import BPHE_DP
 from labothappy.correlations.pressure_drop.friction.STHE_DP import STHE_DP
 from labothappy.correlations.pressure_drop.friction.pipe_DP import pipe_DP
@@ -24,8 +33,8 @@ def _is_bare_tube_bank(htx, side, geom):
 
 
 def pressure_drop(AS, geom, cond, correlation):
-    """Frictional pressure drop [Pa] of one side of one cell, over the FULL flow length of the side
-    (the model scales it to the cell). Port losses are not included: see local_losses/ports.py (port_pressure_drop).
+    """FRICTIONAL pressure drop [Pa] of one side at the state of one cell, over the FULL flow length of the
+    side (cell_pressure_drop scales it to the cell). Momentum: cell_pressure_drop; ports: local_losses/ports.py.
 
     cond is a dictionary built by the model (_cond_dict): it holds G, phase and flow_state, and every
     field of CellConditions by name; for a single-phase pressure drop it also holds mu, D / rho (density).
@@ -80,6 +89,41 @@ def pressure_drop(AS, geom, cond, correlation):
 
     raise NotImplementedError(f"pressure_drop: heat exchanger type {htx!r} is not handled yet by the "
                               "three-level scheme ('BPHE', 'STHE', 'PCHE', 'TFHE', 'SPHE', 'SCHE', 'HCHE').")
+
+
+# =============================================================================
+# DISTRIBUTED TERMS OF ONE CELL: FRICTION + MOMENTUM + GRAVITY
+# =============================================================================
+
+def cell_pressure_drop(AS, geom, cond, correlation, frac, h_in, h_out, dz=0.0, void_fraction_model='Homogeneous'):
+    """Distributed pressure drop terms [Pa] of ONE cell of one side:
+        {'friction': frac x pressure_drop(AS, geom, cond, correlation),
+         'momentum': momentum term between the cell inlet and outlet,
+         'gravity':  g rho_m dz}
+    frac : length fraction of the cell [-]. dz : elevation change of the cell [m] (> 0 upward), computed by the
+    model (hex_MB: geom['dz'] of hex_geometry x frac). h_in / h_out : enthalpies [J/kg] at the cell inlet / outlet IN THE FLOW
+    DIRECTION (given separately: the model's cond['h_in'] / cond['h_out'] follow the enthalpy order, not
+    the flow); cond['p'] : mean pressure of the cell (both ends evaluated at it).
+    void_fraction_model : void fraction of the two-phase momentum flux and in-situ density (default 'Homogeneous').
+    Mass flux of the momentum term: see _momentum_mass_flux. The trial choice of the correlation
+    (choose_dp_correlation) uses the friction only: the momentum term is the same for every candidate."""
+    friction = frac * pressure_drop(AS, geom, cond, correlation)
+    G, factor = _momentum_mass_flux(geom, cond)
+    momentum = factor * momentum_pressure_drop(AS, G, h_in, h_out, cond['p'], void_fraction_model, geom)
+    gravity = gravity_pressure_drop(AS, h_in, h_out, cond['p'], dz, void_fraction_model, geom, G)
+    return {'friction': friction, 'momentum': momentum, 'gravity': gravity}
+
+
+def _momentum_mass_flux(geom, cond):
+    """(G [kg/m2/s], factor [-]) of the momentum term of one side. G = cond['G'] = m_dot / A_flow of the side
+    (hex_geometry: one channel / tube; STHE shell = Kern crossflow area; TFHE outer side = minimum free flow
+    area of the bank). TFHE outer side: Kays & London form for tube banks (Shah & Sekulic 2023 Eq. 4.431;
+    Wang & Chi 2000 Eq. 17): dP = G_c^2 (1 + sigma^2)/2 (1/rho_o - 1/rho_i), sigma = A_min / A_face
+    (geom['A_min'], geom['A_face'] from hex_geometry); factor 1 otherwise."""
+    htx, side = geom.get('HTX_Type'), cond.get('side', geom.get('side'))
+    if htx in ('TFHE', 'Tube&Fins') and side == 'fin':
+        return cond['G'], 0.5 * (1.0 + (geom['A_min'] / geom['A_face'])**2)
+    return cond['G'], 1.0
 
 
 # =============================================================================

@@ -152,7 +152,11 @@ class PCHESizingOpt(BaseComponent):
         P_max = max(self.inputs['P_su_H'], self.inputs['P_su_C'])*1.5
         T_max = max(self.inputs['T_su_H'], self.inputs['T_su_C'])*1.2
         
-        self.params['t_2'], self.params['t_3'] = t_2, t_3 = PCHE_thicknesses(self.params['D_ch'], P_max, T_max)
+        # Wang et al. (2022): t1 = wall above / below a channel, t2 = ridge between channels.
+        # LaboThapPy: t_2 = ridge (channel pitch D_ch + t_2), t_3 = solid between two stacked layers = 2 t1
+        # (plate thickness D_ch/2 + t_3)
+        t1, t2 = PCHE_thicknesses(self.params['D_ch'], P_max, T_max)
+        self.params['t_2'], self.params['t_3'] = t_2, t_3 = t2, 2 * t1
         self.params['L_ch'] = L_ch = self.params['L_x']/np.cos(np.pi*self.params['alpha']/180)
         
         self.params['n_p'] = n_p = np.floor((self.params['L_y']-t_3)/(self.params['D_ch']/2 + t_3))
@@ -242,7 +246,8 @@ class PCHESizingOpt(BaseComponent):
         P_max = max(self.inputs['P_su_H'], self.inputs['P_su_C']) * 1.5
         T_max = max(self.inputs['T_su_H'], self.inputs['T_su_C']) * 1.2
     
-        t_2, t_3 = PCHE_thicknesses(D_ch, P_max, T_max)
+        t1, t2 = PCHE_thicknesses(D_ch, P_max, T_max)
+        t_2, t_3 = t2, 2 * t1          # ridge; solid between two stacked layers (Wang et al. 2022, Fig. 3)
         L_ch = L_x / np.cos(np.pi * alpha / 180)
         n_p = int(np.floor((L_y - t_3) / (D_ch / 2 + t_3)))
         n_ch_p = int(np.floor((L_z - t_2) / (D_ch + t_2)))

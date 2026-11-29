@@ -50,7 +50,7 @@ def SPHE_picon_nunez_SP_DP(AS, geom, cond):
     Friction only: Minton's bracket [A + 1.5 + 16/L] (L in ft) is kept without the 16/L term
     (removed 2026-11-29). Once multiplied by L, 16 ft is a constant end loss, treated as the
     entrance / exit loss of the spiral (Basile 2026-11-29; Minton does not explain it, Sander's
-    equations are unpublished). The factor 1.5 is the spacer studs (Minton: 18 studs/ft2, 5/16 in):
+    equations are unpublished): local_losses/ports.py, spiral_end_DP. The factor 1.5 is the spacer studs (Minton: 18 studs/ft2, 5/16 in):
     form drag per unit length, kept."""
     _need_cond(cond, 'G', 'mu')
     from labothappy.correlations.convection.curved_pipe_HTC_correlation_bank import _R_curv

@@ -54,8 +54,8 @@ from labothappy.toolbox.heat_exchangers.hex_MB_charge_sensitive.hex_geometry imp
 
 from labothappy.correlations.convection.heat_transfer_coefficient_dispatch import (
     heat_transfer_coefficient, choose_htc_correlation, htc_correlation_parameters)
-from labothappy.correlations.pressure_drop.friction.pressure_drop_dispatch import (
-    pressure_drop, choose_dp_correlation, dp_correlation_parameters)
+from labothappy.correlations.pressure_drop.pressure_drop_dispatch import (
+    pressure_drop, cell_pressure_drop, choose_dp_correlation, dp_correlation_parameters)
 from labothappy.correlations.pressure_drop.local_losses.ports import port_pressure_drop
 from labothappy.correlations.properties.thermal_conductivity import conducticity_R1233zd
 
@@ -200,11 +200,11 @@ class _Side:
         # CoolProp states (re-created only if fluid or backend changes)
         self._AS_key = None
         self.AS = self.AS_sat = self.AS_heos = None
-        # pressure-drop profile: cumulative fraction of DP vs. normalised
+        # pressure-drop profile: cumulative pressure drop [Pa] vs. normalised
         # enthalpy measured from the side inlet (linear by default)
         self.DP = 0.0
-        self.dp_s = np.array([0.0, 1.0])
-        self.dp_f = np.array([0.0, 1.0])
+        self.dp_s = np.array([0.0, 1.0])     # pressure profile: normalised enthalpy from the side inlet ...
+        self.dp_f = np.array([0.0, 0.0])     # ... and cumulative pressure drop [Pa] (may decrease: gravity, momentum)
 
     @property
     def two_phase_possible(self):
@@ -252,7 +252,7 @@ class HexMB(BaseComponent):
         Geometry  : depends on HTX_Type (see get_required_parameters)
         Optional  : n_series, n_parallel (default 1), AS_Type ('HEOS' or
                     tabular 'BICUBIC&HEOS' by default), roughness [m],
-                    void_fraction_model (default 'Zivi'),
+                    void_fraction_model (default 'Homogeneous'; charge and momentum pressure drop),
                     Q_rtol (1e-6), DP_rtol (1e-3), max_outer_iter (30)
 
     **Inputs**: P_su_H, T_su_H (or h_su_H), m_dot_H, fluid_H and the same for C.
@@ -496,10 +496,10 @@ class HexMB(BaseComponent):
     # =========================================================================
 
     def _pressure(self, side, s):
-        """Pressure at normalised enthalpy s measured from the side inlet."""
-        if side.DP == 0.0:
-            return np.full_like(np.asarray(s, dtype=float), side.p_su)
-        return side.p_su - side.DP * np.interp(s, side.dp_s, side.dp_f)
+        """Pressure at normalised enthalpy s measured from the side inlet: inlet pressure minus the cumulative
+        pressure drop of the profile (dp_s, dp_f [Pa]), which may decrease along the side (gravity on a
+        downward flow, momentum recovery) and end below zero (pressure rise)."""
+        return side.p_su - np.interp(s, side.dp_s, side.dp_f)
 
     def _local_saturation_enthalpies(self, side, h_a, h_b):
         """Bubble and dew enthalpies at the local pressure (pressure drop
@@ -509,7 +509,7 @@ class HexMB(BaseComponent):
         out = []
         for Q_flag in (0, 1):
             h_sat = side.h_bub_su if Q_flag == 0 else side.h_dew_su
-            if side.DP > 0.0:
+            if np.any(side.dp_f != 0.0):
                 for _ in range(4):   # h_sat = h_sat(p(h_sat)): fixed point, converges in 2-3 steps
                     s = (h_sat - h_a) / (h_b - h_a) if side.name == 'C' else (h_b - h_sat) / (h_b - h_a)
                     side.AS_sat.update(CP.PQ_INPUTS, float(self._pressure(side, min(1.0, max(0.0, s)))), Q_flag)
@@ -677,10 +677,11 @@ class HexMB(BaseComponent):
             relax = 1.0 if it < 2 else 0.5
             converged = True
             for side in (self.H, self.C):
-                DP_new, s_new, f_new = new[side.name]
-                DP_new = self._limit_DP(side, DP_new)
-                converged &= abs(DP_new - side.DP) <= max(0.1, rtol * DP_new)
-                side.DP, side.dp_s, side.dp_f = side.DP + relax * (DP_new - side.DP), s_new, f_new
+                DP_new, s_new, f_new = self._limited_profile(side, *new[side.name])
+                converged &= abs(DP_new - side.DP) <= max(0.1, rtol * abs(DP_new))
+                old = np.interp(s_new, side.dp_s, side.dp_f)          # damped update of the whole profile
+                side.dp_s, side.dp_f = s_new, old + relax * (f_new - old)
+                side.DP = float(side.dp_f[-1])
             if converged:
                 break
         return res
@@ -1058,17 +1059,32 @@ class HexMB(BaseComponent):
     # =========================================================================
 
     def _port_dp(self, side):
-        """Port / manifold loss of a side [Pa], for the whole exchanger: evaluated once, at the inlet
-        state. Needs geom['D_port'] (and geom['n_passes']): without a port diameter it is 0, with a warning."""
-        if self.HTX_Type != 'BPHE':
-            return 0.0
+        """Port / nozzle / header loss of a side [Pa], for the whole exchanger (local_losses/ports.py): BPHE ports
+        (geom D_port), STHE shell nozzles (D_N_shell) and tube headers, PCHE headers, TFHE air-side duct nozzles
+        (A_duct), SPHE / SCHE ends (Minton). Without a port / nozzle / duct size: 0, with a warning.
+        cond: inlet state (D, T, cp, mu; None when the state has no such property) and, once the cells have
+        been computed, the outlet state of the side (T_out, p_out, cp_out, D_out; used by the TFHE outlet nozzle)."""
         AS = self._state(side, side.h_su, side.p_su)
-        return port_pressure_drop(side.geom, {'m_dot': side.m_dot, 'D': AS.rhomass()})
+        cond = {'m_dot': side.m_dot, 'G': side.G, 'p': side.p_su, 'D': AS.rhomass(), 'T': AS.T()}
+        for key, prop in (('mu', AS.viscosity), ('cp', AS.cpmass)):
+            try:
+                cond[key] = prop()
+            except Exception:
+                cond[key] = None          # e.g. two-phase inlet state: Re -> infinity limit in the header losses
+        h_out = getattr(self, 'h_co' if side.name == 'C' else 'h_ho', None)
+        if h_out is not None:                   # outlet state of the side (last computed cells)
+            p_out = side.p_su - side.DP
+            AS = self._state(side, h_out, p_out)
+            cond.update(p_out=p_out, D_out=AS.rhomass(), T_out=AS.T())
+            try:
+                cond['cp_out'] = AS.cpmass()
+            except Exception:
+                pass
+        return port_pressure_drop(side.geom, cond)
 
     def _init_pressure_drops(self):
         DP_type = self.params.get('DP_type')
         for side in (self.H, self.C):
-            side.dp_s, side.dp_f = np.array([0.0, 1.0]), np.array([0.0, 1.0])
             if DP_type is None:
                 side.DP = 0.0
             elif DP_type == "User-Defined":
@@ -1077,6 +1093,7 @@ class HexMB(BaseComponent):
             else:
                 side.DP = self._inlet_pressure_drop(side)
             side.DP = self._limit_DP(side, side.DP)
+            side.dp_s, side.dp_f = np.array([0.0, 1.0]), np.array([0.0, side.DP])     # linear first profile
 
     def _inlet_pressure_drop(self, side):
         """Pressure drop of the whole side evaluated at the inlet state (friction + port losses)."""
@@ -1097,17 +1114,23 @@ class HexMB(BaseComponent):
     def _distributed_pressure_drops(self):
         """Cell-by-cell pressure drops for the current (converged) cells.
         Returns the new totals and updates the pressure profiles.
-        The friction of a cell is the friction over the full flow length times the length fraction of the
-        cell; the port losses are added once per side, half in the cell of the inlet end and half in the
-        cell of the outlet end."""
+        Distributed terms of a cell (cell_pressure_drop): friction = friction over the full flow length times
+        the length fraction of the cell; momentum = acceleration between the cell inlet and outlet; gravity =
+        g rho_m dz, dz = geom['dz'] (total elevation change of the side, hex_geometry) x length fraction.
+        void_fraction_model (default 'Homogeneous'): momentum flux and in-situ density. The port
+        losses are added once per side, half in the cell of the inlet end and half in the cell of the outlet end.
+        Terms kept per cell: side.DPvec_fric, side.DPvec_mom, side.DPvec_grav, side.DPvec_port (sum =
+        side.DPvec), totals in self.DP_detail = {'H': {'friction', 'momentum', 'gravity', 'ports'}, 'C': {...}} [Pa]."""
         frac = self.w / np.sum(self.w)          # length fraction of every cell
+        vf_model = self.params.get('void_fraction_model', 'Homogeneous')
+        self.DP_detail = {}
         # self.correlations keeps the pressure drop correlations of the cells of the LAST evaluation
         # (the entries of the inlet estimate and of the previous outer iterations are removed)
         for label in [k for k in self.correlations if k.endswith(' dp')]:
             del self.correlations[label]
         new = {}
         for side in (self.H, self.C):
-            DPvec = np.empty(self.n_cells)
+            DPvec_fric, DPvec_mom, DPvec_grav = np.empty(self.n_cells), np.empty(self.n_cells), np.empty(self.n_cells)
             for k in range(self.n_cells):
                 phase = side.phases[k]
                 cond = self._cell_conditions(side, k)
@@ -1116,19 +1139,28 @@ class HexMB(BaseComponent):
                 geom_k = side.geom
                 if side.name in self._R_cells:             # curved channels: radius of curvature of the cell
                     geom_k = {**side.geom, 'R_curv': float(self._R_cells[side.name][k])}
-                DPvec[k] = frac[k] * pressure_drop(AS, geom_k, cond_d,
-                                                   self._phase_correlation(side, phase, 'dp'))
+                # enthalpy vectors go from low to high: the hot fluid flows from h_out to h_in
+                h_in, h_out = (cond.h_in, cond.h_out) if side.name == 'C' else (cond.h_out, cond.h_in)
+                dz = side.geom.get('dz', 0.0) * frac[k]       # elevation change of the cell [m] (> 0 upward)
+                terms = cell_pressure_drop(AS, geom_k, cond_d, self._phase_correlation(side, phase, 'dp'),
+                                           frac[k], h_in, h_out, dz, vf_model)
+                DPvec_fric[k], DPvec_mom[k], DPvec_grav[k] = terms['friction'], terms['momentum'], terms['gravity']
             port = self._port_dp(side)
             i_in, i_out = (0, -1) if side.name == 'C' else (-1, 0)     # inlet end of the cell vectors
-            DPvec[i_in] += 0.5 * port
-            DPvec[i_out] += 0.5 * port
-            side.DPvec = DPvec
+            DPvec_port = np.zeros(self.n_cells)
+            DPvec_port[i_in] += 0.5 * port
+            DPvec_port[i_out] += 0.5 * port
+            DPvec = DPvec_fric + DPvec_mom + DPvec_grav + DPvec_port
+            side.DPvec, side.DPvec_fric, side.DPvec_mom = DPvec, DPvec_fric, DPvec_mom
+            side.DPvec_grav, side.DPvec_port = DPvec_grav, DPvec_port
+            self.DP_detail[side.name] = {'friction': float(DPvec_fric.sum()), 'momentum': float(DPvec_mom.sum()),
+                                         'gravity': float(DPvec_grav.sum()), 'ports': float(port)}
             # cumulative profile from the side inlet (cold: index 0, hot: last index)
             s_cells = self.hnorm_c if side.name == 'C' else (1.0 - self.hnorm_h)[::-1]
             dp_from_inlet = DPvec if side.name == 'C' else DPvec[::-1]
             total = float(np.sum(DPvec))
             cum = np.concatenate([[0.0], np.cumsum(dp_from_inlet)])
-            new[side.name] = (total, s_cells, cum / total if total > 0 else s_cells)
+            new[side.name] = (total, s_cells, cum)          # cumulative pressure drop [Pa] from the side inlet
         self.DPvec_h, self.DPvec_c = self.H.DPvec, self.C.DPvec
         return new
 
@@ -1137,7 +1169,14 @@ class HexMB(BaseComponent):
             warnings.warn(f"{side.label} side pressure drop ({DP:.0f} Pa) above 80% of the inlet "
                           f"pressure; limited to that value.", stacklevel=3)
             return 0.8 * side.p_su
-        return max(DP, 0.0)
+        return DP                     # may be negative: pressure rise (gravity on a downward flow, deceleration)
+
+    def _limited_profile(self, side, DP, s, f):
+        """(DP, s, f) of a new distributed profile, the total limited by _limit_DP (profile scaled with it)."""
+        DP_lim = self._limit_DP(side, DP)
+        if DP_lim != DP:
+            f = f * (DP_lim / DP)
+        return DP_lim, s, f
 
     # =========================================================================
     # SOLVE
@@ -1187,9 +1226,8 @@ class HexMB(BaseComponent):
             new = self._distributed_pressure_drops()
             updates, converged = [], True
             for side in (H, C):
-                DP_new, s, f = new[side.name]
-                DP_new = self._limit_DP(side, DP_new)
-                converged &= abs(DP_new - side.DP) <= max(1.0, rtol_dp * DP_new)
+                DP_new, s, f = self._limited_profile(side, *new[side.name])
+                converged &= abs(DP_new - side.DP) <= max(1.0, rtol_dp * abs(DP_new))
                 updates.append((side, DP_new, s, f))
             if converged:
                 break
