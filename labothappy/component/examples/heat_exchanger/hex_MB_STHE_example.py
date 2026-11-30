@@ -26,7 +26,7 @@ start_time = time.time()
 
 "HTX Instanciation"
 
-case_study = 'Methanol'
+case_study = 'R134a'
 n_disc = 30
         
 # # -------------------------------------------------------------------------------------------------------------

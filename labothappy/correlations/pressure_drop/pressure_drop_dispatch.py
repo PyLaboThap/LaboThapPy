@@ -6,7 +6,7 @@ Pressure drop of one side of a heat exchanger, term by term (2026-11-29):
   ports     (T4, localized at the ends)  pressure_drop/local_losses/ports.py, added by the model
 cell_pressure_drop gives the distributed terms of one cell.
 """
-from labothappy.correlations.pressure_drop.momentum import momentum_pressure_drop
+from labothappy.correlations.pressure_drop.momentum import pressure_drop_pipe_momentum
 from labothappy.correlations.pressure_drop.gravity import gravity_pressure_drop
 from labothappy.correlations.pressure_drop.friction.BPHE_DP import BPHE_DP
 from labothappy.correlations.pressure_drop.friction.STHE_DP import STHE_DP
@@ -109,7 +109,7 @@ def cell_pressure_drop(AS, geom, cond, correlation, frac, h_in, h_out, dz=0.0, v
     (choose_dp_correlation) uses the friction only: the momentum term is the same for every candidate."""
     friction = frac * pressure_drop(AS, geom, cond, correlation)
     G, factor = _momentum_mass_flux(geom, cond)
-    momentum = factor * momentum_pressure_drop(AS, G, h_in, h_out, cond['p'], void_fraction_model, geom)
+    momentum = factor * pressure_drop_pipe_momentum(AS, G, h_in, h_out, cond['p'], void_fraction_model, geom)
     gravity = gravity_pressure_drop(AS, h_in, h_out, cond['p'], dz, void_fraction_model, geom, G)
     return {'friction': friction, 'momentum': momentum, 'gravity': gravity}
 

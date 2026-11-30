@@ -5,9 +5,9 @@ import numpy as np
 from labothappy.component.base_component import BaseComponent
 from labothappy.connector.mass_connector import MassConnector
 
-from correlations.pressure_drop.local_losses.curved_elbow import pressure_drop_curved_elbow
-from correlations.properties.dimensionless import compute_reynolds
-from labothappy.correlations.void_fraction.void_fraction import compute_void_fraction
+from labothappy.correlations.pressure_drop.local_losses.curved_elbow import pressure_drop_curved_elbow
+from labothappy.correlations.properties.dimensionless import compute_reynolds
+from labothappy.correlations.properties.two_phase import compute_two_phase_density
 
 # ============================================================================
 # MODELICA DISSIPATION LIBRARY PORT: Curved Bends
@@ -149,9 +149,9 @@ class CurvedElbow(BaseComponent):
         rho_l = AS_sat_l.rhomass()
         rho_g = AS_sat_g.rhomass()
 
-        # Homogeneous density
-        alpha_h = compute_void_fraction(self.AS, self.params, void_fraction_model='Homogeneous')
-        rho_h = 1.0 / (alpha_h / rho_g + (1.0 - alpha_h) / rho_l)
+        # Homogeneous density: rho_h = 1 / (x/rho_g + (1-x)/rho_l)
+        # (= alpha_h rho_g + (1 - alpha_h) rho_l with the homogeneous void fraction alpha_h)
+        rho_h = compute_two_phase_density(x, rho_l, rho_g)
 
         A_cross = PI * self.params['D']**2 / 4 # Cross-sectional area [m²]
         v = self.su.m_dot / (rho_h * A_cross) # Mean velocity [m/s]
@@ -190,8 +190,8 @@ class CurvedElbow(BaseComponent):
         print("ELBOW (CURVED BEND) RESULTS")
         print("=" * 70)
         print(f"Diameter D        : {self.params['D']*1e3:.2f} mm")
-        print(f"Bend angle        : {self.params['angle']:.1f}°")
-        print(f"Curvature ratio   : {self.params['R0_D']:.2f}")
+        print(f"Bend angle        : {self.params['delta']:.1f}°")
+        print(f"Curvature ratio   : {self.params['R0'] / self.params['D']:.2f}")
         print(f"Velocity          : {self.velocity:.2f} m/s")
         print(f"Reynolds number   : {self.Re:.0f}")
         
