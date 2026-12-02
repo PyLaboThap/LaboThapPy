@@ -60,10 +60,10 @@ C_Dh = (4*C_canal_t*w)/(2*C_canal_t+2*w)
 H_Dh = (4*H_canal_t*w)/(2*H_canal_t+2*w)
     
 HX.set_parameters(
-    A_htx=0.752, L_HTX=0.393, V_HTX=0.9*1e-3, Flow_Type = 'CounterFlow',
-    A_canal_h=H_CS, A_canal_c=C_CS, D_h=H_Dh, 
-    k_plate=45, t_plate=0.0008, n_plates = 10,
-    co_pitch=0.005, chevron_angle=20*np.pi/180, fouling=98.51/1000
+    A_H=0.752, A_C=0.752, L=0.393, V=0.9*1e-3, Flow_Type = 'CounterFlow',
+    A_flow_H=H_CS, A_flow_C=C_CS, Dh_H=H_Dh, Dh_C=C_Dh,
+    k_wall=45, t_p=0.0008, n_p = 10,
+    Lambda=0.005, beta=20*np.pi/180, R_f=98.51/1000
 )
 
 # Solve the expander component
@@ -71,5 +71,3 @@ HX.solve()
 HX.print_setup()
 HX.print_results()
 
-fig = HX.plot_Ts(choose_HX_side='H')
-fig.show()

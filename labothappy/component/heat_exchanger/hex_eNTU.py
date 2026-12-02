@@ -5,13 +5,16 @@ Created on Tue Jul 30 14:32:39 2024
 @author: Basile
 """
 
-from component.base_component import BaseComponent
+from labothappy.component.base_component import BaseComponent
 
-from correlations.convection.pipe_htc import gnielinski_pipe_htc 
-from correlations.heat_exchanger.e_NTU import e_NTU
+# In-channel single-phase HTC: pipe correlations on the hydraulic diameter (former gnielinski_pipe_htc)
+from labothappy.correlations.convection.pipe_HTC import pipe_HTC
+from labothappy.correlations.heat_exchanger.e_NTU import e_NTU
 
-from connector.mass_connector import MassConnector
-from connector.heat_connector import HeatConnector
+from labothappy.connector.mass_connector import MassConnector
+from labothappy.connector.heat_connector import HeatConnector
+
+import warnings
 
 import CoolProp.CoolProp as CP
 
@@ -50,19 +53,31 @@ class HexeNTU(BaseComponent):
 
     **Parameters**:
             
-        Flow_Type : Flow configuration of the fluid ('CounterFlow', 'CrossFlow', 'Shell&Tube', 'ParallelFlow') [-]
-        A_htx: Total heat exchange area [m²]
-        L_HTX: Length of the heat exchanger [m]
-        V_HTX: Volume of the heat exchanger [m³]
-        A_canal_H: Cross-sectional area of hot fluid channels [m²]
-        A_canal_C: Cross-sectional area of cold fluid channels [m²]
-        D_h: Hydraulic diameter [m]
-        k_plate: Thermal conductivity of the separating plate [W/m.K]
-        t_plate: Thickness of the separating plate [m]
-        n_plates: Number of plates [-]
-        co_pitch: Plate corrugation pitch [m]
-        chevron_angle: Plate chevron angle [degrees]
-        fouling: Fouling resistance [m².K/W]
+        Flow_Type : Flow configuration, names of correlations.heat_exchanger.e_NTU: 'CounterFlow',
+                    'ParallelFlow', 'CrossFlow_Unmixed', 'CrossFlow_Mixed', 'ShellAndTube_1_2',
+                    'ShellAndTube_n_passes' (+ parameter n_shell_pass) [-]
+        (names of hex_MB / hex_geometry, 2026-12-02; former names in brackets)
+        A_H, A_C: Heat transfer area of the hot / cold side [m²] (former A_htx, one area for both sides)
+        L: Flow length of the channels [m] (former L_HTX)
+        A_flow_H, A_flow_C: Flow cross-section of the hot / cold side [m²] (former A_canal_h, A_canal_c)
+        Dh_H, Dh_C: Hydraulic diameter of the hot / cold channels [m] (former D_h, one value for both sides)
+        k_wall: Thermal conductivity of the separating wall (plate) [W/m.K] (former k_plate)
+        t_p: Thickness of the separating wall (plate) [m] (former t_plate)
+        R_f: Fouling resistance [m².K/W], referred to A_H (former fouling)
+
+        Optional (not used by the calculation, kept in params):
+        V: Volume of the heat exchanger [m³] (former V_HTX)
+        n_p: Number of plates [-] (former n_plates)
+        Lambda: Corrugation pitch (wavelength) [m] (former co_pitch)
+        beta: Chevron angle [rad] (former chevron_angle)
+        HTC_correlation_H, HTC_correlation_C: single-phase in-channel correlation of each side
+            (correlations.convection.pipe_HTC, table 'SP', on the hydraulic diameter Dh of the side and the
+            length L). Default 'Gnielinski' (the former gnielinski_pipe_htc); None or 'auto' = automatic
+            choice of pipe_HTC (select_pipe_HTC).
+
+    **Heat transfer coefficients**: properties at the inlet state of each side (bulk), mass flux
+        G = m_dot / A_flow of the side, no wall-viscosity correction (mu_w = mu).
+        UA = 1 / (1/(h_H A_H) + 1/(h_C A_C) + t_p/(k_wall A_H) + R_f/A_H).
 
     **Inputs**:
 
@@ -104,17 +119,29 @@ class HexeNTU(BaseComponent):
 
     def get_required_parameters(self):
         """ Returns the list of required parameters to describe the geometry and physical configuration """
-        return ['A_htx', 'L_HTX', 'V_HTX', 'Flow_Type',
-                'A_canal_h', 'A_canal_c', 'D_h',
-                'k_plate', 't_plate', 'n_plates',
-                'co_pitch', 'chevron_angle', 'fouling']
+        return ['A_H', 'A_C', 'L', 'Flow_Type',
+                'A_flow_H', 'A_flow_C', 'Dh_H', 'Dh_C',
+                'k_wall', 't_p', 'R_f']
     
     def solve(self):
         self.check_calculable()
         self.check_parametrized()
         
-        self.AS_H = CP.AbstractState('HEOS', self.su_H.fluid)
-        self.AS_C = CP.AbstractState('HEOS', self.su_C.fluid)
+        # CoolProp states: same backend as the inlet connector. Incompressible fluid ('INCOMP::Name'):
+        # INCOMP backend with the short name 'Name'; otherwise HEOS.
+        self.incomp_H = False
+        self.incomp_C = False
+        if self.calculable:
+            self.incomp_H = self.su_H.AS.backend_name() == 'IncompressibleBackend'
+            self.incomp_C = self.su_C.AS.backend_name() == 'IncompressibleBackend'
+        if self.incomp_H:
+            self.AS_H = CP.AbstractState('INCOMP', self.su_H.fluid.split('::')[-1])
+        else:
+            self.AS_H = CP.AbstractState('HEOS', self.su_H.fluid)
+        if self.incomp_C:
+            self.AS_C = CP.AbstractState('INCOMP', self.su_C.fluid.split('::')[-1])
+        else:
+            self.AS_C = CP.AbstractState('HEOS', self.su_C.fluid)
         
         
         if self.calculable and self.parametrized:
@@ -160,13 +187,31 @@ class HexeNTU(BaseComponent):
 
 
             
-            G_h = self.su_H.m_dot/self.params['A_canal_h']
-            G_c = self.su_C.m_dot/self.params['A_canal_c']
+            G_h = self.su_H.m_dot/self.params['A_flow_H']
+            G_c = self.su_C.m_dot/self.params['A_flow_C']
                         
-            h_h = gnielinski_pipe_htc(mu_h, Pr_h, Pr_h, k_h, G_h, self.params['D_h'], self.params['L_HTX'])[0]
-            h_c = gnielinski_pipe_htc(mu_c, Pr_c, Pr_c, k_c, G_c, self.params['D_h'], self.params['L_HTX'])[0]
+            # Channel of each side = equivalent tube of diameter Dh of the side and length L
+            geom_channel_H = {'D_t_i': self.params['Dh_H'], 'Dh': self.params['Dh_H'],
+                              'L_t': self.params['L'], 'L': self.params['L']}
+            geom_channel_C = {'D_t_i': self.params['Dh_C'], 'Dh': self.params['Dh_C'],
+                              'L_t': self.params['L'], 'L': self.params['L']}
 
-            AU = (1/(self.params['A_htx']*h_h) + 1/(self.params['A_htx']*h_c) + self.params['t_plate']/(self.params['k_plate']*self.params['A_htx']) + self.params['fouling']/self.params['A_htx'])**(-1)         
+            # (the former call passed Pr in the place of the wall viscosity mu_w: Sieder-Tate factor
+            #  (mu/Pr)^0.14 instead of 1; here mu_w = mu, no wall correction)
+            choice_h = self.params.get('HTC_correlation_H', 'Gnielinski')
+            cond_h = {'G': G_h, 'mu': mu_h, 'Pr': Pr_h, 'k': k_h, 'T_w': T_w, 'heating': False}
+            self.AS_H.update(CP.HmassP_INPUTS, self.su_H.h, self.su_H.p)
+            h_h = pipe_HTC(self.AS_H, geom_channel_H, cond_h, 'SP', {'SP': choice_h})
+
+            choice_c = self.params.get('HTC_correlation_C', 'Gnielinski')
+            cond_c = {'G': G_c, 'mu': mu_c, 'Pr': Pr_c, 'k': k_c, 'T_w': T_w, 'heating': True}
+            self.AS_C.update(CP.HmassP_INPUTS, self.su_C.h, self.su_C.p)
+            h_c = pipe_HTC(self.AS_C, geom_channel_C, cond_c, 'SP', {'SP': choice_c})
+
+            self.h_h = h_h
+            self.h_c = h_c
+
+            AU = (1/(self.params['A_H']*h_h) + 1/(self.params['A_C']*h_c) + self.params['t_p']/(self.params['k_wall']*self.params['A_H']) + self.params['R_f']/self.params['A_H'])**(-1)         
 
             NTU = AU/C_min
                         
@@ -178,42 +223,34 @@ class HexeNTU(BaseComponent):
             # h_c_Th = PropsSI('H','T',self.su_hot.T,'P',self.su_cold.p,self.su_cold.fluid)
             # h_h_Tc = PropsSI('H','T',self.su_cold.T,'P',self.su_hot.p,self.su_hot.fluid)
             
-            self.AS_C.update(CP.PT_INPUTS, self.su_C.p, self.su_H.T)
-            h_c_Th = self.AS_C.hmass()
-            
-            self.AS_H.update(CP.PT_INPUTS, self.su_H.p, self.su_C.T)
-            h_h_Tc = self.AS_H.hmass()
+            # Enthalpy of each fluid at the inlet temperature of the other one. An incompressible fluid
+            # is defined only on its temperature range (CoolProp INCOMP tables): outside it, the
+            # enthalpy change is extrapolated with the inlet cp, with a warning.
+            try:
+                self.AS_C.update(CP.PT_INPUTS, self.su_C.p, self.su_H.T)
+                h_c_Th = self.AS_C.hmass()
+            except ValueError:
+                if not self.incomp_C:
+                    raise
+                warnings.warn(f"hex_eNTU: T_su_H = {self.su_H.T:.2f} K outside the range of the "
+                              f"incompressible fluid {self.su_C.fluid}: h(T_su_H) extrapolated with cp.")
+                h_c_Th = self.su_C.h + cp_c*(self.su_H.T - self.su_C.T)
+
+            try:
+                self.AS_H.update(CP.PT_INPUTS, self.su_H.p, self.su_C.T)
+                h_h_Tc = self.AS_H.hmass()
+            except ValueError:
+                if not self.incomp_H:
+                    raise
+                warnings.warn(f"hex_eNTU: T_su_C = {self.su_C.T:.2f} K outside the range of the "
+                              f"incompressible fluid {self.su_H.fluid}: h(T_su_C) extrapolated with cp.")
+                h_h_Tc = self.su_H.h - cp_h*(self.su_H.T - self.su_C.T)
 
             
             
-            # DH_pc_c = PropsSI('H','Q',1,'P',self.su_cold.p,self.su_cold.fluid) - PropsSI('H','Q',0,'P',self.su_cold.p,self.su_cold.fluid)
-            
-            self.AS_C.update(CP.PQ_INPUTS, self.su_C.p, 0)
-            h_l_cold = self.AS_C.hmass()
-            
-            self.AS_C.update(CP.PQ_INPUTS, self.su_C.p, 1)
-            h_v_cold = self.AS_C.hmass()
-            
-            DH_pc_c = h_v_cold - h_l_cold
+            # (the latent heats DH_pc_c / DH_pc_h computed here before were never used, and the
+            #  saturation call failed for an incompressible cold fluid or a supercritical pressure)
 
-
-            # Special case for incompressibles
-            if "INCOMP" not in self.su_H.fluid:
-                # DH_pc_h = PropsSI('H','Q',1,'P',self.su_hot.p,self.su_hot.fluid) - PropsSI('H','Q',0,'P',self.su_hot.p,self.su_hot.fluid)
-                
-                self.AS_H.update(CP.PQ_INPUTS, self.su_H.p, 0)
-                h_l_hot = self.AS_H.hmass()
-                
-                self.AS_H.update(CP.PQ_INPUTS, self.su_H.p, 1)
-                h_v_hot = self.AS_H.hmass()
-                
-                DH_pc_h = h_v_hot - h_l_hot
-
-            else:
-                DH_pc_h = 0
-            
-            
-            
             Qmax_c = self.su_C.m_dot*((h_c_Th - self.su_C.h))
             Qmax_h = self.su_H.m_dot*((self.su_H.h - h_h_Tc))
                         

@@ -446,8 +446,10 @@ class HexMB(BaseComponent):
     def _setup_fluids(self):
         """CoolProp states, inlet states, supercritical flags and saturation data."""
         for side, su in ((self.H, self.su_H), (self.C, self.su_C)):
-            side.fluid = su.fluid
             side.incomp = su.AS.backend_name() == 'IncompressibleBackend'
+            # CoolProp name of the fluid: the connector keeps 'INCOMP::Name' for an incompressible
+            # fluid, the INCOMP AbstractState takes 'Name' (the outlet connectors get su.fluid)
+            side.fluid = su.fluid.split('::')[-1] if side.incomp else su.fluid
             if side.incomp:
                 backend = "INCOMP"
             else:
@@ -1317,12 +1319,12 @@ class HexMB(BaseComponent):
             self.void_fraction_H = self.void_fraction_C = np.nan
 
         self.ex_H.reset()
-        self.ex_H.set_fluid(H.fluid)
+        self.ex_H.set_fluid(self.su_H.fluid)         # name as in the connector ('INCOMP::...' kept)
         self.ex_H.set_p(self.pvec_h[0])
         self.ex_H.set_h(self.hvec_h[0])
         self.ex_H.set_m_dot(H.m_dot)
         self.ex_C.reset()
-        self.ex_C.set_fluid(C.fluid)
+        self.ex_C.set_fluid(self.su_C.fluid)
         self.ex_C.set_p(self.pvec_c[-1])
         self.ex_C.set_h(self.hvec_c[-1])
         self.ex_C.set_m_dot(C.m_dot)

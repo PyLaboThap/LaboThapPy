@@ -131,7 +131,6 @@ def PCHE_header_DP(geom, cond):
     dp = tube_bundle_entrance_exit_DP(cond['G'], cond['D'], cond['D'], geom['Dh'], sigma, cond.get('mu'))
     return dp * geom.get('n_series', 1)
 
-
 def TFHE_air_nozzle_DP(geom, cond):
     """Inlet duct -> bank face and bank face -> outlet duct of the outer (air) side of a TFHE [Pa], x n_series:
     isentropic (loss-free) nozzle / diffuser of isentropic_nozzle.nozzle (Basile's toolbox model, corrected):

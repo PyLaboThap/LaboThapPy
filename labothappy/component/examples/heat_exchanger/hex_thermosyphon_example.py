@@ -33,6 +33,6 @@ HP_HTX.set_parameters(
                       )
 
 # Solve
-HP_HTX.solve(230 + 273.15, 245 + 273.15, n_it_max = 20, print_flag = 1)
-HP_HTX.plot_disc()
+HP_HTX.solve(230 + 273.15, 250 + 273.15, n_it_max = 20, print_flag = 0)
+# HP_HTX.plot_disc()
 

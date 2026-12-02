@@ -4,7 +4,8 @@ Finned-side pressure drop of tube & fins heat exchangers (TFHE), (AS, geom, cond
 
 Source : Handbook for transversely finned tube heat exchanger design,
          E. Pis'mennyi, G. Polupan, I. Carvajal-Mariscal, F. Sanchez-Silva, I. Pioro.
-         Staggered bank of transversely finned tubes (annular or square fins: same formula).
+         Staggered bank of transversely finned tubes (annular or square fins: same formula,
+         square fins with the equivalent fin height of Eq. 3.12).
 
 Returns the pressure drop [Pa] of the WHOLE bank (all rows crossed by the gas), friction only.
 
@@ -21,40 +22,162 @@ _NEEDED = ('D_t_o', 'L_t', 'D_f_o', 't_f', 'f_density', 'n_t', 'n_rows', 'n_pass
 
 
 def TFHE_pismennyi_DP(AS, geom, cond):
-    miss = [k for k in _NEEDED if k not in geom] + [k for k in ('m_dot', 'rho', 'mu') if k not in cond]
+    """
+    Calculates the gas-side frictional pressure drop of a staggered bundle of transversely finned
+    tubes (annular or square fins) using the Pis'mennyi et al. (2016) handbook method.
+
+    Parameters
+    ----------
+    AS : CoolProp AbstractState
+        Not used, kept for the common (AS, geom, cond) interface.
+    geom : dict
+        Geometry dictionary with the following keys (SI units):
+        - 'D_t_o' : float, outer tube diameter [m]
+        - 't_f' : float, fin thickness [m]
+        - 'D_f_o' : float, outer fin diameter D (annular fins) or side c_sq of square fin [m]
+        - 'f_density' : float, number of fins per metre of tube [1/m]
+        - 'L_t' : float, length of one tube inside the gas duct [m]
+        - 'w' : float, width of the gas duct (bundle width) [m]
+        - 'n_t' : float, total number of tubes [-]
+        - 'n_rows' : float, rows per pass [-]
+        - 'n_passes' : float, passes [-]
+        - 'P_V' : float, transverse tube pitch S1 [m]
+        - 'P_H' : float, longitudinal tube pitch S2 [m]
+        - 'fin_type' : str, optional, 'Annular' (default) or 'Square' (case insensitive)
+        - 'n_parallel' : float, optional, number of parallel banks (default 1)
+        - 'n_series' : float, optional, number of banks in series (default 1)
+    cond : dict
+        Condition dictionary with the following keys (SI units):
+        - 'm_dot' : float, gas mass flow rate of the WHOLE finned side [kg/s]
+        - 'rho' : float, gas density [kg/m3]
+        - 'mu' : float, gas DYNAMIC viscosity [Pa.s]
+
+    Returns
+    -------
+    float
+        Friction (aerodynamic) pressure drop of the WHOLE bank [Pa], all z2 rows, times n_series.
+        No acceleration, no gravity, no inlet/outlet duct losses.
+
+    Reference
+    ---------
+    Pis'mennyi E., Polupan G., Carvajal-Mariscal I., Sanchez-Silva F., Pioro I. (2016).
+    Handbook for Transversely Finned Tube Heat Exchanger Design. Academic Press (Elsevier),
+    ISBN 978-0-12-804397-4 (chapter 3 doi 10.1016/B978-0-12-804397-4.00003-3).
+    Chapter 2 section 2.4.2 (gas velocity, Eqs. 2.20-2.24) and Chapter 3 (aerodynamic
+    resistance, Eqs. 3.1-3.4, 3.9-3.13, 3.15).
+    Staggered bundles only (the in-line Eqs. 3.5-3.8 and 3.14 are NOT implemented).
+
+    Validity Range
+    --------------
+    - 5e3 <= Re_eq <= 6e4
+    - Staggered bundles only
+    - Gases (air, flue gases); circular, helical or square fins.
+
+    Definitions
+    -----------
+    - Reynolds number on the equivalent diameter d_eq of the most contracted cross-section
+      (Eqs. 3.10-3.11) and velocity u_g in the minimum free area (Eqs. 2.20-2.24),
+      KINEMATIC viscosity, bulk gas properties at the mean gas temperature.
+    - xi_0 is a per-row Euler-type resistance coefficient (not a Darcy or Fanning factor).
+    - Independent implementation check: worked example of the handbook section 7.5 (Table 7.1):
+      Ver. 1 1400 Pa, Ver. 2 932 Pa.
+    """
+    # Check for missing keys in geom and cond
+    miss = [k for k in _NEEDED if k not in geom]
+    miss = miss + [k for k in ('m_dot', 'rho', 'mu') if k not in cond]
     if miss:
         raise KeyError(f"TFHE DP: missing {miss} in geom / cond.")
-    D, t, L = geom['D_t_o'], geom['t_f'], geom['L_t']
-    S_1, S_2 = geom['P_V'], geom['P_H']
-    S_m = np.sqrt(S_1 * S_2)
-    N_rows = geom['n_rows']
-    rho, mu = cond['rho'], cond['mu']
 
-    "Gas velocity - flow area"
-    Fin_L = (geom['D_f_o'] - D) / 2
-    n_f = L * geom['f_density'] - 1
-    s = (L - n_f * t) / (n_f + 1)                                   # fin spacing
-    n_tpr = geom['n_t'] / (N_rows * geom['n_passes'])                # tubes per row
-    D_fin_c = D + 2 * Fin_L * t / s                                       # conventional fin diameter
-    diag = np.sqrt(2) * S_m
-    psi_c = (S_m - D_fin_c) / (diag - D_fin_c)
-    S_free = L * geom['w'] - n_tpr * D_fin_c * L
-    S_flow = S_free * (2 / psi_c) if psi_c > 2 else S_free
-    u = cond['m_dot'] / geom.get('n_parallel', 1) / rho / S_flow
+    # Step 1. Geometry substitutions and definitions
+    d = geom['D_t_o']
+    delta = geom['t_f']
+    D_f_o = geom['D_f_o']
+    f_density = geom['f_density']
+    L_t = geom['L_t']
+    w = geom['w']
+    n_t = geom['n_t']
+    n_rows = geom['n_rows']
+    n_passes = geom['n_passes']
+    S1 = geom['P_V']
+    S2 = geom['P_H']
 
-    "Resistance coefficient of one tube row"
-    fact_1 = np.pi * (D * s + 2 * Fin_L * t + 2 * Fin_L * (Fin_L + D))
-    fact_2 = S_m * s - (D * s + 2 * Fin_L * t)
-    A_totF = fact_1 / fact_2                                              # reduced developed surface
-    n = 0.17 * A_totF ** 0.25 * (S_1 / S_2) ** 0.57 * np.exp(-0.36 * (S_1 / S_2))
-    C_r = 2.8 * A_totF ** 0.53 * (S_1 / S_2) ** 1.3 * np.exp(-0.9 * (S_1 / S_2))
-    C_z = 1.0 if N_rows >= 6 else np.exp(0.1 * (6 / N_rows - 1))
-    D_eq = 2 * (s * (S_m - D) - 2 * Fin_L * t) / (2 * Fin_L + s)
-    xi_o = C_z * C_r * (u * D_eq / mu) ** (-n)
+    s_r = 1 / f_density
+    l_r = (D_f_o - d) / 2
+    z2 = n_rows * n_passes
+    z1 = n_t / z2
 
-    C_op = 1.1       # real operating conditions of the heat-transfer surface (value of the handbook)
-    return geom.get('n_series', 1) * C_op * xi_o * geom['n_passes'] * N_rows * rho * u ** 2 / 2
+    # Step 2. Conventional diameter of the finned tube, Eq. 2.22
+    term_conv = 2 * l_r * delta / s_r
+    d_cl = d + term_conv
 
+    # Step 3. Diagonal pitch (nomenclature of the handbook)
+    S2_diag = np.sqrt((S1 ** 2) / 4 + S2 ** 2)
+
+    # Step 4. Bundle parameter, Eq. 2.21
+    phi_cl = (S1 - d_cl) / (S2_diag - d_cl)
+
+    # Step 5. Minimum free area for the gas, Eqs. 2.23-2.24
+    F = L_t * w - z1 * L_t * d_cl
+    if phi_cl > 2:
+        F = F * 2 / phi_cl
+
+    # Step 6. Gas velocity in the minimum free area, Eq. 2.20
+    n_parallel = geom.get('n_parallel', 1)
+    rho = cond['rho']
+    mu = cond['mu']
+    m_dot = cond['m_dot']
+    u_g = m_dot / n_parallel / (rho * F)
+
+    # Step 7. Fin height used in Eqs. 3.9 and 3.10
+    fin_type = str(geom.get('fin_type', 'Annular')).strip().lower()
+    if fin_type == 'square':
+        l_A = (1.13 * D_f_o - d) * 0.5      # Eq. 3.12, D_f_o = side c_sq of the square fin
+    else:
+        l_A = l_r                           # circular (annular) or helical fins
+
+    # Step 8. Reduced length of the developed surface, Eq. 3.9
+    num_A_F = np.pi * (d * s_r + 2 * l_A * delta + 2 * l_A * (l_A + d))
+    den_A_F = S1 * s_r - (d * s_r + 2 * l_A * delta)
+    A_F = num_A_F / den_A_F
+
+    # Step 9. Equivalent diameter of the most contracted section, Eqs. 3.10-3.11
+    num_d_eq = 2 * (s_r * (S1 - d) - 2 * l_A * delta)
+    den_d_eq = 2 * l_A + s_r
+    d_eq = num_d_eq / den_d_eq
+    if phi_cl > 2:
+        d_eq = 2 * d_eq / phi_cl
+
+    # Step 10. Reynolds number, Eq. 3.2
+    nu = mu / rho
+    Re_eq = u_g * d_eq / nu
+    if not (5e3 <= Re_eq <= 6e4):
+        warnings.warn(
+            f"Pis'mennyi TFHE DP: Re_eq = {Re_eq:.0f} outside the validity range [5000, 60000] "
+            "(Eq. 3.2).",
+            ValidityRangeWarning
+        )
+
+    # Step 11. Staggered bundle exponent and coefficient, Eqs. 3.3-3.4
+    ratio_pitch = S1 / S2
+    n = 0.17 * (A_F ** 0.25) * (ratio_pitch ** 0.57) * np.exp(-0.36 * ratio_pitch)
+    C_r = 2.8 * (A_F ** 0.53) * (ratio_pitch ** 1.30) * np.exp(-0.90 * ratio_pitch)
+
+    # Step 12. Small number of rows, staggered, Eqs. 3.13 and 3.15
+    if z2 < 6:
+        C_z = np.exp(0.1 * (6 / z2 - 1))
+    else:
+        C_z = 1.0
+
+    # Step 13. Resistance coefficient of one transverse row, Eq. 3.2
+    xi_0 = C_z * C_r * (Re_eq ** (-n))
+
+    # Step 14. Pressure drop of the bank, Eq. 3.1
+    C_op = 1.1
+    DP = C_op * xi_0 * z2 * rho * (u_g ** 2) / 2
+
+    # Step 15. Return n_series * DP [Pa]
+    n_series = geom.get('n_series', 1)
+    return n_series * DP
 
 
 

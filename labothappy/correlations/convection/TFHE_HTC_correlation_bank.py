@@ -34,80 +34,351 @@ def _need(geom, cond, extra=()):
 
 
 def _fin_efficiency_straight_rect(t_fin, L_fin, h_c, k_f, D_fin, D_tube):
-    """Efficiency eta_f of an annular fin treated as a straight rectangular fin of corrected length
-    (Pis'mennyi), and the correction factor psi_eta. mL = sqrt(2 h/(k t)) L'."""
+    """
+    Computes the efficiency eta_f of an annular fin treated as a straight rectangular fin
+    of corrected length, and the correction factor psi_eta (Pis'mennyi et al., 2016).
+
+    Parameters
+    ----------
+    t_fin : float
+        Fin thickness [m].
+    L_fin : float
+        Real fin height l_r [m].
+    h_c : float
+        Convective heat transfer coefficient [W/m2/K].
+    k_f : float
+        Fin thermal conductivity [W/m/K].
+    D_fin : float
+        Fin outer diameter D [m].
+    D_tube : float
+        Tube outer diameter d [m].
+
+    Returns
+    -------
+    eta_f : float
+        Fin efficiency [-].
+    psi_eta : float
+        Fin correction factor [-].
+
+    Reference
+    ---------
+    Pis'mennyi E., Polupan G., Carvajal-Mariscal I., Sanchez-Silva F., Pioro I. (2016).
+    Handbook for Transversely Finned Tube Heat Exchanger Design. Academic Press (Elsevier),
+    ISBN 978-0-12-804397-4. Chapter 2: Eqs. 2.10-2.15.
+    """
     if h_c < 0:
         raise ValueError(f"TFHE: negative heat transfer coefficient {h_c}.")
-    m = np.sqrt(2 * h_c / (k_f * t_fin))
-    L_p = L_fin * (1 + (0.191 + 0.054 * (D_fin / D_tube)) * np.log(D_fin / D_tube))
-    mL = m * L_p
-    eta_f = 1.0 if mL == 0 else np.tanh(mL) / mL
-    psi_eta = 1 - 0.016 * (D_fin / D_tube - 1) * (1 + np.tanh(2 * mL - 1))
+
+    # Eq. 2.13: fin parameter beta (m in code)
+    beta = np.sqrt(2.0 * h_c / (k_f * t_fin))
+
+    # Eq. 2.14: corrected fin height l_0
+    ratio_diam = D_fin / D_tube
+    l_0 = L_fin * (1.0 + (0.191 + 0.054 * ratio_diam) * np.log(ratio_diam))
+
+    # Validity check for Eq. 2.11 (beta * l_r <= 2 and D / d <= 3)
+    beta_l_r = beta * L_fin
+    if beta_l_r > 2.0 or ratio_diam > 3.0:
+        warnings.warn(
+            f"beta * l_r = {beta_l_r:.3f} (> 2) or D/d = {ratio_diam:.3f} (> 3) "
+            "outside the validity range of Eq. 2.11 (Pis'mennyi et al., 2016).",
+            ValidityRangeWarning
+        )
+
+    # Eq. 2.11: fin efficiency E (eta_f)
+    beta_l_0 = beta * l_0
+    if beta_l_0 == 0.0:
+        eta_f = 1.0
+    else:
+        eta_f = np.tanh(beta_l_0) / beta_l_0
+
+    # Eq. 2.15: correction factor psi_E (psi_eta), using the REAL height l_r (L_fin)
+    psi_eta = 1.0 - 0.016 * (ratio_diam - 1.0) * (1.0 + np.tanh(2.0 * beta_l_r - 1.0))
+
     return eta_f, psi_eta
 
 
-def _bank_h(geom, cond, area_fractions, Psi_f, sigma_1, sigma_2, pitch_for_diag):
-    """Common part: gas velocity in the narrowest section, h_c, fin efficiency, reduced coefficient."""
-    D, t = geom['D_t_o'], geom['t_f']
-    L, N_rows = geom['L_t'], geom['n_rows'] * geom['n_passes']
-    n_f = L * geom['f_density'] - 1
-    s = (L - n_f * t) / (n_f + 1)                                   # fin spacing
-    Fin_L = (geom['D_f_o'] - D) / 2
-    n_tpr = geom['n_t'] / N_rows                                      # tubes per row
+def _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin_eff):
+    """
+    Common part: gas velocity in the narrowest section, h_c, fin efficiency, and reduced
+    heat transfer coefficient for staggered tube bundles (Pis'mennyi et al., 2016).
 
-    D_fin_c = D + 2 * Fin_L * t / s                                       # conventional fin diameter
-    diag = np.sqrt(2) * pitch_for_diag                                    # staggered bank
-    psi_c = (pitch_for_diag - D_fin_c) / (diag - D_fin_c)
-    S_free = geom['L_t'] * geom['w'] - n_tpr * D_fin_c * L
-    S_flow = S_free * (2 / psi_c) if psi_c > 2 else S_free
-    u = cond['m_dot'] / geom.get('n_parallel', 1) / cond['rho'] / S_flow
-    nu = cond['mu'] / cond['rho']                                         # KINEMATIC viscosity
+    Parameters
+    ----------
+    geom : dict
+        Geometry dictionary with SI units (D_t_o, t_f, L_t, D_f_o, f_density, k_f,
+        n_t, n_rows, n_passes, w, etc.).
+    cond : dict
+        Operating conditions dictionary with SI units (m_dot, rho, mu, k, Pr).
+    area_fractions : tuple of float
+        Tuple containing (A_f/A, A_t/A).
+    Psi_f : float
+        Fin compactness parameter [-].
+    S1 : float
+        Transverse pitch [m].
+    S2 : float
+        Longitudinal pitch [m].
+    D_fin_eff : float
+        Effective fin diameter for fin efficiency calculation [m].
 
-    X = sigma_1 / sigma_2 - 1.26 / Psi_f - 2
+    Returns
+    -------
+    h_reduced : float
+        Reduced heat transfer coefficient referred to the total outer area [W/m2/K].
+
+    Reference
+    ---------
+    Pis'mennyi E., Polupan G., Carvajal-Mariscal I., Sanchez-Silva F., Pioro I. (2016).
+    Handbook for Transversely Finned Tube Heat Exchanger Design. Academic Press (Elsevier),
+    ISBN 978-0-12-804397-4. Chapter 2: Eqs. 2.20-2.37.
+    """
+    d = geom['D_t_o']
+    delta = geom['t_f']
+    L = geom['L_t']
+    n_rows = geom['n_rows']
+    n_passes = geom['n_passes']
+    n_t = geom['n_t']
+    w = geom['w']
+    f_density = geom['f_density']
+    k_f = geom['k_f']
+
+    # Fin pitch s_r (Eq. notation s_r = 1 / f_density)
+    s_r = 1.0 / f_density
+
+    # Projected fin height l_r
+    l_r = (geom['D_f_o'] - d) / 2.0
+
+    # Eq. 2.22: conventional diameter of the finned tube d_cl
+    d_cl = d + 2.0 * l_r * delta / s_r
+
+    # Diagonal pitch S2' (nomenclature) and bundle parameter phi_cl, Eq. 2.21
+    S2_diag = np.sqrt((S1 ** 2.0) / 4.0 + S2 ** 2.0)
+    phi_cl = (S1 - d_cl) / (S2_diag - d_cl)
+
+    # Number of rows and passes z2, and tubes per row z1
+    z2 = n_rows * n_passes
+    z1 = n_t / z2
+
+    # Eq. 2.23: minimum free flow area F
+    F = L * w - z1 * L * d_cl
+
+    # Eq. 2.24: flow area correction if phi_cl > 2
+    if phi_cl > 2.0:
+        F = F * 2.0 / phi_cl
+
+    # n_parallel paths
+    n_parallel = geom.get('n_parallel', 1)
+
+    # Eq. 2.20: gas velocity in the minimum free area u_g
+    u_g = cond['m_dot'] / n_parallel / (cond['rho'] * F)
+
+    # Kinematic viscosity nu
+    nu = cond['mu'] / cond['rho']
+
+    # Dimensionless pitches s1 and s2
+    s1 = S1 / d
+    s2 = S2 / d
+
+    # Eq. 2.31 (staggered bundles): parameter X
+    term_Psi = 1.26 / Psi_f
+    X = s1 / s2 - term_Psi - 2.0
+
+    # Eq. 2.29: exponent n
     n = 0.7 + 0.08 * np.tanh(X) + 0.005 * Psi_f
-    C_q = (1.36 - np.tanh(X)) * (1.1 / (Psi_f + 8) - 0.014)
-    if N_rows > 8:
-        C_z = 1.0
-    elif sigma_1 / sigma_2 > 2:
-        C_z = 3.5 * N_rows ** 0.03 - 2.72
-    else:
-        C_z = 3.15 * N_rows ** 0.05 - 2.5
-    h_c = 1.13 * C_z * C_q * (cond['k'] / D) * (u * D / nu) ** n * cond['Pr'] ** 0.33
 
-    eta_f, psi_eta = _fin_efficiency_straight_rect(t, Fin_L, h_c, geom['k_f'], geom['D_f_o'], D)
-    Af_A, At_A = area_fractions
-    return (Af_A * eta_f * psi_eta + At_A) * h_c
+    # Eq. 2.30: coefficient C_q
+    C_q = (1.36 - np.tanh(X)) * (1.1 / (Psi_f + 8.0) - 0.014)
+
+    # Eqs. 2.35-2.37: coefficient C_z depending on row count z2
+    if z2 >= 8.0:
+        C_z = 1.0
+    elif s1 / s2 >= 2.0:
+        # Eq. 2.35
+        C_z = 3.5 * (z2 ** 0.03) - 2.72
+    else:
+        # Eq. 2.36
+        C_z = 3.15 * (z2 ** 0.05) - 2.50
+
+    # Eq. 2.28: convective heat transfer coefficient h_c
+    Re_d = u_g * d / nu
+    Pr = cond['Pr']
+    k_gas = cond['k']
+    h_c = 1.13 * C_z * C_q * (k_gas / d) * (Re_d ** n) * (Pr ** 0.33)
+
+    # Effective fin height l_eff
+    l_eff = (D_fin_eff - d) / 2.0
+
+    # Fin efficiency using the helper function
+    eta_f, psi_eta = _fin_efficiency_straight_rect(delta, l_eff, h_c, k_f, D_fin_eff, d)
+
+    # Eq. 2.10: reduced heat transfer coefficient h_rdc
+    A_f_A, A_t_A = area_fractions
+    h_rdc = (A_f_A * eta_f * psi_eta + A_t_A) * h_c
+
+    return h_rdc
 
 
 def TFHE_pismennyi_annular_HTC(AS, geom, cond):
-    """Annular (round) fins, staggered bank. sigma_1 = sigma_2 = geom['PR'], pitch = PR * D_t_o."""
+    """
+    Gas-side heat transfer coefficient of a staggered bank of transversely finned tubes
+    with annular (round) fins (Pis'mennyi et al., 2016).
+
+    Parameters
+    ----------
+    AS : CoolProp AbstractState
+        Not used, kept for the common (AS, geom, cond) interface.
+    geom : dict
+        Geometry dictionary containing:
+        - 'D_t_o' : float, tube outer diameter [m]
+        - 't_t' : float, tube wall thickness [m]
+        - 'L_t' : float, tube length [m]
+        - 'D_f_o' : float, fin outer diameter [m]
+        - 't_f' : float, fin thickness [m]
+        - 'f_density' : float, fin density [1/m]
+        - 'k_f' : float, fin thermal conductivity [W/m/K]
+        - 'n_t' : float or int, total number of tubes [-]
+        - 'n_rows' : float or int, number of tube rows [-]
+        - 'n_passes' : float or int, number of tube passes [-]
+        - 'w' : float, bundle width [m]
+        - 'PR' : float, pitch ratio (S1 / D_t_o = S2 / D_t_o) [-]
+        - 'n_parallel' : float or int, optional, number of parallel paths [-]
+    cond : dict
+        Operating conditions dictionary containing:
+        - 'm_dot' : float, total finned side gas mass flow rate [kg/s]
+        - 'rho' : float, bulk gas density [kg/m3]
+        - 'mu' : float, bulk gas dynamic viscosity [Pa s]
+        - 'k' : float, bulk gas thermal conductivity [W/m/K]
+        - 'Pr' : float, bulk gas Prandtl number [-]
+
+    Returns
+    -------
+    h_reduced : float
+        Reduced heat transfer coefficient referred to the total outer area [W/m2/K].
+
+    Reference
+    ---------
+    Pis'mennyi E., Polupan G., Carvajal-Mariscal I., Sanchez-Silva F., Pioro I. (2016).
+    Handbook for Transversely Finned Tube Heat Exchanger Design. Academic Press (Elsevier),
+    ISBN 978-0-12-804397-4. Chapter 2: Eqs. 2.3, 2.10-2.37.
+    """
     _need(geom, cond, ('PR',))
-    D, t, L = geom['D_t_o'], geom['t_f'], geom['L_t']
-    n_f = L * geom['f_density'] - 1
-    s = (L - n_f * t) / (n_f + 1)
-    # areas of ONE tube (the fractions do not depend on the number of tubes)
-    A_tip = 2 * np.pi * (geom['D_f_o'] / 2) * t * n_f
-    A_faces = 2 * np.pi * ((geom['D_f_o'] / 2) ** 2 - (D / 2) ** 2) * n_f
-    A_tube = 2 * np.pi * (D / 2) * (L - n_f * t)
-    A_tot = A_tip + A_faces + A_tube
-    Psi_f = (geom['D_f_o'] ** 2 - D ** 2 + 2 * geom['D_f_o'] * t) / (2 * D * s) + 1 - t / s
-    sigma = geom['PR']
-    return _bank_h(geom, cond, ((A_tip + A_faces) / A_tot, A_tube / A_tot), Psi_f, sigma, sigma,
-                   geom.get('P', sigma * D))
+
+    d = geom['D_t_o']
+    delta = geom['t_f']
+    L = geom['L_t']
+    D_fin = geom['D_f_o']
+    f_density = geom['f_density']
+
+    # Fin pitch s_r = 1 / f_density
+    s_r = 1.0 / f_density
+
+    # Eq. 2.3: fin area A_f for one tube (L / s_r fins)
+    pi = np.pi
+    A_f = (pi / 2.0) * ((D_fin ** 2.0) - (d ** 2.0) + 2.0 * D_fin * delta) * (L / s_r)
+
+    # Tube surface not occupied by fins A_t
+    A_t = pi * d * L * (1.0 - delta / s_r)
+
+    # Total outer area A
+    A = A_f + A_t
+
+    # Eq. 2.33: fin compactness parameter Psi_f for annular fins
+    fin_term = (D_fin ** 2.0) - (d ** 2.0) + 2.0 * D_fin * delta
+    Psi_f = fin_term / (2.0 * d * s_r) + 1.0 - delta / s_r
+
+    # Transverse pitch S1 and longitudinal pitch S2 from PR or P_V/P_H
+    if 'P_V' in geom and 'P_H' in geom:
+        S1 = geom['P_V']
+        S2 = geom['P_H']
+    else:
+        pr = geom['PR']
+        S1 = pr * d
+        S2 = pr * d
+
+    area_fractions = (A_f / A, A_t / A)
+
+    return _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin)
 
 
 def TFHE_pismennyi_square_HTC(AS, geom, cond):
-    """Square (plate) fins, staggered bank. sigma_1 = P_V / D_t_o, sigma_2 = P_H / D_t_o."""
+    """
+    Gas-side heat transfer coefficient of a staggered bank of transversely finned tubes
+    with square (plate) fins (Pis'mennyi et al., 2016).
+
+    Parameters
+    ----------
+    AS : CoolProp AbstractState
+        Not used, kept for the common (AS, geom, cond) interface.
+    geom : dict
+        Geometry dictionary containing:
+        - 'D_t_o' : float, tube outer diameter [m]
+        - 't_t' : float, tube wall thickness [m]
+        - 'L_t' : float, tube length [m]
+        - 'D_f_o' : float, side of the square fin c [m]
+        - 't_f' : float, fin thickness [m]
+        - 'f_density' : float, fin density [1/m]
+        - 'k_f' : float, fin thermal conductivity [W/m/K]
+        - 'n_t' : float or int, total number of tubes [-]
+        - 'n_rows' : float or int, number of tube rows [-]
+        - 'n_passes' : float or int, number of tube passes [-]
+        - 'w' : float, bundle width [m]
+        - 'P_V' : float, transverse pitch S1 [m]
+        - 'P_H' : float, longitudinal pitch S2 [m]
+        - 'n_parallel' : float or int, optional, number of parallel paths [-]
+    cond : dict
+        Operating conditions dictionary containing:
+        - 'm_dot' : float, total finned side gas mass flow rate [kg/s]
+        - 'rho' : float, bulk gas density [kg/m3]
+        - 'mu' : float, bulk gas dynamic viscosity [Pa s]
+        - 'k' : float, bulk gas thermal conductivity [W/m/K]
+        - 'Pr' : float, bulk gas Prandtl number [-]
+
+    Returns
+    -------
+    h_reduced : float
+        Reduced heat transfer coefficient referred to the total outer area [W/m2/K].
+
+    Reference
+    ---------
+    Pis'mennyi E., Polupan G., Carvajal-Mariscal I., Sanchez-Silva F., Pioro I. (2016).
+    Handbook for Transversely Finned Tube Heat Exchanger Design. Academic Press (Elsevier),
+    ISBN 978-0-12-804397-4. Chapter 2: Eqs. 2.4, 2.10-2.37.
+    """
     _need(geom, cond, ('P_V', 'P_H'))
-    D, t, L = geom['D_t_o'], geom['t_f'], geom['L_t']
-    n_f = L * geom['f_density'] - 1
-    s = (L - n_f * t) / (n_f + 1)
-    A_r = 2 * (geom['D_f_o'] ** 2 - 0.785 * D ** 2 + 2 * geom['D_f_o'] * t) * (L / s)   # fins of ONE tube
-    A_t = np.pi * D * (L - n_f * t)                                                    # bare tube of ONE tube
-    A_tot = A_r + A_t
-    Psi_f = 2 * (geom['D_f_o'] ** 2 - 0.785 * D ** 2 + 2 * geom['D_f_o'] * t) / (np.pi * D * s) + 1 - t / s
-    return _bank_h(geom, cond, (A_r / A_tot, A_t / A_tot), Psi_f, geom['P_V'] / D, geom['P_H'] / D,
-                   np.sqrt(geom['P_V'] * geom['P_H']))
+
+    d = geom['D_t_o']
+    delta = geom['t_f']
+    L = geom['L_t']
+    c_sq = geom['D_f_o']
+    f_density = geom['f_density']
+
+    # Fin pitch s_r = 1 / f_density
+    s_r = 1.0 / f_density
+
+    # Eq. 2.4: fin area A_f for one tube with square fins
+    pi = np.pi
+    A_f = 2.0 * ((c_sq ** 2.0) - 0.785 * (d ** 2.0) + 2.0 * c_sq * delta) * (L / s_r)
+
+    # Tube surface not occupied by fins A_t
+    A_t = pi * d * L * (1.0 - delta / s_r)
+
+    # Total outer area A
+    A = A_f + A_t
+
+    # Eq. 2.34: fin compactness parameter Psi_f for square fins
+    fin_term = (c_sq ** 2.0) - 0.785 * (d ** 2.0) + 2.0 * c_sq * delta
+    Psi_f = 2.0 * fin_term / (pi * d * s_r) + 1.0 - delta / s_r
+
+    # Transverse pitch S1 and longitudinal pitch S2
+    S1 = geom['P_V']
+    S2 = geom['P_H']
+
+    # Equivalent diameter for square fins D = 1.13 * c_sq
+    D_fin_eff = 1.13 * c_sq
+
+    area_fractions = (A_f / A, A_t / A)
+
+    return _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin_eff)
 
 
 def TFHE_pismennyi_HTC(AS, geom, cond):

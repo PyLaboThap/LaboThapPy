@@ -14,7 +14,12 @@ from labothappy.connector.mass_connector import MassConnector
 from labothappy.connector.heat_connector import HeatConnector
 
 from toolbox.nozzle.airflow import nozzle
-from labothappy.correlations.heat_pipe.HP_h_coeffs import fg_radiative_htc_corr, radiative_htc_fg, external_flow_inline_bank, external_flow_staggered_bank, ext_conv_boil #, h_cond_Th66, external_flow_finnedtubebank
+from labothappy.correlations.heat_pipe.HP_h_coeffs import fg_radiative_htc_corr, radiative_htc_fg #, h_cond_Th66, external_flow_finnedtubebank
+
+# External sides (flue gas on the evaporators, working fluid on the condensers): banks of bare tubes in
+# crossflow, global dispatchers (HTX_Type 'TFHE', side 'fin', finned = 0 -> bare_tube_bank_HTC / _DP)
+from labothappy.correlations.convection.heat_transfer_coefficient_dispatch import heat_transfer_coefficient
+from labothappy.correlations.pressure_drop.pressure_drop_dispatch import pressure_drop
 
 from labothappy.component.base_component import BaseComponent
 
@@ -334,9 +339,16 @@ class HexThermosyphon(BaseComponent):
         
         # Gaseous properties
         self.AS_HP.update(CP.QT_INPUTS, 1, T_sat)
-        rho_v = self.AS_HP.rhomass()
+        
+        try:
+            rho_v = self.AS_HP.rhomass()
+            mu_v = self.AS_HP.viscosity()
+
+        except:
+            rho_v = self.AS_HP_sigma.rhomass()
+            mu_v = self.AS_HP_sigma.viscosity()
+            
         h_v = self.AS_HP.hmass()
-        mu_v = self.AS_HP.viscosity()
         
         Dh_evap = h_v - h_l # Evaporation specific enthalpy J/kg
     
@@ -425,10 +437,14 @@ class HexThermosyphon(BaseComponent):
         h_v = self.AS_HP.hmass()
         mu_v = self.AS_HP.viscosity()
         
-        # 2-Phase Properties
-        self.AS_HP.update(CP.QT_INPUTS, 0.5, T_sat)
-        sigma = self.AS_HP.surface_tension()
-        
+        try:
+            self.AS_HP.update(CP.QT_INPUTS, 0.5, T_sat)
+            sigma = self.AS_HP.surface_tension()
+        except:
+            self.AS_HP_sigma.update(CP.QT_INPUTS, 0.5, T_sat)
+            sigma = self.AS_HP_sigma.surface_tension()
+
+
         Dh_evap = h_v - h_l # Evaporation specific enthalpy J/kg
             
         "2) Parameter F_1"
@@ -493,6 +509,83 @@ class HexThermosyphon(BaseComponent):
         
         return (Q_dot_ent, Q_dot_boil, Q_dot_son, Q_dot_dry, Q_dot_vap)
     
+    def external_coefficients(self, T_e_o_su, T_e_o_ex, T_we_o, P_evap_su, T_c_o_su, T_c_o_ex, T_wc_o, P_cond_ex,
+                              h_wf, q_c_o):
+        """
+        External convective heat transfer coefficients of ONE column of thermosyphons and pressure drop of the
+        flue gas across this column, from the global dispatchers heat_transfer_coefficient / pressure_drop.
+
+        Each external side is a bank of BARE tubes in crossflow (geom HTX_Type 'TFHE', side 'fin', finned = 0,
+        built in System: self.geom_ext_H on the evaporators, self.geom_ext_C on the condensers):
+            - flue gas (hot side)        : single phase, default 'Zukauskas' (bare_tube_bank_HTC / _DP)
+            - working fluid (cold side)  : single phase 'Zukauskas'; boiling (two-phase working fluid) 'Shah'
+              (Shah 2017, boiling on tube bundles)
+        Correlation choice: params Corr_HTC_H, Corr_HTC_C, Corr_DP_H (a name or a dict {'SP': ..., 'EVAP': ...});
+        absent / None / 'auto' = automatic rule of the dispatchers.
+
+        T_e_o_su, T_e_o_ex : flue gas temperatures upstream / downstream of the column [K]
+        T_we_o             : outer wall temperature of the evaporator [K]
+        P_evap_su          : flue gas pressure upstream of the column [Pa]
+        T_c_o_su, T_c_o_ex : working fluid temperatures of the column (inlet / outlet, model notation) [K]
+        T_wc_o             : outer wall temperature of the condenser [K]
+        P_cond_ex          : working fluid pressure [Pa]
+        h_wf               : working fluid enthalpy of the column [J/kg] (phase of the working fluid)
+        q_c_o              : heat flux on the condenser outer surface [W/m2] (boiling correlation): heat flux
+                             of the PREVIOUS column (lagged, self.q_c_o_prev), not an unknown of fsolve
+                             (the boiling HTC depends on q; with q from the unknowns fsolve diverged)
+
+        Returns (h_c_o [W/m2/K], h_c_e_o [W/m2/K], DP_evap [Pa] of the column, flag_1_phase (1: single-phase
+        working fluid, 0: two-phase)). Properties of the single-phase sides at the mean temperature of the
+        column (bulk), wall Prandtl number from T_w; mass flow rate of the WHOLE side, velocity from the bank
+        geometry (face = tubes per row x S_T x tube length of the zone).
+        """
+        n_rows = self.geom_ext_H['n_rows']
+
+        # --- Working fluid on the condensers: phase from the enthalpy of the column
+        flag_1_phase = 1
+        x_wf = None
+        try:
+            self.AS_C.update(CP.HmassP_INPUTS, h_wf, P_cond_ex)
+            x_wf = self.AS_C.Q()
+            if 0.0 <= x_wf <= 1.0:
+                flag_1_phase = 0
+        except ValueError:
+            pass
+
+        if flag_1_phase == 1:
+            T_m_c = (T_c_o_su + T_c_o_ex)/2
+            try:
+                self.AS_C.update(CP.PT_INPUTS, P_cond_ex, T_m_c)
+            except ValueError:
+                self.AS_C.update(CP.HmassP_INPUTS, h_wf, P_cond_ex)
+            cond_C = {'side': 'fin', 'flow_state': 'SP', 'phase': 'liquid', 'm_dot': self.su_C.m_dot,
+                      'p': P_cond_ex, 'T_w': T_wc_o,
+                      'rho': self.AS_C.rhomass(), 'mu': self.AS_C.viscosity(),
+                      'k': self.AS_C.conductivity(), 'Pr': self.AS_C.Prandtl()}
+        else:
+            cond_C = {'side': 'fin', 'flow_state': 'EVAP', 'phase': 'two-phase', 'm_dot': self.su_C.m_dot,
+                      'p': P_cond_ex, 'x': x_wf, 'q': q_c_o, 'T_w': T_wc_o}
+        try:
+            h_c_o = heat_transfer_coefficient(self.AS_C, self.geom_ext_C, cond_C, self.params.get('Corr_HTC_C'))
+        except:
+            self.AS_C_sigma.update(CP.HmassP_INPUTS, h_wf, P_cond_ex)
+            h_c_o = heat_transfer_coefficient(self.AS_C_sigma, self.geom_ext_C, cond_C, self.params.get('Corr_HTC_C'))
+
+        # --- Flue gas on the evaporators (single phase)
+        T_m_h = (T_e_o_su + T_e_o_ex)/2
+        self.AS_H.update(CP.PT_INPUTS, P_evap_su, T_m_h)
+        cond_H = {'side': 'fin', 'flow_state': 'SP', 'phase': 'vapor', 'm_dot': self.su_H.m_dot,
+                  'p': P_evap_su, 'T_w': T_we_o,
+                  'rho': self.AS_H.rhomass(), 'mu': self.AS_H.viscosity(),
+                  'k': self.AS_H.conductivity(), 'Pr': self.AS_H.Prandtl()}
+        h_c_e_o = heat_transfer_coefficient(self.AS_H, self.geom_ext_H, cond_H, self.params.get('Corr_HTC_H'))
+
+        # pressure drop of the whole gas bank at the state of this column, divided by the number of columns
+        self.AS_H.update(CP.PT_INPUTS, P_evap_su, T_m_h)
+        DP_evap = pressure_drop(self.AS_H, self.geom_ext_H, cond_H, self.params.get('Corr_DP_H'))/n_rows
+
+        return h_c_o, h_c_e_o, DP_evap, flag_1_phase
+
     def equ_syst(self, p, *param):
         
         "System to be solved using fsolve in the thermosyphon_model function, look there for variable descriptions"
@@ -506,32 +599,17 @@ class HexThermosyphon(BaseComponent):
             print(T_e_o_ex)
             print(T_we_o)
         
-        # heat coefficients and resistances for the condenser  
-    
-        try: 
-            self.AS_C.update(CP.PT_INPUTS, P_cond_ex, T_c_o_ex)
-            flag_1_phase = 1
-        except:
-            flag_1_phase = 0
-    
-        if flag_1_phase == 1:        
-            if arrang == 'Inline':
-                (h_c_o,DP_cond,Nu_cond,Re_cond,V_max_oil) = external_flow_inline_bank(self.AS_C, T_c_o_su, T_c_o_ex, T_wc_o, P_cond_ex, u_wf_in, N_col, D_o, S_T, S_L)[0:5]                
-            else:
-                (h_c_o,DP_cond,Nu_cond,Re_cond,V_max_oil) = external_flow_staggered_bank(self.AS_C, T_c_o_su, T_c_o_ex, T_wc_o, P_cond_ex, u_wf_in, N_col, D_o, S_T, S_L)[0:5]
-        else: 
-            h_c_o = ext_conv_boil(D_o, self.AS_C, T_c_o_ex, T_wc_o, u_wf_in)        
-        
+        # external heat transfer coefficients (condenser and evaporator sides) and gas pressure drop of the column
+        q_c_o = self.q_c_o_prev # heat flux on the condenser outer surface (boiling): previous column, lagged
+        (h_c_o, h_c_e_o, DP_evap, flag_1_phase) = self.external_coefficients(T_e_o_su, T_e_o_ex, T_we_o, P_evap_su,
+                                                                             T_c_o_su, T_c_o_ex, T_wc_o, P_cond_ex,
+                                                                             h_wf, q_c_o)
+
         R_c_o = (1+foul)/(A_c_o*h_c_o) # condenser external thermal resistance : takes into account the fouling factor
-        
-        # heat coefficients and resistances for the evaporator         
+
+        # heat coefficients and resistances for the evaporator
         h_r_e_o = radiative_htc_fg(p_CO2, p_H2O, (T_e_o_su + T_e_o_ex)/2, T_we_o, L_M,f_0,f_1,f_2,f_3)
-        
-        if arrang == 'Inline':
-            (h_c_e_o, DP_evap, Nu_evap, Re_evap, V_max_air) = external_flow_inline_bank(self.AS_H, T_e_o_su, T_e_o_ex, T_we_o, P_evap_su, u_h, N_col, D_o, S_T, S_L)[0:5]
-        else: 
-            (h_c_e_o, DP_evap, Nu_evap, Re_evap, V_max_air) = external_flow_staggered_bank(self.AS_H, T_e_o_su, T_e_o_ex, T_we_o, P_evap_su, u_h, N_col, D_o, S_T, S_L)[0:5]
-    
+
         h_e_o = h_r_e_o + h_c_e_o
         R_e_o = (1+foul)/(A_e_o*h_e_o) # condenser external thermal resistance : takes into account the fouling factor
         
@@ -542,10 +620,16 @@ class HexThermosyphon(BaseComponent):
         f1 = self.AS_HP.p() - P_HP_h # Saturation temperature at evaporator
         f2 = self.Delta_P_v(D_i, L_eff, Q_dot_radial, T_HP_h) - DP_v
 
-        self.AS_HP.update(CP.PQ_INPUTS, P_HP_c, 1)
+        try:
+            self.AS_HP.update(CP.PQ_INPUTS, P_HP_c, 1)
+            T_HP = self.AS_HP.T()
+        except:
+            self.AS_HP_sigma.update(CP.PQ_INPUTS, P_HP_c, 1)
+            T_HP = self.AS_HP_sigma.T()
+
         
         f3 = P_HP_h - DP_v - P_HP_c # Pressure at condenser side => Impacts condenser saturation temperaturee
-        f4 = self.AS_HP.T() - T_HP_c
+        f4 = T_HP - T_HP_c
         
         # Thermosiphon internal sides thermal resistances
         
@@ -577,7 +661,9 @@ class HexThermosyphon(BaseComponent):
         else:
             f14 = T_c_o_su - T_c_o_ex        
         
-        self.AS_C.update(CP.PT_INPUTS, P_evap_su, (T_e_o_ex + T_e_o_su)/2)
+        # cp of the flue gas at the mean temperature of the column (the former code updated AS_C here and
+        # read AS_H at the state left by the last property call)
+        self.AS_H.update(CP.PT_INPUTS, P_evap_su, (T_e_o_ex + T_e_o_su)/2)
         cp_H = self.AS_H.cpmass() # PrI('C', 'P', P_evap_su,'T',(T_e_o_ex + T_e_o_su)/2,'Air')
         
         f15 = T_e_o_su - (Q_dot_axial + Q_dot_radial)/(M_dot_g*cp_H) - T_e_o_ex
@@ -686,38 +772,32 @@ class HexThermosyphon(BaseComponent):
         x_init = vect_init
         syst_param = (self.AS_HP.fluid_names()[0], self.su_C.fluid, self.params['F_r'], self.D_i, self.L_e, self.L_c, L_eff, T_e_o_su, T_c_o_ex, R_axial, A_c_o, A_e_o, R_wc, R_we, self.S_T, self.S_L, P_cond_ex, u_wf_in, self.N_col, self.params['D_o'], M_dot_wf, self.L_M, self.params['p_CO2'], self.params['p_H2O'], P_evap_su, M_dot_g, u_h, h_wf, self.params['foul'], self.params['arrang'], self.f_0, self.f_1, self.f_2, self.f_3)
     
-        (sol) = fsolve(self.equ_syst, x0 = x_init, args = syst_param)
+        sol, info, ier, msg = fsolve(
+            self.equ_syst,
+            x0=x_init,
+            args=syst_param,
+            xtol=1e-4,        # tolérance relative sur x (défaut ~1.49e-8)
+            maxfev=2000,      # nb max d'évaluations de la fonction (défaut 200*(n+1))
+            epsfcn=1e-6,      # pas pour le Jacobien par différences finies
+            factor=10,        # borne du pas initial (0.1 à 100, défaut 100)
+            full_output=True,
+        )
         
         (P_HP_c, P_HP_h, Q_dot_axial, Q_dot_radial, T_HP_c, T_HP_h, T_wc, T_wc_i, T_wc_o, T_we, T_we_i, T_we_o, DP_v, T_c_o_su, T_e_o_ex, P_evap_ex, R_tube_tot) = sol
     
-        # Compute air velocities
-        V_max_air, a_gas_fume = external_flow_inline_bank(self.AS_H, T_e_o_su, T_e_o_ex, T_we_o, P_evap_su, u_h, self.N_col, self.params['D_o'], self.S_T, self.S_L)[4:6]
-        
         "4) Results computation"
-                        
-        # heat transfer coefficients
-        try: 
-            self.AS_C.update(CP.PT_INPUTS, P_cond_ex, T_c_o_ex)
-            flag_1_phase = 1
-        except:
-            flag_1_phase = 0
-        
-        if flag_1_phase == 1:        
-            if self.params['arrang'] == 'Inline':
-                (h_c_o,DP_cond,Nu_cond,Re_cond,V_max_oil) = external_flow_inline_bank(self.AS_C, T_c_o_su, T_c_o_ex, T_wc_o, P_cond_ex, u_wf_in, self.N_col, self.params['D_o'], self.S_T, self.S_L)[0:5]
-            else:
-                (h_c_o,DP_cond,Nu_cond,Re_cond,V_max_oil) = external_flow_staggered_bank(self.AS_C, T_c_o_su, T_c_o_ex, T_wc_o, P_cond_ex, u_wf_in, self.N_col, self.params['D_o'], self.S_T, self.S_L)[0:5]
-        
-        else: 
-            h_c_o = ext_conv_boil(self.params['D_o'], self.AS_C, T_c_o_ex, T_wc_o, u_wf_in)        
-            
-        if self.params['arrang'] == 'Inline':
-            (h_e_o, DP_evap, Nu_evap, Re_evap,V_max_air) = external_flow_inline_bank(self.AS_H, T_e_o_su, T_e_o_ex, T_we_o, P_evap_su, u_h, self.N_col, self.params['D_o'], self.S_T, self.S_L)[0:5]
-        else: 
-            (h_e_o, DP_evap, Nu_evap, Re_evap,V_max_air) = external_flow_staggered_bank(self.AS_H, T_e_o_su, T_e_o_ex, T_we_o, P_evap_su, u_h, self.N_col, self.params['D_o'], self.S_T, self.S_L)[0:5]
-        
+
+        # external convective heat transfer coefficients at the solution (same function as in equ_syst)
+        q_c_o = self.q_c_o_prev
+        (h_c_o, h_e_o, DP_evap, flag_1_phase) = self.external_coefficients(T_e_o_su, T_e_o_ex, T_we_o, P_evap_su,
+                                                                           T_c_o_su, T_c_o_ex, T_wc_o, P_cond_ex,
+                                                                           h_wf, q_c_o)
+
         R_c_o = 1/(A_c_o*h_c_o)
         R_e_o = 1/(A_e_o*h_e_o)
+
+        # heat flux on the condenser outer surface of this column: used by the boiling HTC of the next column
+        self.q_c_o_prev = abs(Q_dot_axial + Q_dot_radial)/A_c_o
     
         # Results
         
@@ -726,7 +806,7 @@ class HexThermosyphon(BaseComponent):
         "5) Operating limits"
         (Q_dot_ent, Q_dot_boil, Q_dot_son, Q_dot_dry, Q_dot_vap) = self.operating_limits(self.AS_HP.fluid_names()[0], self.params['F_r'], self.D_i, self.L_e, self.params['beta'], self.params['geo'], T_HP_h)
     
-        return (Q_dot, T_wc_o, T_we_o, P_HP_h, T_HP_h, P_evap_ex, V_max_air, a_gas_fume, R_tube_tot, R_e_o, R_c_o)  
+        return (Q_dot, T_wc_o, T_we_o, P_HP_h, T_HP_h, P_evap_ex, R_tube_tot, R_e_o, R_c_o)  
 
 
 #%%            
@@ -754,6 +834,22 @@ class HexThermosyphon(BaseComponent):
         self.D_i = self.params['D_o'] - 2*self.params['t']  # [m] : Inside diameter
     
         self.N_tubes_row = np.floor((self.params['W_core'] - 0.012)/self.S_T)
+
+        # External sides as banks of bare tubes for the global dispatchers (HTX_Type 'TFHE', side 'fin',
+        # finned = 0): N_col columns crossed by each external fluid, N_tubes_row tubes per column, tube length
+        # of the zone (evaporator L_e for the flue gas, condenser L_c for the working fluid).
+        # theta: 90 = inline, 45 = staggered (only the layout is read from theta, the pitches are S_T, S_L)
+        if self.params['arrang'] == 'Inline':
+            theta = 90
+        else:
+            theta = 45
+        geom_bank = {'HTX_Type': 'TFHE', 'side': 'fin', 'finned': 0,
+                     'D_t_o': self.params['D_o'], 'n_t': self.N_col*self.N_tubes_row,
+                     'n_rows': self.N_col, 'n_passes': 1, 'P_V': self.S_T, 'P_H': self.S_L, 'theta': theta}
+        self.geom_ext_H = dict(geom_bank)
+        self.geom_ext_H['L_t'] = self.L_e
+        self.geom_ext_C = dict(geom_bank)
+        self.geom_ext_C['L_t'] = self.L_c
     
         # Evaporator
         self.W_casing = self.params['W_core']  # [m] : cross-sectional width of thermosyphon evaporator
@@ -818,13 +914,36 @@ class HexThermosyphon(BaseComponent):
         vect_init = (7*101325, 7*101325, 1000, 1000, 635.15, 635.15, 635.15, 635.15, 635.15, 635.15, 635.15, 635.15, 0, 513.15, 635.15, 101325,50) # First initial conditions
         # P_HP_c, P_HP_h, Q_dot_axial, Q_dot_radial, T_HP_c, T_HP_h, T_wc, T_wc_i, T_wc_o, T_we, T_we_i, T_we_o, DP_v, T_c_o_ex, T_e_o_ex, P_evap_ex, R_tube_tot
         DP_h = 0
-        
+
+        # working fluid enthalpy of the first column (its phase is read by the external coefficients):
+        # the guessed outlet enthalpy (T_c[0] is computed from it above; the former code recomputed
+        # h from (p, T_c[0]) after the first column, which is ambiguous for a two-phase state)
+        self.h_c[0] = h_wf_out_guess
+        # heat flux of the boiling HTC for the first column: initial guess of Q_dot_radial (vect_init) over the
+        # condenser outer area; then the heat flux of the previous column (thermosyphon_model)
+        self.q_c_o_prev = vect_init[3]/(np.pi*self.L_c*self.params['D_o'])
+
         for i in range(self.N_col):
             R_tot_tube_mean = 0
             R_e_o_mean = 0
             R_c_o_mean = 0
-            
-            (Q_dot_tube[i], self.T_wc_o[i], self.T_we_o[i], self.P_HP_h[i], self.T_HP_h[i], self.P_h[i+1], V_max_air, a_gf, self.R_tot_tube[i], self.R_e_o[i], self.R_c_o[i]) = self.thermosyphon_model(vect_init, self.T_h[i], self.T_c[i], self.P_h[i], self.su_C.p, u_h, self.su_H.m_dot, u_wf_in, self.su_C.m_dot, self.h_c)  # call of the model for one tube
+
+            try:
+                (Q_dot_tube[i], self.T_wc_o[i], self.T_we_o[i], self.P_HP_h[i], self.T_HP_h[i], self.P_h[i+1], self.R_tot_tube[i], self.R_e_o[i], self.R_c_o[i]) = self.thermosyphon_model(vect_init, self.T_h[i], self.T_c[i], self.P_h[i], self.su_C.p, u_h, self.su_H.m_dot, u_wf_in, self.su_C.m_dot, self.h_c[i])  # call of the model for one tube
+            except ValueError:
+                # The start from the previous column failed (e.g. the working fluid starts boiling: its HTC jumps).
+                # New consistent start: thermosyphon at T_HP = T_c + 0.25 (T_h - T_c), P_HP = saturation pressure
+                # of the thermosyphon fluid at T_HP, condenser walls 5 K below, evaporator walls 10 K above.
+                T_HP_0 = self.T_c[i] + 0.25*(self.T_h[i] - self.T_c[i])
+                try:
+                    self.AS_HP.update(CP.QT_INPUTS, 1, T_HP_0)
+                    P_HP_0 = self.AS_HP.p()
+                except:
+                    self.AS_HP_sigma.update(CP.QT_INPUTS, 1, T_HP_0)
+                    P_HP_0 = self.AS_HP_sigma.p()
+                vect_init = (P_HP_0, P_HP_0, 1000, vect_init[3], T_HP_0, T_HP_0, T_HP_0 - 5, T_HP_0 - 5, T_HP_0 - 5,
+                             T_HP_0 + 10, T_HP_0 + 10, T_HP_0 + 10, 0, self.T_c[i], self.T_h[i], self.P_h[i], vect_init[16])
+                (Q_dot_tube[i], self.T_wc_o[i], self.T_we_o[i], self.P_HP_h[i], self.T_HP_h[i], self.P_h[i+1], self.R_tot_tube[i], self.R_e_o[i], self.R_c_o[i]) = self.thermosyphon_model(vect_init, self.T_h[i], self.T_c[i], self.P_h[i], self.su_C.p, u_h, self.su_H.m_dot, u_wf_in, self.su_C.m_dot, self.h_c[i])
                         
             DP_h = DP_h + self.P_h[i]-self.P_h[i+1]
     
@@ -835,10 +954,6 @@ class HexThermosyphon(BaseComponent):
             cp_h = self.AS_H.cpmass()
             self.T_h[i+1] = self.T_h[i] - self.Q_dot_row[i]/(cp_h*self.su_H.m_dot)
             
-            if i == 0:
-                self.AS_C.update(CP.PT_INPUTS, self.su_C.p, self.T_c[i])
-                self.h_c[i] = self.AS_C.hmass()
-                
             self.h_c[i+1] = self.h_c[i] - self.Q_dot_row[i]/self.su_C.m_dot
             
             try:
@@ -875,7 +990,7 @@ class HexThermosyphon(BaseComponent):
 
     def solve(self, Tc_out_guess_1, Tc_out_guess_2, res_tol = 1e-3, n_it_max = 20, print_flag = 0):        
         
-        # ---- Initialize -------------
+        # ---- Initialize -------------s
         
         self.check_calculable()
         self.check_parametrized()
@@ -888,9 +1003,11 @@ class HexThermosyphon(BaseComponent):
             print("Heat Exchanger Parameters not fully known.")
             return    
       
-        self.AS_H  = CP.AbstractState('HEOS', self.su_H.fluid)
-        self.AS_C  = CP.AbstractState('HEOS', self.su_C.fluid)
-        self.AS_HP = CP.AbstractState('HEOS', self.params['HP_fluid']) 
+        self.AS_H  = CP.AbstractState('BICUBIC&HEOS', self.su_H.fluid)
+        self.AS_C  = CP.AbstractState('BICUBIC&HEOS', self.su_C.fluid)
+        self.AS_C_sigma  = CP.AbstractState('HEOS', self.su_C.fluid)
+        self.AS_HP = CP.AbstractState('BICUBIC&HEOS', self.params['HP_fluid']) 
+        self.AS_HP_sigma = CP.AbstractState('HEOS', self.params['HP_fluid']) 
         
         if Tc_out_guess_1 > Tc_out_guess_2:
             temp = Tc_out_guess_1
@@ -965,6 +1082,7 @@ class HexThermosyphon(BaseComponent):
                 print("T_in_final :", Tc_in)
                 print("T_out_final :", Tc_out_guess)
                 print("-------------------------")    
+                
     #%%  
     
     def update_connectors(self, Th_out, Ph_out, Tc_in):

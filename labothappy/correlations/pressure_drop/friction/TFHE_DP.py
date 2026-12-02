@@ -3,7 +3,8 @@
 Tube & fins (TFHE) pressure drop dispatcher: side ('fin' / 'tube') -> flow state -> correlation,
 (AS, geom, cond) formalism.
 
-side 'fin'  : finned side (gas): 'Pismennyi' (also 'Pismennyi_Annular' / 'Pismennyi_Square': same formula). Two-phase / 'vapor-wet' cells (EVAP / COND) reuse it with
+side 'fin'  : finned side (gas): 'Pismennyi', one correlation for both fin shapes, routed inside on
+              geom['fin_type'] ('Annular' default, or 'Square'). Two-phase / 'vapor-wet' cells (EVAP / COND) reuse it with
               the bulk properties of the cell (homogeneous mixture for a two-phase cell), phase change ignored, warning.
 side 'tube' : SP / EVAP / COND inside the tubes: pipe correlations (pipe_DP).
 Pressure drops are those of the FULL flow length of the side (the model scales them to the cells).
@@ -16,10 +17,8 @@ from labothappy.correlations.pressure_drop.friction.pipe_DP import pipe_DP
 from labothappy.correlations.convection.TFHE_HTC import _ensure_gas_props
 from labothappy.correlations.convection.correlation_warnings import ValidityRangeWarning
 
-# same formula for both fin shapes: the names of the HTC dispatcher are accepted so that one set of names serves both
+# Pismennyi: ONE name for both fin shapes, the fin shape is read from geom['fin_type'] inside
 _TFHE_FIN_DP = {'Pismennyi': TFHE_pismennyi_DP,
-                'Pismennyi_Annular': TFHE_pismennyi_DP,
-                'Pismennyi_Square': TFHE_pismennyi_DP,
                 # circular (annular) fins, staggered banks, explicit choice; includes entrance / exit
                 'ESDU_high_fin': TFHE_esdu_high_fin_DP}
 # continuous plain plate fins (fin_type 'Square'), staggered, explicit choice; core friction only
@@ -62,8 +61,6 @@ def TFHE_DP(AS, geom, cond, flow_state, choices=None):
 # (correlation_warnings.parameters_by_removal) and by reading the code.
 _REQUIRED_PARAMETERS = {
     'Pismennyi': (),
-    'Pismennyi_Annular': (),
-    'Pismennyi_Square': (),
     'ESDU_high_fin': (),
     'Wang_plain_fin': (),
 }

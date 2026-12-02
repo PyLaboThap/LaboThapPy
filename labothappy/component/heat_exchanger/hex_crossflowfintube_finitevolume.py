@@ -4,7 +4,7 @@ Created on Wed May  8 09:38:42 2024
 
 @author: Basile & Sam
 """
-# External Toolbox 
+# External Toolbox
 import numpy as np
 from scipy.optimize import fsolve
 import CoolProp.CoolProp as CP
@@ -13,19 +13,38 @@ import CoolProp.CoolProp as CP
 from labothappy.connector.mass_connector import MassConnector
 from labothappy.connector.heat_connector import HeatConnector
 
-# HTC correlations
-from labothappy.correlations.convection.fins_htc import htc_tube_and_fins
-from labothappy.correlations.convection.pipe_htc import gnielinski_pipe_htc
-from labothappy.correlations.convection.pipe_htc import horizontal_tube_internal_condensation
-from labothappy.correlations.convection.pipe_htc import horizontal_flow_boiling
+# Global correlation dispatchers (same entry points as hex_MB): heat exchanger type 'TFHE',
+# side 'fin' (bank of finned tubes) or 'tube' (inside the tubes)
+from labothappy.correlations.convection.heat_transfer_coefficient_dispatch import (
+    heat_transfer_coefficient, choose_htc_correlation)
+from labothappy.correlations.pressure_drop.pressure_drop_dispatch import (
+    cell_pressure_drop, choose_dp_correlation)
+from labothappy.correlations.pressure_drop.local_losses.ports import port_pressure_drop
 
-#Pressure drop correlations
-from labothappy.correlations.pressure_drop.fins_DP import DP_tube_and_fins
-from labothappy.correlations.pressure_drop.pipe_DP import (
-    pressure_drop_pipe_single_phase,
-    pressure_drop_pipe_frictional_two_phase,
-)
+# Minimum free flow area and face area of the bank (same definitions as hex_MB / hex_geometry)
+from labothappy.toolbox.heat_exchangers.hex_MB_charge_sensitive.hex_geometry import TFHEGeometry
 
+# Correlation names of the former pressure_drop/pipe_DP.py -> names of friction/pipe_DP.py
+OLD_CORRELATION_NAMES = {
+    'Swamee-Jain': 'Swamee_Jain',
+    'Cheng-CO2': 'Cheng_CO2',
+}
+
+# Parameter holding the correlation name of each (side, quantity, flow state)
+CORRELATION_PARAMETERS = {
+    ('fin', 'htc', 'SP'): 'HTC_fin_correlation',
+    ('fin', 'htc', 'EVAP'): 'HTC_fin_correlation',
+    ('fin', 'htc', 'COND'): 'HTC_fin_correlation',
+    ('fin', 'dp', 'SP'): 'DP_fin_correlation',
+    ('fin', 'dp', 'EVAP'): 'DP_fin_correlation',
+    ('fin', 'dp', 'COND'): 'DP_fin_correlation',
+    ('tube', 'htc', 'SP'): 'HTC_1phase_correlation',
+    ('tube', 'htc', 'EVAP'): 'HTC_evap_correlation',
+    ('tube', 'htc', 'COND'): 'HTC_cond_correlation',
+    ('tube', 'dp', 'SP'): 'DP_1phase_correlation',
+    ('tube', 'dp', 'EVAP'): 'DP_2phase_correlation',
+    ('tube', 'dp', 'COND'): 'DP_2phase_correlation',
+}
 
 # Phase related import
 from labothappy.correlations.properties.two_phase import compute_two_phase_density
@@ -34,107 +53,146 @@ from labothappy.correlations.properties.two_phase import compute_two_phase_densi
 # Component base frame
 from labothappy.component.base_component import BaseComponent
 
-class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
+class hexFVTFHE(BaseComponent):
     """
     Component: Cross-Flow Tube-and-Fins Heat Exchanger (Hex)
-    
+
     Model: Discretized Cross-Flow Heat Exchanger with Fin Efficiency and Pressure Drop
-    
+
     **Description**:
-    
+
         This model simulates a cross-flow heat exchanger with tube-and-fins geometry, suitable for systems where one fluid flows through tubes and the other over an external finned surface. The model uses detailed correlations for heat transfer coefficients and pressure drops, accounting for phase change phenomena (condensation and evaporation). It is designed for steady-state, on-design simulations.
         The model uses a finite volume discretization to take into consideration the fluid properties evolution accross the heat exchanger.
-    
+
     **Assumptions**:
-    
+
         - Steady-state operation.
         - Uniform flow distribution across tubes and fins.
-        - Correlations used for heat transfer (e.g., Gnielinski) and tube-side pressure drop (Churchill for single-phase, Müller-Steinhagen-Heck for two-phase, both user-selectable).
+        - Correlations from the global dispatchers of the library (as hex_MB): heat exchanger type
+          'TFHE', side 'fin' (bank of finned tubes) and side 'tube' (inside the tubes).
         - Two-phase flow effects are considered where applicable.
         - Fluid properties are retrieved from CoolProp.
-    
+
     **Connectors**:
-    
+
         su_H (MassConnector): Mass connector for the hot-side supply (tube or fin side depending on configuration).
         su_C (MassConnector): Mass connector for the cold-side supply (tube or fin side depending on configuration).
-        
+
         ex_H (MassConnector): Mass connector for the hot-side exhaust.
         ex_C (MassConnector): Mass connector for the cold-side exhaust.
-        
+
         Q (HeatConnector): Heat connection (not actively used in current implementation).
-    
+
     **Parameters**:
-    
+
         H_DP_ON (bool): Flag to enable pressure drop calculation on hot side.
         C_DP_ON (bool): Flag to enable pressure drop calculation on cold side.
         n_disc (int): Number of discretization segments along the heat exchanger length.
-        Fin_Side (str): Specifies which side has fins ('H' for hot side, 'C' for cold side).
+        fin_side (str): Specifies which side has fins ('H' for hot side, 'C' for cold side).
 
-        Optional Tube-Side Pressure Drop Parameters (labothappy.correlations.pressure_drop.pipe_DP):
+        Optional Correlation Choices (global dispatchers heat_transfer_coefficient /
+        pressure_drop, HTX_Type 'TFHE'). Parameter absent, None or 'auto': AUTOMATIC choice
+        (choose_htc_correlation / choose_dp_correlation: every registered correlation is tried and
+        ranked), made ONCE per side, quantity and flow state, at the first cell met in that flow
+        state, then kept for every cell. A name given here is used as it is.
 
-            DP_1phase_correlation (str, optional): Single-phase friction correlation,
-            passed to `pressure_drop_pipe_single_phase`. Default: 'Churchill'.
-            Also available: 'Swamee-Jain', 'Haaland', 'Konakov', 'Petukhov', 'Cheng-CO2'.
+            HTC_fin_correlation (str): fin side (e.g. 'Pismennyi', routed on Fin_type,
+            'Briggs_Young', 'ESDU_high_fin', 'Ganguli_VDI', 'Wang_plain_fin').
 
-            DP_2phase_correlation (str, optional): Two-phase frictional correlation,
-            passed to `pressure_drop_pipe_frictional_two_phase`. Default: 'MSH'
-            (Muller-Steinhagen & Heck). Also available: 'Friedel'.
+            DP_fin_correlation (str): fin side friction (e.g. 'Pismennyi', 'ESDU_high_fin',
+            'Wang_plain_fin').
 
-            Tube_roughness (float, optional): Tube absolute roughness K [m], used by
-            the roughness-aware single-phase correlations. Default: 0.0 (smooth).
+            HTC_1phase_correlation, HTC_cond_correlation, HTC_evap_correlation (str): tube side
+            (pipe correlations, e.g. 'Gnielinski', 'Dobson_Chato', 'VDI').
 
-        Geometry Parameters:
-            
-            Fin_OD : Fin diameter/length [m]
-            
-            Fin_per_m : Fin density per m [1/m]
-            
-            Fin_t : Fin Thickness : [m]
-            
-            Fin_type : 'Annular' or 'Square'
-            
-            fouling : Global fouling resistance [K/W] 
-            
+            DP_1phase_correlation (str): tube side single-phase friction (e.g. 'Churchill',
+            'Swamee_Jain', 'Haaland'; the former names 'Swamee-Jain', 'Cheng-CO2' are accepted).
+
+            DP_2phase_correlation (str): tube side two-phase friction (e.g. 'MSH', 'Friedel').
+
+        The correlations used are recorded in self.correlations
+        ({'fin SP htc': name, 'tube COND dp': name, ...}).
+
+        Optional Pressure Drop Parameters:
+
+            A_duct (float): area of the gas duct upstream and downstream of the bank [m2]. Used
+            for the inlet / outlet nozzle terms of the fin side (local_losses/ports.py,
+            TFHE_air_nozzle_DP). Absent: 0, with a warning.
+
+            dz_bank (float): elevation change of the fin-side fluid across the whole bank [m]
+            (> 0 upward). Default 0 (gravity term 0).
+
+            dz_tube (float): elevation change of the tube-side fluid along one tube [m]
+            (> 0 upward). Default 0.
+
+            void_fraction_model (str): void fraction of the two-phase momentum and gravity terms.
+            Default 'Homogeneous'.
+
+            PR, P (float, optional): pitch ratio [-] and pitch [m], needed only for fin_type =
+            'Annular' (Pis'mennyi annular without P_V / P_H: S1 = S2 = PR * D_t_o).
+            (former names pitch_ratio, pitch)
+
+            roughness (float, optional): Tube absolute roughness K [m], used by
+            the roughness-aware single-phase correlations. Default: 0.0 (smooth). (former Tube_roughness)
+
+            n_passes (int, optional): number of tube passes. Default 1. (former Tube_pass)
+
+            R_f (float, optional): fouling resistance (former fouling) and k_wall (float, optional): tube
+            conductivity [W/(m*K)] (former Tube_cond): NOT used by the calculation (no fouling and no
+            wall resistance in UA), kept in params.
+
+        Geometry Parameters (names of hex_MB / hex_geometry TFHE, 2026-12-02; former names in brackets):
+
+            D_f_o : Fin diameter (annular) or side of the square fin [m] (Fin_OD)
+
+            f_density : Fin density per m [1/m] (Fin_per_m)
+
+            t_f : Fin thickness [m] (Fin_t)
+
+            fin_type : 'Annular' or 'Square' (Fin_type)
+
             h : Bundle height [m]
-            
-            k_fin : Fin thermal conductivity [W/(m*K)]
-            
-            pitch_V : Vertical Pitch [m]
-            
-            pitch_H : Horizontal Pitch [m]
-            
-            tube_arrang : Tube arrangement 'Inline' or 'Staggered'
-            
-            Tube_cond : Tube material conductivity [W/(m*K)]
-            
-            Tube_L : Tube length [m]
-            
-            Tube_OD : Tube outer diameter [m]
-            
-            Tube_t : Tube thickness [m]
-            
+
+            k_f : Fin thermal conductivity [W/(m*K)] (k_fin)
+
+            P_V : Vertical (transverse) pitch [m] (pitch_V)
+
+            P_H : Horizontal (longitudinal) pitch [m] (pitch_H)
+
+            theta : Tube layout [deg]: 0 or 90 in-line, 30, 45 or 60 staggered (tube_arrang 'Inline' /
+                    'Staggered')
+
+            L_t : Tube length [m] (Tube_L)
+
+            D_t_o : Tube outer diameter [m] (Tube_OD)
+
+            t_t : Tube thickness [m] (Tube_t)
+
             w : Bundle width [m]
-            
-            Fin_Side : Fin side 'H' or 'C'
-    
+
+            fin_side : Fin side 'H' or 'C' (Fin_Side)
+
+        Computed by the model: n_t (number of tubes, former params['n_tubes']), n_rows, A_flow, A_unfinned,
+        A_finned, A_in_tot, B_V_tot, T_V_tot.
+
     **Inputs**:
-    
+
         fluid_H (str): Hot-side fluid.
-        
+
         h_su_H (float): Hot-side inlet specific enthalpy [J/kg].
-        
+
         P_su_H (float): Hot-side inlet pressure [Pa].
-        
+
         m_dot_H (float): Hot-side mass flow rate [kg/s].
-    
+
         fluid_C (str): Cold-side fluid.
-        
+
         h_su_C (float): Cold-side inlet specific enthalpy [J/kg].
-        
+
         P_su_C (float): Cold-side inlet pressure [Pa].
-        
+
         m_dot_C (float): Cold-side mass flow rate [kg/s].
-    
+
     **Outputs**:
 
         h_ex_C: Cold exhaust side enthalpy. [J/kg]
@@ -146,13 +204,23 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
         P_ex_H: Hot exhaust side pressure. [Pa]
 
         Q_dot: Heat Exchanger's heat duty. [W]
-        
+
         M_tube: Total mass inventory in the tube-side [kg].
-        
+
         M_bank: Total mass inventory in the fin-side (bundle side) [kg].
-        
+
         T_matrix, H_matrix, P_matrix, x_matrix: Discretized distributions of temperature, enthalpy, pressure, and vapor quality within the heat exchanger.
-    
+        Rows 0, 2, 4... = bank fluid, rows 1, 3, ... = tube fluid; columns 0 ... n_disc - 1 = cells along the
+        tubes; column n_disc = tube OUTLET states only (NaN in the bank rows). Q_dot and the bank outlet use
+        the n_disc cells.
+
+        DP_detail: {'fin': {...}, 'tube': {...}} pressure drop terms [Pa] 'friction',
+        'momentum', 'gravity', 'ports': fin side = mean over the columns of the sums over the
+        rows (ports: inlet + outlet nozzles, once); tube side = mean over the tubes of the sums
+        along one tube (no header model: ports 0).
+
+        correlations: correlation used for each side, flow state and quantity.
+
     """
 
     def __init__(self):
@@ -162,38 +230,38 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
 
         ex : Exhaust - 'H' : hot
                      - 'C' : cold
-                    
+
         Q_dot : Heat connection to the ambient
-        
-        HTX_Type : Type of HTX - Plate 
+
+        HTX_Type : Type of HTX - Plate
                                - Shell and Tube
                                - Tube and Fins
         """
-        
+
         super().__init__()
-        
+
         self.su_H = MassConnector()
         self.su_C = MassConnector()
-        
+
         self.ex_H = MassConnector()
         self.ex_C = MassConnector() # Mass_connector
-        
+
         self.Q = HeatConnector()
         self.debug = 0
 
-    #%%    
-    
+    #%%
+
     def get_required_inputs(self): # Used in check_calculable to see if all of the required inputs are set
         """
         Hot side required inputs :
-            
+
             - T_su_H or h_su_H : Hot supply temperature or enthalpy
             - P_su_H          : Hot supply pressure
             - Fluid_H     : Hot supply fluid
             - m_dot_H      : Hot supply flow rate
-            
-        Cold side required inputs : 
-            
+
+        Cold side required inputs :
+
             - T_su_C or h_su_C  : Cold supply temperature or enthalpy
             - P_su_C          : Cold supply pressure
             - Fluid_C      : Cold supply fluid
@@ -202,28 +270,28 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
         self.sync_inputs()
         # Return a list of required inputs
         return['P_su_H', 'T_su_H', 'm_dot_H', 'fluid_H', 'P_su_C', 'T_su_C', 'm_dot_C', 'fluid_C']
-    
+
 #%%
 
     def get_required_parameters(self):
         """
-        General Parameters : 
-            
+        General Parameters :
+
             - htc_type  : Heat Transfer coefficient type ('User-Defined' or 'Correlation')
             - H_DP_ON   : Hot side pressure drop considered or not
             - C_DP_ON   : Cold side pressure drop considered or not
             - n_disc    : number of discretizations
-        
+
         Geometry Parameters depend on specific geometry python files.
-            
+
         """
 
         general_parameters = ['H_DP_ON', 'C_DP_ON','n_disc']
-            
-        geometry_parameters = ['Fin_OD', 'Fin_per_m', 'Fin_t', 'Fin_type', 'fouling', 
-                               'h', 'k_fin', 'pitch_V', 'pitch_H', 'tube_arrang',  
-                               'Tube_cond', 'Tube_L', 'Tube_OD', 'Tube_t', 'w', 'Fin_Side']
-        
+
+        geometry_parameters = ['D_f_o', 'f_density', 't_f', 'fin_type',
+                               'h', 'k_f', 'P_V', 'P_H', 'theta',
+                               'L_t', 'D_t_o', 't_t', 'w', 'fin_side']
+
         return general_parameters + geometry_parameters
 
 #%%
@@ -232,57 +300,209 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
         return
 
     def compute_detailed_geom(self):
-        
-        # Computation - n_tubes - n_row
-        n_row_1 = np.floor(self.params['h']/self.params['pitch_V'])
-        n_col = np.floor(self.params['w']/self.params['pitch_H'])
 
-        if self.params['tube_arrang'] == 'Inline':
+        # Computation - n_tubes - n_row
+        n_row_1 = np.floor(self.params['h']/self.params['P_V'])
+        n_col = np.floor(self.params['w']/self.params['P_H'])
+
+        # tube layout (hex_geometry convention): theta = 0 or 90 deg in-line, 30, 45 or 60 deg staggered
+        if self.params['theta'] in (0, 90):
             n_row = n_row_1
-            self.params['n_tubes'] = n_col*n_row
-        elif self.params['tube_arrang'] == 'Staggered':
+            self.params['n_t'] = n_col*n_row
+        elif self.params['theta'] in (30, 45, 60):
             if np.mod(int(n_col),2) == 0:
                 n_row = (2*n_row_1 - 1)/2
-                self.params['n_tubes'] = n_col*n_row
+                self.params['n_t'] = n_col*n_row
             else:
                 n_row = (np.ceil(n_col/2)*n_row_1 + np.floor(n_col/2)*(n_row_1-1))/n_col
-                self.params['n_tubes'] = np.floor(n_col*n_row)   
+                self.params['n_t'] = np.floor(n_col*n_row)
         else:
-            print("Tube Arrangement is not 'Inline' or 'Staggered'.")
-          
+            print("theta (tube layout) shall be 0 or 90 (in-line), 30, 45 or 60 (staggered).")
+
         # n_rows
         self.params['n_rows'] = int(np.ceil(n_row))
-        
-        # A_flow
-        self.params['A_flow'] = self.params['Tube_L']*self.params['h']
-        
-        # Heat Transfer Area
-        N_fins = self.params['Tube_L']*self.params['Fin_per_m'] - 1
-        self.params['A_unfinned'] = 2*np.pi*(self.params['Tube_OD']/2)*self.params['n_tubes']*self.params['Tube_L']
 
-        A_out_tube = 2*np.pi*(self.params['Tube_OD']/2)*self.params['n_tubes']*(self.params['Tube_L']- N_fins*self.params['Fin_t'])
-        A_out_fin = 2*np.pi*(self.params['Fin_OD']/2)*self.params['Fin_t']*N_fins*self.params['n_tubes']
-        A_out_plate_fin = 2*np.pi*((self.params['Fin_OD']/2)**2 - (self.params['Tube_OD']/2)**2)*N_fins*self.params['n_tubes']
+        # A_flow
+        self.params['A_flow'] = self.params['L_t']*self.params['h']
+
+        # Heat Transfer Area
+        N_fins = self.params['L_t']*self.params['f_density'] - 1
+        self.params['A_unfinned'] = 2*np.pi*(self.params['D_t_o']/2)*self.params['n_t']*self.params['L_t']
+
+        A_out_tube = 2*np.pi*(self.params['D_t_o']/2)*self.params['n_t']*(self.params['L_t']- N_fins*self.params['t_f'])
+        A_out_fin = 2*np.pi*(self.params['D_f_o']/2)*self.params['t_f']*N_fins*self.params['n_t']
+        A_out_plate_fin = 2*np.pi*((self.params['D_f_o']/2)**2 - (self.params['D_t_o']/2)**2)*N_fins*self.params['n_t']
 
         self.params['A_finned'] = A_out_tube + A_out_fin + A_out_plate_fin
-        
-        self.params['A_in_tot'] = self.params['Tube_L']*self.params['n_tubes']*2*np.pi*(self.params['Tube_OD']/2 - self.params['Tube_t'])
-        
+
+        self.params['A_in_tot'] = self.params['L_t']*self.params['n_t']*2*np.pi*(self.params['D_t_o']/2 - self.params['t_t'])
+
         # B_V_tot and T_V_tot computation
-        
-        self.params['B_V_tot'] = self.params['Tube_L']*self.params['w']*self.params['h']
-        self.params['T_V_tot'] = self.params['A_in_tot']*self.params['Tube_L']
-                
+
+        self.params['B_V_tot'] = self.params['L_t']*self.params['w']*self.params['h']
+        self.params['T_V_tot'] = self.params['A_in_tot']*self.params['L_t']
+
+        # Geometry in the names of the correlation banks (names of hex_geometry, TFHE type)
+        self.geom_corr = {
+            'fin_type': self.params['fin_type'],
+            'D_t_o': self.params['D_t_o'],
+            't_t': self.params['t_t'],
+            'D_t_i': self.params['D_t_o'] - 2*self.params['t_t'],
+            'L_t': self.params['L_t'],
+            'D_f_o': self.params['D_f_o'],
+            't_f': self.params['t_f'],
+            'f_density': self.params['f_density'],
+            'k_f': self.params['k_f'],
+            'n_t': self.params['n_t'],
+            'n_rows': self.params['n_rows'],
+            'n_passes': self.params.get('n_passes', 1),
+            'w': self.params['w'],
+            'P_V': self.params['P_V'],
+            'P_H': self.params['P_H'],
+            'K': self.params.get('roughness', 0.0),
+        }
+        if 'PR' in self.params:     # annular fins only
+            self.geom_corr['PR'] = self.params['PR']
+        if 'P' in self.params:           # annular fins only
+            self.geom_corr['P'] = self.params['P']
+
+        # Tube layout for the minimum free flow area of the bank (hex_geometry convention:
+        # theta 30 / 45 / 60 = staggered, 0 / 90 = in-line)
+        self.geom_corr['theta'] = self.params['theta']
+        self.geom_corr['finned'] = 1
+
+        # Minimum free flow area and face area of ONE bank (hex_geometry definitions):
+        # mass flux of the fin side and Kays & London momentum factor (1 + sigma^2)/2
+        A_min, A_face = TFHEGeometry._bank_flow_areas(self.geom_corr)
+
+        # Fin side (bank of finned tubes): geometry of the global dispatchers
+        self.geom_fin = dict(self.geom_corr)
+        self.geom_fin['HTX_Type'] = 'TFHE'
+        self.geom_fin['side'] = 'fin'
+        self.geom_fin['A_min'] = A_min
+        self.geom_fin['A_face'] = A_face
+        self.geom_fin['A'] = self.params['A_finned']
+        if 'A_duct' in self.params:
+            self.geom_fin['A_duct'] = self.params['A_duct']
+
+        # Tube side: one tube, full tube length L (cell_pressure_drop scales by the cell fraction)
+        self.geom_tube = dict(self.geom_corr)
+        self.geom_tube['HTX_Type'] = 'TFHE'
+        self.geom_tube['side'] = 'tube'
+        self.geom_tube['Dh'] = self.geom_corr['D_t_i']
+        self.geom_tube['L'] = self.params['L_t']
+        self.geom_tube['A'] = self.params['A_in_tot']
+
         return
 
-    def compute_cell(self, T_b_in, p_b_in, h_b_in, m_dot_b_in_all, T_t_in, p_t_in, h_t_in, m_dot_1_tube_in,j):    
-              
+    #%% CORRELATIONS (global dispatchers, as hex_MB)
+
+    @staticmethod
+    def _phase(AS):
+        """Phase of a cell for the dispatchers: 'liquid', 'vapor', 'two-phase' or 'transcritical'
+        (AS set at the state of the cell)."""
+        index = AS.phase()
+        if index == CP.iphase_twophase:
+            return 'two-phase'
+        if index == CP.iphase_liquid:
+            return 'liquid'
+        if index in (CP.iphase_supercritical, CP.iphase_supercritical_liquid):
+            return 'transcritical'
+        return 'vapor'                 # gas, supercritical gas (air at ambient conditions)
+
+    def _cond_dict(self, side, AS, h, p, T_wall, phase, m_dot_side, G, q):
+        """Condition dictionary of a cell for the global dispatchers (same keys as hex_MB._cond_dict).
+        side : 'fin' or 'tube'. AS set at (h, p) of the cell. m_dot_side : flow rate of the WHOLE side
+        [kg/s]. G : mass flux [kg/m2/s] (fin side: m_dot / A_min; tube side: one tube).
+        q : heat flux [W/m2] (estimate, see compute_cell)."""
+        if side == 'fin':
+            side_name = self.params['fin_side']
+        elif self.params['fin_side'] == 'H':
+            side_name = 'C'
+        else:
+            side_name = 'H'
+
+        # Flow state: the hot side gives heat (COND when two-phase), the cold side receives it (EVAP)
+        if phase == 'two-phase':
+            if side_name == 'H':
+                flow_state = 'COND'
+            else:
+                flow_state = 'EVAP'
+        else:
+            flow_state = 'SP'
+
+        if phase == 'two-phase':
+            x = AS.Q()
+        else:
+            x = np.nan
+
+        d = {'side': side, 'phase': phase, 'flow_state': flow_state,
+             'fluid': AS.fluid_names()[0], 'm_dot': m_dot_side, 'G': G,
+             'p': p, 'h': h, 'T': AS.T(), 'x': x, 'q': q,
+             'T_wall': T_wall, 'T_w': T_wall, 'heating': side_name == 'C',
+             'h_in': h, 'h_out': h}
+
+        if phase == 'two-phase':
+            # surface tension of the saturated fluid at the cell pressure (when CoolProp has it)
+            try:
+                AS_sat = CP.AbstractState('HEOS', d['fluid'])
+                AS_sat.update(CP.PQ_INPUTS, p, 0.5)
+                d['sigma'] = AS_sat.surface_tension()
+            except Exception:
+                pass
+        else:
+            # bulk properties of a single-phase cell
+            d['mu'] = AS.viscosity()
+            d['k'] = AS.conductivity()
+            d['cp'] = AS.cpmass()
+            d['Pr'] = d['mu'] * d['cp'] / d['k']
+            d['rho'] = AS.rhomass()
+            d['D'] = d['rho']
+            if phase in ('liquid', 'transcritical'):
+                # viscosity at the wall temperature (Sieder-Tate type corrections)
+                try:
+                    AS.update(CP.PT_INPUTS, p, T_wall)
+                    d['mu_w'] = AS.viscosity()
+                except ValueError:
+                    d['mu_w'] = d['mu']
+                AS.update(CP.HmassP_INPUTS, h, p)
+        return d
+
+    def _correlation(self, side, kind, AS, geom, cond):
+        """Name of the correlation of a side ('fin' / 'tube') and a quantity ('htc' / 'dp') for the
+        flow state of cond: the name given in the parameters (CORRELATION_PARAMETERS), or the
+        AUTOMATIC choice (absent / None / 'auto'), made once per (side, quantity, flow state) at the
+        first cell met in that flow state and kept for the next cells. AS set at the cell state."""
+        flow_state = cond['flow_state']
+        key = (side, kind, flow_state)
+        if key in self._chosen:
+            return self._chosen[key]
+
+        name = self.params.get(CORRELATION_PARAMETERS[key])
+        name = OLD_CORRELATION_NAMES.get(name, name)
+        if name in (None, 'auto'):
+            h, p = AS.hmass(), AS.p()
+            if kind == 'htc':
+                name = choose_htc_correlation(AS, geom, cond)
+            else:
+                name = choose_dp_correlation(AS, geom, cond)
+            AS.update(CP.HmassP_INPUTS, h, p)
+
+        self._chosen[key] = name
+        self.correlations[f"{side} {flow_state} {kind}"] = name
+        return name
+
+    def compute_cell(self, T_b_in, p_b_in, h_b_in, m_dot_b_in_all, T_t_in, p_t_in, h_t_in, m_dot_1_tube_in, j,
+                     i_row=None):
+
         """
         T_b_in, p_b_in, h_b_in: Inlet state of the bundle side (fin side).
         T_t_in, p_t_in, h_t_in: Inlet state of the tube side.
         m_dot_b_in_all: Total bundle-side mass flow.
         m_dot_1_tube_in: Flow rate in one tube.
         j: index for discretization segment.
+        i_row: index of the tube row (0 = first row met by the bank fluid); the pressure drop terms
+               of the cell are stored at [i_row, j] when given.
         """
 
         if self.debug:
@@ -294,126 +514,106 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
             print("T_b_in",T_b_in)
             print("T_t_in",T_t_in)
             print("-----")
-        
+
         "1) Heat Transfer Coefficients"
-    
+
         T_wall = (T_b_in + T_t_in)/2
-    
+
         # Initialize AbstractStates
         AS_b = CP.AbstractState("HEOS", self.B_su.fluid)
         AS_b.update(CP.HmassP_INPUTS, h_b_in, p_b_in)
-    
+
         AS_t = CP.AbstractState("HEOS", self.T_su.fluid)
         AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
-        
-        # Tube Bank
-        self.alpha_matrix = np.zeros([2*self.params['n_rows'] + 1, self.params['n_disc'] + 1])
-        alpha_b = htc_tube_and_fins(self.B_su.fluid, self.params, p_b_in, h_b_in, m_dot_b_in_all, self.params['Fin_type'])[0]
-        
-        A_in_one_tube = (np.pi/4)*(self.params['Tube_OD'] - 2*self.params['Tube_t'])**2
-        P_in_one_tube = (np.pi)*(self.params['Tube_OD'] - 2*self.params['Tube_t'])
-        D_h_one_tube = 4*A_in_one_tube/P_in_one_tube
+
+        # Areas and flow rates of ONE tube in ONE cell
+        n_cells_tot = self.params['n_t']*self.params['n_disc']
+        A_out_1_tube = self.params['A_finned']/n_cells_tot
+        A_in_1_tube = self.params['A_unfinned']/n_cells_tot
+        A_in_cell_q = self.params['A_in_tot']/n_cells_tot           # inner area for the heat flux
+        A_in_one_tube = (np.pi/4)*(self.params['D_t_o'] - 2*self.params['t_t'])**2
         G_1t = m_dot_1_tube_in/A_in_one_tube
+        G_b = m_dot_b_in_all/self.geom_fin['A_min']
+        m_dot_b_in = m_dot_b_in_all/(self.params['n_disc']*(self.params['n_t']/self.params['n_rows']))
+        m_dot_t_in = m_dot_1_tube_in
 
-        # Tube-side pipe geometry for the pressure drop correlations (one tube segment)
-        pipe_geom_t = {
-            'D': D_h_one_tube, # Pipe inner diameter [m]
-            'L': self.params['Tube_L']/self.params['n_disc'], # Pipe length [m]
-            'K': self.params.get('Tube_roughness', 0.0), 
-        }
+        # Heat flux estimate of the cell [W/m2]: maximum heat rate of the cell (bank-side capacity
+        # rate, full temperature difference) over the inner tube area. Read by the correlations that
+        # need q (and by the automatic choice); the evaporation HTC solves q below.
+        q_estimate = m_dot_b_in*AS_b.cpmass()*abs(T_b_in - T_t_in)/A_in_cell_q
 
-        x = AS_t.Q()
-        
-        if x < 0: # 1 phase case
-            # Tube
-            mu = AS_t.viscosity()
-            Pr = AS_t.Prandtl()
-            k = AS_t.conductivity()
+        phase_b = self._phase(AS_b)
+        phase_t = self._phase(AS_t)
+        cond_b = self._cond_dict('fin', AS_b, h_b_in, p_b_in, T_wall, phase_b, m_dot_b_in_all, G_b,
+                                 q_estimate)
+        cond_t = self._cond_dict('tube', AS_t, h_t_in, p_t_in, T_wall, phase_t, self.T_su.m_dot, G_1t,
+                                 q_estimate)
 
-            # Must be computed here (bulk flow state), before AS_t is
-            # updated to the wall-temperature state below.
-            DP_t = pressure_drop_pipe_single_phase(
-                AS_t, pipe_geom_t, G_1t,
-                correlation=self.params.get('DP_1phase_correlation', 'Churchill'),
-            )
+        # Fin side: reduced HTC referred to the total outer area, whole bank flow rate
+        name = self._correlation('fin', 'htc', AS_b, self.geom_fin, cond_b)
+        alpha_b = heat_transfer_coefficient(AS_b, self.geom_fin, cond_b, name)
+        AS_b.update(CP.HmassP_INPUTS, h_b_in, p_b_in)
 
-            AS_t.update(CP.PT_INPUTS, p_t_in, T_wall)
-            Pr_w = AS_t.Prandtl()
+        # Tube side
+        name = self._correlation('tube', 'htc', AS_t, self.geom_tube, cond_t)
+        if cond_t['flow_state'] != 'EVAP':
+            alpha_t = heat_transfer_coefficient(AS_t, self.geom_tube, cond_t, name)
+        else:
+            # Evaporation: the heat flux q of the cell is solved with the boiling HTC
+            def equation(q):
+                q = float(np.atleast_1d(q)[0])
+                cond_q = dict(cond_t)
+                cond_q['q'] = q
+                AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
+                alpha_t_local = heat_transfer_coefficient(AS_t, self.geom_tube, cond_q, name)
+                AU = 1 / (1 / (alpha_t_local * A_in_one_tube) + 1 / (alpha_b * A_out_1_tube))
+                C_b = m_dot_b_in_all * AS_b.cpmass()
+                C_t = 20000
+                C_min = min(C_b, C_t)
+                C_max = max(C_b, C_t)
+                NTU = max(0, AU / C_min)
+                eps = 1 - np.exp((1 / (C_min/C_max)) * NTU**0.22 * (np.exp(-(C_min/C_max) * NTU**0.78) - 1))
+                Q_dot_max = C_min * abs(T_b_in - T_t_in)
+                Q_dot_1_tube = Q_dot_max * eps
+                return q - Q_dot_1_tube / A_in_cell_q
 
-            if self.debug:
-                print("Pr",Pr)
-                print("Pr_w",Pr_w)
-                print("ratio",(Pr/Pr_w)**0.11)
+            q_solution = fsolve(equation, 1.0)[0]
+            cond_t['q'] = q_solution
+            AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
+            alpha_t = heat_transfer_coefficient(AS_t, self.geom_tube, cond_t, name)
+        AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
 
-            alpha_t = gnielinski_pipe_htc(mu, Pr, Pr_w, k, G_1t, self.params['Tube_OD'] - self.params['Tube_t'], self.params['Tube_L']/self.params['n_disc'])[0]
-
-        else: # 2 phase flow
-            P_sat = p_t_in
-
-            DP_t = pressure_drop_pipe_frictional_two_phase(
-                AS_t, pipe_geom_t, G_1t,
-                correlation=self.params.get('DP_2phase_correlation', 'MSH'),
-            )
-            
-            if T_wall <= T_t_in: # Condensation
-                alpha_t = horizontal_tube_internal_condensation(self.T_su.fluid,self.T_su.m_dot,P_sat,h_t_in,T_wall,self.params['Tube_OD'] - self.params['Tube_t'])
-            else: # Evaporation
-                x_t = x
-                def equation(q):
-                    alpha_t_local = horizontal_flow_boiling(self.T_su.fluid, G_1t, P_sat, x_t, self.params['Tube_OD'] - self.params['Tube_t'], q)
-                    AU = 1 / (1 / (alpha_t_local * A_in_one_tube) + 1 / (alpha_b * self.params['A_finned']/(self.params['n_tubes']*self.params['n_disc'])))
-                    C_b = m_dot_b_in_all * AS_b.cpmass()
-                    C_t = 20000
-                    C_min = min(C_b, C_t)
-                    C_max = max(C_b, C_t)
-                    NTU = max(0, AU / C_min)
-                    eps = 1 - np.exp((1 / (C_min/C_max)) * NTU**0.22 * (np.exp(-(C_min/C_max) * NTU**0.78) - 1))
-                    Q_dot_max = C_min * abs(T_b_in - T_t_in)
-                    Q_dot_1_tube = Q_dot_max * eps
-                    return q - Q_dot_1_tube / (self.params['A_in_tot']/(self.params['n_tubes']*self.params['n_disc']))
-    
-                q_solution = fsolve(equation, 1.0)[0]
-    
-                # Use q_solution in place of q
-                alpha_t = horizontal_flow_boiling(self.T_su.fluid, G_1t, P_sat, x_t, self.params['Tube_OD'] - self.params['Tube_t'], q_solution)
-                
-        A_out_1_tube = self.params['A_finned']/(self.params['n_tubes']*self.params['n_disc']) 
-        A_in_1_tube = self.params['A_unfinned']/(self.params['n_tubes']*self.params['n_disc']) 
-        
         AU = 1/(1/(alpha_t*A_in_1_tube) + 1/(alpha_b*A_out_1_tube))
-        
+
         if self.debug == 1:
             print("alpha_b",alpha_b)
             print("alpha_t",alpha_t)
             print("-----")
-            
+
         "2) Q_dot_cell : e-NTU method"
-        
-        m_dot_b_in = m_dot_b_in_all/(self.params['n_disc']*(self.params['n_tubes']/self.params['n_rows']))
-        m_dot_t_in = m_dot_1_tube_in
-        
+
         C_b = m_dot_b_in * AS_b.cpmass()
-        
-        if x < 0: # 1 phase case
+
+        if phase_t != 'two-phase': # 1 phase case
             C_t = m_dot_t_in * AS_t.cpmass()
         else: # 2 phase case
             C_t = 20000
-        
+
         C_min = min(C_b, C_t)
         C_max = max(C_b, C_t)
-            
+
         C_r = C_min/C_max
-            
+
         NTU = max(0,AU/C_min)
-            
+
         # CrossFlow, both unmixed
         eps = 1 - np.exp((1/C_r)*NTU**0.22*(np.exp(-C_r*NTU**0.78)-1))
-            
+
         Q_dot_max = C_min*(abs(T_b_in - T_t_in))
         Q_dot_1_tube = Q_dot_max*eps
-        
-        Q_dot_1_row = Q_dot_1_tube*(self.params['n_tubes']/self.params['n_rows'])
-    
+
+        Q_dot_1_row = Q_dot_1_tube*(self.params['n_t']/self.params['n_rows'])
+
         if self.debug == 1:
             print("AU", AU)
             print("C_r", C_r)
@@ -422,26 +622,61 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
             print("Q_dot_max", Q_dot_max)
             print("Q_dot_1_tube", Q_dot_1_tube)
             print("Q_dot_1_row", Q_dot_1_row)
-        
+
         "3) Outlet Conditions"
-        
-        if T_b_in < T_t_in: 
+
+        if T_b_in < T_t_in:
             h_b_out = (h_b_in*m_dot_b_in + Q_dot_1_tube)/m_dot_b_in
             h_t_out = (h_t_in*m_dot_t_in - Q_dot_1_tube)/m_dot_t_in
         else:
             h_t_out = (h_t_in*m_dot_t_in + Q_dot_1_tube)/m_dot_t_in
-            h_b_out = (h_b_in*m_dot_b_in - Q_dot_1_tube)/m_dot_b_in  
-        
-        DP_b = DP_tube_and_fins(AS_b, self.params, p_b_in, h_b_in, m_dot_b_in)
+            h_b_out = (h_b_in*m_dot_b_in - Q_dot_1_tube)/m_dot_b_in
+
+        "4) Pressure drops of the cell (cell_pressure_drop: friction + momentum + gravity)"
+
+        void_fraction_model = self.params.get('void_fraction_model', 'Homogeneous')
+        terms_b = {'friction': 0.0, 'momentum': 0.0, 'gravity': 0.0}
+        terms_t = {'friction': 0.0, 'momentum': 0.0, 'gravity': 0.0}
+
+        # Fin side: the bank fluid crosses one row in this cell
+        if self.bank_DP_on:
+            n_rows_crossed = self.params['n_rows']*self.params.get('n_passes', 1)
+            frac_b = 1/n_rows_crossed
+            dz_b = self.params.get('dz_bank', 0.0)*frac_b
+            AS_b.update(CP.HmassP_INPUTS, h_b_in, p_b_in)
+            name = self._correlation('fin', 'dp', AS_b, self.geom_fin, cond_b)
+            AS_b.update(CP.HmassP_INPUTS, h_b_in, p_b_in)
+            terms_b = cell_pressure_drop(AS_b, self.geom_fin, cond_b, name, frac_b,
+                                         h_b_in, h_b_out, dz_b, void_fraction_model)
+
+        # Tube side: one cell = 1 / n_disc of the tube length
+        if self.tube_DP_on:
+            frac_t = 1/self.params['n_disc']
+            dz_t = self.params.get('dz_tube', 0.0)*frac_t
+            AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
+            name = self._correlation('tube', 'dp', AS_t, self.geom_tube, cond_t)
+            AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
+            terms_t = cell_pressure_drop(AS_t, self.geom_tube, cond_t, name, frac_t,
+                                         h_t_in, h_t_out, dz_t, void_fraction_model)
+
+        DP_b = terms_b['friction'] + terms_b['momentum'] + terms_b['gravity']
+        DP_t = terms_t['friction'] + terms_t['momentum'] + terms_t['gravity']
+
+        # Terms kept for DP_detail
+        if i_row is not None:
+            for term in ('friction', 'momentum', 'gravity'):
+                self.DP_cells['fin'][term][i_row, j] = terms_b[term]
+                self.DP_cells['tube'][term][i_row, j] = terms_t[term]
+
         p_b_out = p_b_in-DP_b
         p_t_out = p_t_in-DP_t
-        
+
         AS_b.update(CP.HmassP_INPUTS, h_b_out, p_b_out)
         AS_t.update(CP.HmassP_INPUTS, h_t_out, p_t_out)
-    
+
         T_b_out = AS_b.T()
         T_t_out = AS_t.T()
-    
+
         if self.debug == 1:
             print("-----------------")
             print("h_b_out", h_b_out)
@@ -451,9 +686,9 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
             print("T_b_out", T_b_out)
             print("T_t_out", T_t_out)
             print("---------")
-            
+
         return h_b_out, h_t_out, p_b_out, p_t_out, T_b_out, T_t_out, Q_dot_1_row
-        
+
     def compute_mass(self, H_vec, P_vec, fluid, i):
         D_vec = np.zeros(len(H_vec))
         M_vec = np.zeros(len(H_vec))
@@ -463,8 +698,8 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
         if np.mod(i, 2) == 0:
             Volume = self.params['B_V_tot'] / (self.params['n_disc'] * (self.params['n_rows'] + 1))
         else:
-            N_tpr = self.params['n_tubes'] / self.params['n_rows']
-            Tube_vol = self.params['Tube_L'] * np.pi * ((self.params['Tube_OD'] - self.params['Tube_t']) / 2) ** 2
+            N_tpr = self.params['n_t'] / self.params['n_rows']
+            Tube_vol = self.params['L_t'] * np.pi * ((self.params['D_t_o'] - self.params['t_t']) / 2) ** 2
             Volume = N_tpr * Tube_vol / self.params['n_disc']
 
         # Initialize AbstractState
@@ -495,18 +730,42 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
 
         return [D_vec, M_vec, x_vec]
 
+    def _bank_port_DP(self, h_out, p_out):
+        """Inlet + outlet nozzle terms of the fin side for the whole bank [Pa]
+        (port_pressure_drop -> TFHE_air_nozzle_DP; geom A_duct, otherwise 0 with a warning).
+        Inlet state = bank supply, outlet state = mean bank outlet (h_out, p_out)."""
+        AS = CP.AbstractState("HEOS", self.B_su.fluid)
+        AS.update(CP.HmassP_INPUTS, self.B_su.h, self.B_su.p)
+        cond = {'m_dot': self.B_su.m_dot, 'G': self.B_su.m_dot/self.geom_fin['A_min'],
+                'p': self.B_su.p, 'D': AS.rhomass(), 'T': AS.T()}
+        try:
+            cond['mu'] = AS.viscosity()
+            cond['cp'] = AS.cpmass()
+        except ValueError:
+            cond['mu'] = None
+            cond['cp'] = None
+        AS.update(CP.HmassP_INPUTS, h_out, p_out)
+        cond['p_out'] = p_out
+        cond['D_out'] = AS.rhomass()
+        cond['T_out'] = AS.T()
+        try:
+            cond['cp_out'] = AS.cpmass()
+        except ValueError:
+            pass
+        return port_pressure_drop(self.geom_fin, cond)
+
 
 #%%
 
     def solve(self):
         self.check_calculable()
-        self.check_parametrized()   
+        self.check_parametrized()
         self.compute_detailed_geom()
 
-        if self.calculable and self.parametrized:        
+        if self.calculable and self.parametrized:
 
             "------- 1) Create Finite Difference matrices ------------------------"
-            
+
             self.T_matrix = np.zeros([2*self.params['n_rows'] + 1, self.params['n_disc'] + 1]) # self.create_matrix(self.n_disc, self.geom.n_rows)
             self.P_matrix = np.zeros([2*self.params['n_rows'] + 1, self.params['n_disc'] + 1]) # self.create_matrix(self.n_disc, self.geom.n_rows)
             self.H_matrix = np.zeros([2*self.params['n_rows'] + 1, self.params['n_disc'] + 1]) # self.create_matrix(self.n_disc, self.geom.n_rows)
@@ -514,76 +773,117 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
             self.M_matrix = np.zeros([2*self.params['n_rows'] + 1, self.params['n_disc'] + 1]) # self.create_matrix(self.n_disc, self.geom.n_rows)
             self.x_matrix = np.zeros([2*self.params['n_rows'] + 1, self.params['n_disc'] + 1]) # self.create_matrix(self.n_disc, self.geom.n_rows)
             self.Q_dot_matrix = np.zeros([2*self.params['n_rows'] + 1, self.params['n_disc'] + 1]) # self.create_matrix(self.n_disc, self.geom.n_rows)
-            
+
             self.M_tube = 0
             self.M_bank = 0
 
+            # Correlations: automatic choices of this solve and names used
+            self._chosen = {}
+            self.correlations = {}
+
+            # Pressure drop terms of every cell [row, column]
+            shape = (self.params['n_rows'], self.params['n_disc'] + 1)
+            self.DP_cells = {}
+            for side in ('fin', 'tube'):
+                self.DP_cells[side] = {}
+                for term in ('friction', 'momentum', 'gravity'):
+                    self.DP_cells[side][term] = np.zeros(shape)
+
             "------- 2) Determine Which Side is Fin Side ------------------------"
 
-            if self.params['Fin_Side'] == 'C':
+            if self.params['fin_side'] == 'C':
                 self.B_su = self.su_C
                 self.T_su = self.su_H
-            elif self.params['Fin_Side'] == 'H':
+                self.bank_DP_on = bool(self.params['C_DP_ON'])
+                self.tube_DP_on = bool(self.params['H_DP_ON'])
+            elif self.params['fin_side'] == 'H':
                 self.B_su = self.su_H
                 self.T_su = self.su_C
+                self.bank_DP_on = bool(self.params['H_DP_ON'])
+                self.tube_DP_on = bool(self.params['C_DP_ON'])
             else:
                 print("Fin_Side shall either be 'C' or 'H'")
-            
+
             "------- 2) Initialize the input values ------------------------"
-            
+
             # Bundle Fluid
             self.T_matrix[0].fill(self.B_su.T)
             self.P_matrix[0].fill(self.B_su.p)
             self.H_matrix[0].fill(self.B_su.h)
-            self.Q_dot_matrix[0].fill(self.B_su.h)
-            
+
             # Tube Fluid
             for i in range(len(self.T_matrix[:,0])):
                 if np.mod(i+1,2) == 0:
                     self.T_matrix[i,0] = self.T_su.T
                     self.P_matrix[i,0] = self.T_su.p
                     self.H_matrix[i,0] = self.T_su.h
-                    
+
             "------- 3) Compute Heat transfer over rows ------------------------"
-            
+
             i = 0
             j = 0
-            
+
+            # Grid: n_disc cells per tube (columns j = 0 ... n_disc - 1). Column n_disc holds only the tube
+            # OUTLET states (tube rows); it is not a cell (no bank fluid there).
+            n_disc = self.params['n_disc']
             for i in range(len(self.T_matrix[:,0])-1):
                 if np.mod(i,2) == 0:
-                    for j in range(len(self.T_matrix[0])):
-                        
-                        if j < len(self.T_matrix[0]) - 1:
-                            self.H_matrix[i+2,j], self.H_matrix[i+1,j+1], self.P_matrix[i+2,j], self.P_matrix[i+1,j+1], self.T_matrix[i+2,j], self.T_matrix[i+1,j+1], self.Q_dot_matrix[i][j] = self.compute_cell(self.T_matrix[i,j], self.P_matrix[i,j], self.H_matrix[i,j], self.B_su.m_dot, self.T_matrix[i+1,j], self.P_matrix[i+1,j], self.H_matrix[i+1,j], self.T_su.m_dot/self.params['n_tubes'],j)
-                        else:
-                            self.H_matrix[i+2,j], _ , self.P_matrix[i+2,j], _ , self.T_matrix[i+2,j], _ , self.Q_dot_matrix[i][j] = self.compute_cell(self.T_matrix[i,j], self.P_matrix[i,j], self.H_matrix[i,j], self.B_su.m_dot, self.T_matrix[i+1,j], self.P_matrix[i+1,j], self.H_matrix[i+1,j], self.T_su.m_dot/self.params['n_tubes'],j)
+                    for j in range(n_disc):
+                        self.H_matrix[i+2,j], self.H_matrix[i+1,j+1], self.P_matrix[i+2,j], self.P_matrix[i+1,j+1], self.T_matrix[i+2,j], self.T_matrix[i+1,j+1], self.Q_dot_matrix[i][j] = self.compute_cell(self.T_matrix[i,j], self.P_matrix[i,j], self.H_matrix[i,j], self.B_su.m_dot, self.T_matrix[i+1,j], self.P_matrix[i+1,j], self.H_matrix[i+1,j], self.T_su.m_dot/self.params['n_t'],j, i//2)
+
+            # Bank rows: no state in column n_disc (outside the bank)
+            for i in range(0, len(self.T_matrix[:,0]), 2):
+                self.T_matrix[i, n_disc] = np.nan
+                self.P_matrix[i, n_disc] = np.nan
+                self.H_matrix[i, n_disc] = np.nan
 
             "------- 4) Compute Mass ------------------------"
-            
+
             for i in range(len(self.T_matrix[:,0])):
-                if np.mod(i,2) == 0: # Bank Fluid
-                    self.D_matrix[i,:], self.M_matrix[i,:], self.x_matrix[i,:] = self.compute_mass(self.H_matrix[i,:], self.P_matrix[i,:], self.B_su.fluid,i)
+                if np.mod(i,2) == 0: # Bank Fluid (columns 0 ... n_disc - 1)
+                    self.D_matrix[i,:n_disc], self.M_matrix[i,:n_disc], self.x_matrix[i,:n_disc] = self.compute_mass(self.H_matrix[i,:n_disc], self.P_matrix[i,:n_disc], self.B_su.fluid,i)
+                    self.D_matrix[i,n_disc] = np.nan
+                    self.M_matrix[i,n_disc] = 0.0
+                    self.x_matrix[i,n_disc] = np.nan
                     self.M_bank = self.M_bank + sum(self.M_matrix[i,:])
                 else: # Internal Fluid
                     self.D_matrix[i,:], self.M_matrix[i,:], self.x_matrix[i,:] = self.compute_mass(self.H_matrix[i,:], self.P_matrix[i,:], self.T_su.fluid,i)
                     self.M_tube = self.M_tube + sum(self.M_matrix[i,:])
-                
+
             "------- 5) Compute Outputs ------------------------"
-            
+
             "4.1) Heat Rate and Mass"
-            
+
             self.Q_dot = self.Q_dot_matrix.sum()
 
             "4.2) Outlet Conditions - Bundle Side"
-            
-            h_out_mean_bundle = self.H_matrix[-1,:].mean()
-            p_out_mean_bundle = self.P_matrix[-1,:].mean()
-            T_out_mean_bundle = self.T_matrix[-1,:].mean()
-            
-            if self.params['Fin_Side'] == 'C':
+
+            # mean over the n_disc columns of the bank (each column carries the same bank flow rate)
+            h_out_mean_bundle = self.H_matrix[-1,:n_disc].mean()
+            p_out_mean_bundle = self.P_matrix[-1,:n_disc].mean()
+
+            # Inlet / outlet nozzles of the fin side (gas duct <-> bank face), once for the bank
+            if self.bank_DP_on:
+                DP_ports_bank = self._bank_port_DP(h_out_mean_bundle, p_out_mean_bundle)
+            else:
+                DP_ports_bank = 0.0
+            p_out_mean_bundle = p_out_mean_bundle - DP_ports_bank
+
+            # Pressure drop terms [Pa]: fin side = mean over the columns of the sums over the rows,
+            # tube side = mean over the tubes (rows) of the sums along one tube (columns 0 to n_disc - 1)
+            self.DP_detail = {'fin': {}, 'tube': {}}
+            for term in ('friction', 'momentum', 'gravity'):
+                fin_sums = self.DP_cells['fin'][term][:, :n_disc].sum(axis=0)
+                tube_sums = self.DP_cells['tube'][term][:, :n_disc].sum(axis=1)
+                self.DP_detail['fin'][term] = float(fin_sums.mean())
+                self.DP_detail['tube'][term] = float(tube_sums.mean())
+            self.DP_detail['fin']['ports'] = float(DP_ports_bank)
+            self.DP_detail['tube']['ports'] = 0.0
+
+            if self.params['fin_side'] == 'C':
                 self.B_ex = self.ex_C
                 self.T_ex = self.ex_H
-            elif self.params['Fin_Side'] == 'H':
+            elif self.params['fin_side'] == 'H':
                 self.B_ex = self.ex_H
                 self.T_ex = self.ex_C
             else:
@@ -591,34 +891,34 @@ class HexCrossFlowTubeAndFinsFiniteVolume(BaseComponent):
 
             self.B_ex.set_fluid(self.B_su.fluid)
             self.B_ex.set_m_dot(self.B_su.m_dot)
-            
+
             self.B_ex.set_h(h_out_mean_bundle)
             self.B_ex.set_p(p_out_mean_bundle)
-           
-            
+
+
             "4.3) Outlet Conditions - Tube Side"
 
             p_out_tube = self.P_matrix[1,-1]
             #This assumes the pressure at the outlet of the first tube row represents the overall tube-side outlet pressure
-            
+
             h_out_mean_tube = 0
-            
+
             for i in range(len(self.H_matrix[:,0])-1):
                 if np.mod(i,2) == 1:
                     h_out_mean_tube = h_out_mean_tube + self.H_matrix[i,-1]
-                    
+
             h_out_mean_tube = h_out_mean_tube / self.params['n_rows']
             #By assuming an homogeneous repartition of the total flow rate over the tubes
-            
-                      
+
+
             self.T_ex.set_fluid(self.T_su.fluid)
             self.T_ex.set_m_dot(self.T_su.m_dot)
-            
+
             self.T_ex.set_h(h_out_mean_tube)
             self.T_ex.set_p(p_out_tube)
             T_out_mean_tube=self.T_ex.T
-                       
+
             self.solved = True
-            
-            
+
+
         return

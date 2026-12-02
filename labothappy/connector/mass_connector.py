@@ -126,12 +126,13 @@ class MassConnector:
                     self.AS_sat = CP.AbstractState("BICUBIC&HEOS", fluid) 
                     self.fluid = fluid
                 except:
-                    if "INCOMP" in fluid:
-                        fluid = fluid.split(":")[-1]
-                    self.AS = CP.AbstractState("INCOMP", fluid)
+                    # Incompressible fluid: the AbstractState takes the short name ('Water'), the
+                    # connector keeps the name as given ('INCOMP::Water'), so that a connector built
+                    # from self.fluid is again incompressible (not the real fluid of HEOS)
+                    self.AS = CP.AbstractState("INCOMP", fluid.split(":")[-1])
                     self.fluid = fluid
             except:
-                warnings.warn("Error: Incorrect fluid name:", fluid)
+                warnings.warn(f"Error: Incorrect fluid name: {fluid}")
         else:
             self.fluid = None       # Fluid name
             
@@ -313,8 +314,10 @@ class MassConnector:
             self.x = self.AS.Q()
             self.state_known = True
             
-            # Compute SH et SC (outputs only: an SH / SC given by the user is kept as it is)
-            if self._SH_SC_input is None:
+            # Compute SH et SC (outputs only: an SH / SC given by the user is kept as it is).
+            # Incompressible fluids: no saturation, no critical point (the INCOMP backend raises)
+            incompressible = self.AS.backend_name() == 'IncompressibleBackend'
+            if self._SH_SC_input is None and not incompressible:
                 # outputs of the previous state are cleared (e.g. compressed liquid above p_crit)
                 self.SH = None
                 self.SC = None
@@ -383,12 +386,12 @@ class MassConnector:
                     self.AS_sat = CP.AbstractState("BICUBIC&HEOS", value) 
                     self.fluid = value
                 except:
-                    if "INCOMP" in value:
-                        value = value.split(":")[-1]
-                    self.AS = CP.AbstractState("INCOMP", value)
+                    # Incompressible fluid: short name for the AbstractState, name as given kept
+                    # (see __init__)
+                    self.AS = CP.AbstractState("INCOMP", value.split(":")[-1])
                     self.fluid = value
             except:
-                warnings.warn("Error: Incorrect fluid name:", value)
+                warnings.warn(f"Error: Incorrect fluid name: {value}")
         self.check_completely_known()
 
     def set_m_dot(self, value):

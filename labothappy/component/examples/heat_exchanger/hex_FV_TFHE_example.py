@@ -1,6 +1,6 @@
 import matplotlib.pyplot as plt
 from CoolProp.CoolProp import PropsSI
-from labothappy.component.heat_exchanger.hex_crossflowfintube_finitevolume import HexCrossFlowTubeAndFinsFiniteVolume
+from labothappy.component.heat_exchanger.hex_crossflowfintube_finitevolume import hexFVTFHE
 
 pressure_plot = 1
 temperature_plot = 1
@@ -8,7 +8,7 @@ temperature_plot = 1
 "--------- 1) Data ------------------------------------------------------------------------------------------"
 
 "Cyclopentane Su"
-ACC = HexCrossFlowTubeAndFinsFiniteVolume()
+ACC = hexFVTFHE()
 
 T_in_air = 15 + 273.15
 P_in_air = 101325
@@ -38,24 +38,24 @@ ACC.set_inputs(
 "Geometry"
 
 ACC.set_parameters(
-    Fin_OD = 0.0218694, # m
-    Fin_per_m = 315, # 1/m
-    Fin_t = 0.00033, # m
-    Fin_type = 'Square',
-    fouling = 0, 
+    D_f_o = 0.0218694, # m
+    f_density = 315, # 1/m
+    t_f = 0.00033, # m
+    fin_type = 'Square',
+    R_f = 0, 
     h = 0.5, # m 
-    k_fin = 230, # W/(m^2*K)
-    pitch_V = 0.024765, # m 
-    pitch_H = 0.024765, # m 
-    tube_arrang = 'Staggered', 
-    Tube_cond = 50, # W/(m^2*K) 
-    Tube_L = 0.6, # m 
-    Tube_OD = 0.0102, # m
-    Tube_pass = 1,
-    Tube_t = 0.001, # m
+    k_f = 230, # W/(m*K)
+    P_V = 0.024765, # m 
+    P_H = 0.024765, # m 
+    theta = 45, # deg : staggered 
+    k_wall = 50, # W/(m*K) 
+    L_t = 0.6, # m 
+    D_t_o = 0.0102, # m
+    n_passes = 1,
+    t_t = 0.001, # m
     w = 1, # m
  
-    Fin_Side = 'C', H_DP_ON = True, C_DP_ON = True, n_disc = 100)
+    fin_side = 'C', H_DP_ON = True, C_DP_ON = True, n_disc = 100)
  
 ACC.solve()
 
