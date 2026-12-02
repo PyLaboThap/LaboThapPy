@@ -146,6 +146,9 @@ class MassConnector:
         self.cp = None              # Specific heat capacity [J/kg/K]
         self.SC = None              # Subcooling [K]
         self.SH = None              # Superheating [K]
+        # 'SH' or 'SC' when the user GAVE it (set_SH / set_SC): the state is then resolved from it.
+        # None: SH / SC are only OUTPUTS computed from the state, never read back (G15, 2026-11-30).
+        self._SH_SC_input = None
          
         self.CP_map = {
             # --- Mass-based inputs ---
@@ -180,12 +183,13 @@ class MassConnector:
         self.cp = None
         self.SC = None
         self.SH = None
+        self._SH_SC_input = None
     
     def check_completely_known(self):
         if self.fluid != None:
             if len(self.variables_input)>2:
                 warnings.warn("Error: Too many state variables")
-            elif (len(self.variables_input) == 2 or (len(self.variables_input) == 1 and (self.SC is not None or self.SH is not None))):
+            elif (len(self.variables_input) == 2 or (len(self.variables_input) == 1 and self._SH_SC_input is not None)):
                 self.calculate_properties()
             elif len(self.variables_input)<2:
                 pass
@@ -233,13 +237,15 @@ class MassConnector:
 
 
     def calculate_properties(self):
-        # 1) Resolve superheating/subcooling into T or P
+        # 1) Resolve superheating/subcooling into T or P, ONLY if the user gave SH or SC
+        #    (self._SH_SC_input). SH / SC computed by a previous call are outputs: reading them
+        #    back would move T when p changes, and gives T = T_dew + (T - T_crit) above T_crit (G15).
         try:
             if self.SH is not None and self.SC is not None:
                 raise ValueError("Cannot specify both SH and SC simultaneously.")
 
             # ---- SUPERHEATING ----
-            if self.SH is not None:
+            if self._SH_SC_input == 'SH':
                 if self.p is not None:
                     # p known -> compute T
                     self.AS.update(CP.PQ_INPUTS, self.p, 1) # Saturation temp at given p
@@ -252,7 +258,7 @@ class MassConnector:
                 else:
                     pass  # Cannot resolve SH without T or p
             # ---- SUBCOOLING ----
-            elif self.SC is not None:
+            elif self._SH_SC_input == 'SC':
                 if self.p is not None:
                     # p known -> compute T
                     self.AS.update(CP.PQ_INPUTS, self.p, 0) # Saturation temp at given p
@@ -270,7 +276,7 @@ class MassConnector:
             return
         
         # --- After resolving SH / SC ---
-        if self.SH is not None or self.SC is not None:
+        if self._SH_SC_input is not None:
 
             # Ensure variables_input contains T or P, not SC/SH
             if self.T is not None:
@@ -307,21 +313,26 @@ class MassConnector:
             self.x = self.AS.Q()
             self.state_known = True
             
-            # Compute SH et SC
-            if hasattr(self, "AS_sat") and self.T < self.AS.T_critical() and self.p < self.AS.p_critical():
-                self.AS_sat.update(CP.PQ_INPUTS, self.p, 0.5)
-                T_sat = self.AS_sat.T()
-                
-                self.SC = T_sat - self.T
-                self.SH = self.T - T_sat
-                
-                if self.SC >= 0:
-                    self.SH = None
-                elif self.SH >=0:
-                    self.SC = None
-            
-            if self.T > self.AS.T_critical():
-                self.SH = self.T - self.AS.T_critical()
+            # Compute SH et SC (outputs only: an SH / SC given by the user is kept as it is)
+            if self._SH_SC_input is None:
+                # outputs of the previous state are cleared (e.g. compressed liquid above p_crit)
+                self.SH = None
+                self.SC = None
+                if hasattr(self, "AS_sat") and self.T < self.AS.T_critical() and self.p < self.AS.p_critical():
+                    self.AS_sat.update(CP.PQ_INPUTS, self.p, 0.5)
+                    T_sat = self.AS_sat.T()
+
+                    self.SC = T_sat - self.T
+                    self.SH = self.T - T_sat
+
+                    if self.SC >= 0:
+                        self.SH = None
+                    elif self.SH >=0:
+                        self.SC = None
+
+                # Above T_crit: SH = margin above the critical temperature (output only)
+                if self.T > self.AS.T_critical():
+                    self.SH = self.T - self.AS.T_critical()
             
         except:
             warnings.warn("Error: This pair of inputs is not yet supported.")
@@ -391,6 +402,8 @@ class MassConnector:
         self.check_completely_known()
         
     def set_T(self, value):
+        # The user gives the temperature: an SH / SC given before no longer defines the state (G15)
+        self._SH_SC_input = None
         # print('set_T', value)
         if self.T != None: # If the temperature is already known, update the value and the corresponding variable in the list
             self.T = value
@@ -439,6 +452,8 @@ class MassConnector:
         self.check_completely_known()
         
     def set_h(self, value):
+        # The user gives the enthalpy: an SH / SC given before no longer defines the state (G15)
+        self._SH_SC_input = None
         # print('set_h', value)
         if self.h != None: # If the specific enthalpy is already known, update the value and the corresponding variable in the list
             self.h = value
@@ -464,6 +479,8 @@ class MassConnector:
         self.check_completely_known()
         
     def set_s(self, value):
+        # The user gives the entropy: an SH / SC given before no longer defines the state (G15)
+        self._SH_SC_input = None
         if self.s != None: # If the specific entropy is already known, update the value and the corresponding variable in the list
             self.s = value
             for i, var in enumerate(self.variables_input):
@@ -486,6 +503,8 @@ class MassConnector:
         self.check_completely_known()
         
     def set_D(self, value):
+        # The user gives the density: an SH / SC given before no longer defines the state (G15)
+        self._SH_SC_input = None
         if self.D != None: # If the mass density is already known, update the value and the corresponding variable in the list
             self.D = value
             for i, var in enumerate(self.variables_input):
@@ -509,6 +528,8 @@ class MassConnector:
         self.check_completely_known()
             
     def set_x(self, value):
+        # The user gives the quality: an SH / SC given before no longer defines the state (G15)
+        self._SH_SC_input = None
         if self.x != None: # If the quality is already known, update the value and the corresponding variable in the list
             self.x = value
             for i, var in enumerate(self.variables_input):
@@ -541,6 +562,8 @@ class MassConnector:
     def set_SC(self, value):
         self.SC = value
         self.SH = None  # enforce exclusivity
+        # the internal set_T / set_p below compute the state; the input flag is set at the end
+        self._SH_SC_input = None
     
         # If state was already fully defined, reset it and keep only p or T
         # so we don't end up with 3 variables in variables_input
@@ -571,10 +594,17 @@ class MassConnector:
                 warnings.warn(f"set_SC: could not resolve p from T: {e}")
         else:
             self.check_completely_known()
+
+        # SC is an INPUT from now on: it defines T (or p) at the next set_p (or set_T) (G15)
+        self.SC = value
+        self.SH = None
+        self._SH_SC_input = 'SC'
  
     def set_SH(self, value):
         self.SH = value
         self.SC = None  # enforce exclusivity
+        # the internal set_T / set_p below compute the state; the input flag is set at the end
+        self._SH_SC_input = None
     
         # If state was already fully defined, reset it and keep only p or T
         # so we don't end up with 3 variables in variables_input
@@ -606,6 +636,11 @@ class MassConnector:
         else:
             self.check_completely_known()
 
+        # SH is an INPUT from now on: it defines T (or p) at the next set_p (or set_T) (G15)
+        self.SH = value
+        self.SC = None
+        self._SH_SC_input = 'SH'
+
     def clear_state(self, keep_fluid=True):
         """
         Clean all thermodynamic states of the connector.
@@ -636,6 +671,7 @@ class MassConnector:
         # Reset saturation offsets
         self.SC = None
         self.SH = None
+        self._SH_SC_input = None
 
         # Reset flow rates
         self.m_dot = None
