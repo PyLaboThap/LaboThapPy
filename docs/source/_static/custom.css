@@ -1,0 +1,75 @@
+/* LaboThApPy look on top of Furo. Colours and font stacks are set in conf.py
+   (html_theme_options); this file only adjusts what Furo has no variable for. */
+
+/* Sora headings: a little tighter and lighter than Furo's bold default. */
+h1, h2, h3, h4, h5, h6 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+h1 {
+  line-height: 1.15;
+}
+
+/* The horizontal logo in the sidebar: aligned with the menu, not centred. */
+.sidebar-logo-container {
+  margin: 0.6rem 0 0.4rem;
+}
+.sidebar-logo {
+  margin: 0;
+  max-width: 88%;
+}
+
+/* JetBrains Mono has a large x-height: keep inline code from looking oversized. */
+code.literal {
+  font-size: 0.86em;
+}
+
+/* ----- Home page ----------------------------------------------------------- */
+/* The page title stays for the browser tab and screen readers; the logo shows it. */
+section.home-title > h1 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+img.home-logo {
+  display: block;
+  width: min(440px, 100%);
+  margin: 1.5rem 0 1rem;
+}
+.home-lead {
+  font-size: 1.3em;
+  line-height: 1.45;
+  color: var(--color-foreground-secondary);
+  max-width: 34em;
+  margin-bottom: 1.25rem;
+}
+.home-lead p {
+  margin: 0;
+}
+.home-footer {
+  margin-top: 2.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--color-background-border);
+  font-size: var(--font-size--small);
+  color: var(--color-foreground-secondary);
+}
+
+/* Cards: plain white panels whose title takes the link colour on hover. */
+.sd-card {
+  border-color: var(--color-background-border);
+  border-radius: 10px;
+  transition: border-color 0.15s;
+}
+.sd-card:hover {
+  border-color: var(--color-brand-primary);
+}
+.sd-card .sd-card-title {
+  font-family: var(--font-stack--headings);
+  font-weight: 600;
+}
+.sd-card-hover:hover {
+  transform: none;
+}

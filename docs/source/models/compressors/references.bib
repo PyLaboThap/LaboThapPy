@@ -1,0 +1,142 @@
+% Sources of the mean-line turbomachinery models: the centrifugal compressor
+% (docs/source/models/compressors/radial_mean_line.rst) and the axial turbine
+% (docs/source/models/expanders/axial_turbine_mean_line.rst).
+% A key must appear in one .bib file only; no `keywords` field.
+
+% -- Centrifugal compressor ---------------------------------------------------
+
+@article{meroni2018centrifugal,
+  author  = {Meroni, Andrea and Z{\"u}hlsdorf, Benjamin and Elmegaard, Brian and
+             Haglind, Fredrik},
+  title   = {Design of centrifugal compressors for heat pump systems},
+  journal = {Applied Energy},
+  volume  = {232},
+  pages   = {139--156},
+  year    = {2018},
+  doi     = {10.1016/j.apenergy.2018.09.210}
+}
+
+@article{wiesner1967slip,
+  author  = {Wiesner, F. J.},
+  title   = {A review of slip factors for centrifugal impellers},
+  journal = {Journal of Engineering for Power},
+  volume  = {89},
+  number  = {4},
+  pages   = {558--566},
+  year    = {1967},
+  doi     = {10.1115/1.3616734}
+}
+
+@techreport{galvas1973offdesign,
+  author      = {Galvas, Michael R.},
+  title       = {{FORTRAN} program for predicting off-design performance of
+                 centrifugal compressors},
+  institution = {NASA Lewis Research Center},
+  type        = {NASA Technical Note},
+  number      = {TN D-7487},
+  year        = {1973},
+  url         = {https://ntrs.nasa.gov/citations/19740001912}
+}
+
+@article{aungier1995centrifugal,
+  author  = {Aungier, R. H.},
+  title   = {Mean streamline aerodynamic performance analysis of centrifugal
+             compressors},
+  journal = {Journal of Turbomachinery},
+  volume  = {117},
+  number  = {3},
+  pages   = {360--366},
+  year    = {1995},
+  doi     = {10.1115/1.2835669}
+}
+
+% Details as cited in radial_compressor_losses.py; not confirmed against the
+% proceedings.
+@inproceedings{jansen1967impeller,
+  author    = {Jansen, W.},
+  title     = {A method for calculating the flow in a centrifugal impeller when
+               entropy gradients are present},
+  booktitle = {Royal Society Conference on Internal Aerodynamics
+               (Turbomachinery), Cambridge, UK},
+  pages     = {133--146},
+  year      = {1967}
+}
+
+@techreport{coppage1956supersonic,
+  author      = {Coppage, J. E. and Eichenberger, H. P. and Hlavaka, G. E. and
+                 Knoernschild, E. M. and Van Le, N. and Dallenbach, F.},
+  title       = {Study of supersonic radial compressors for refrigeration and
+                 pressurization systems},
+  institution = {AiResearch Manufacturing Company, for the Wright Air
+                 Development Center},
+  type        = {WADC Technical Report},
+  number      = {55-257},
+  year        = {1956},
+  url         = {https://contrails.library.iit.edu/item/154716}
+}
+
+@article{oh1997lossmodels,
+  author  = {Oh, H. W. and Yoon, E. S. and Chung, M. K.},
+  title   = {An optimum set of loss models for performance prediction of
+             centrifugal compressors},
+  journal = {Proceedings of the Institution of Mechanical Engineers, Part A:
+             Journal of Power and Energy},
+  volume  = {211},
+  number  = {4},
+  pages   = {331--338},
+  year    = {1997},
+  doi     = {10.1243/0957650971537231}
+}
+
+% Details as cited in radial_compressor_losses.py; no DOI found.
+@book{japikse1996centrifugal,
+  author    = {Japikse, David},
+  title     = {Centrifugal Compressor Design and Performance},
+  publisher = {Concepts ETI},
+  address   = {Wilder, VT, USA},
+  year      = {1996}
+}
+
+% Details as cited in radial_compressor_losses.py; the third author could
+% not be confirmed.
+@inproceedings{conrad1980vaneisland,
+  author    = {Conrad, O. and Raif, K. and others},
+  title     = {The calculation of performance maps for centrifugal compressors
+               with vane-island diffusers},
+  booktitle = {Performance Prediction of Centrifugal Pumps and Compressors,
+               25th Annual International Gas Turbine Conference, New Orleans,
+               March 1980},
+  publisher = {American Society of Mechanical Engineers},
+  pages     = {135--147},
+  year      = {1980}
+}
+
+% -- Axial turbine -------------------------------------------------------------
+
+@book{aungier2006turbine,
+  author    = {Aungier, Ronald H.},
+  title     = {Turbine Aerodynamics: Axial-Flow and Radial-Flow Turbine Design
+               and Analysis},
+  publisher = {ASME Press},
+  year      = {2006},
+  doi       = {10.1115/1.802418}
+}
+
+@article{kacker1982meanline,
+  author  = {Kacker, S. C. and Okapuu, U.},
+  title   = {A mean line prediction method for axial flow turbine efficiency},
+  journal = {Journal of Engineering for Power},
+  volume  = {104},
+  number  = {1},
+  pages   = {111--119},
+  year    = {1982},
+  doi     = {10.1115/1.3227240}
+}
+
+@phdthesis{salah2023sco2turbines,
+  author = {Salah, Salma I.},
+  title  = {Design and analysis of supercritical carbon dioxide axial turbines},
+  school = {City, University of London},
+  year   = {2023},
+  url    = {https://openaccess.city.ac.uk/id/eprint/30364/}
+}

@@ -18,16 +18,5 @@ The class has two key flags:
 Example of usage
 ----------------
 
-You can see an interactive example in the following notebook:
-
-.. toctree::
-   :maxdepth: 1
-
-   ../../../notebooks/mass_connector_demo
-
-
-..    :maxdepth: 2
-..    :caption: Example of usage:
-
-..    ../../../notebooks/mass_connector_demo
-
+The tutorial :doc:`../../../tutorials/02_connecting_components` uses a mass
+connector on its own and to link two components.
