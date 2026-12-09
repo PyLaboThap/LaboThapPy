@@ -188,22 +188,18 @@ class BaseCircuit:
         for seg in pipe_routing:
             seg_type = seg.get('type')
             
+            # Segments added with the Pipe methods (defaults of the correlations and void fraction model
+            # of add_straight, as Pipe().add_straight(...) in the examples)
             if seg_type == 'straight':
-                pipe_obj.segments.append({
-                    'type': 'straight',
-                    'D': seg['D'],
-                    'L': seg['L'],
-                    'K': seg.get('K', 0.0),
-                    'theta': seg.get('theta', 0.0)
-                })
+                straight_options = {}
+                for key in ('two_phase_correlation', 'one_phase_correlation', 'void_fraction_model'):
+                    if key in seg:
+                        straight_options[key] = seg[key]
+                pipe_obj.add_straight(D=seg['D'], L=seg['L'], K=seg.get('K', 0.0),
+                                      theta=seg.get('theta', 0.0), **straight_options)
             
             elif seg_type == 'curved_elbow':
-                pipe_obj.segments.append({
-                    'type': 'curved_elbow',
-                    'D': seg['D'],
-                    'delta': seg['delta'],
-                    'R0': seg['R0']
-                })
+                pipe_obj.add_curved_elbow(D=seg['D'], delta=seg['delta'], R0=seg['R0'])
             
             else:
                 raise ValueError(f"Unknown segment type: {seg_type}")

@@ -99,7 +99,7 @@ if case_study == "REC":
 
 params = {
         'A_flow' : 3.36, # [m2]    
-        'R_f' : 0.9, # [(m^2*K)/W]
+        'R_f' : 0, # [(m^2*K)/W] tube-side fouling (0.9 was a placeholder, unused before 2026-12-09)
         'D_f_o' : 0.0350625, # [m]
         'f_density' : 400, # [1/m]
         't_f' : 0.00025, # [m]
@@ -115,8 +115,8 @@ params = {
         'theta' : 45, # [deg] tube layout: 30, 45 or 60 = staggered, 0 or 90 = inline
         'k_wall' : 50, # [W/(m*K)]
         'L_t' : 4.5, # [m]
-        'D_t_o' : 0.0165, # [m]        
-        't_t' : 0.0015, # [m]        
+        'D_t_o' : 0.0165, # [m]
+        't_t' : 0.0015, # [m]
         'n_t' : 480, # [-]
         'w' : 0.787, # [m]
         

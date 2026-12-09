@@ -20,6 +20,8 @@ from labothappy.correlations.heat_pipe.HP_h_coeffs import fg_radiative_htc_corr,
 # crossflow, global dispatchers (HTX_Type 'TFHE', side 'fin', finned = 0 -> bare_tube_bank_HTC / _DP)
 from labothappy.correlations.convection.heat_transfer_coefficient_dispatch import heat_transfer_coefficient
 from labothappy.correlations.pressure_drop.pressure_drop_dispatch import pressure_drop
+# critical heat flux and wall superheat at it (bound of the condenser wall temperature, boiling curve)
+from labothappy.correlations.convection.bare_tube_bank_HTC_correlation_bank import tube_pool_boiling_CHF
 
 from labothappy.component.base_component import BaseComponent
 
@@ -518,10 +520,13 @@ class HexThermosyphon(BaseComponent):
         Each external side is a bank of BARE tubes in crossflow (geom HTX_Type 'TFHE', side 'fin', finned = 0,
         built in System: self.geom_ext_H on the evaporators, self.geom_ext_C on the condensers):
             - flue gas (hot side)        : single phase, default 'Zukauskas' (bare_tube_bank_HTC / _DP)
-            - working fluid (cold side)  : single phase 'Zukauskas'; boiling (two-phase working fluid) 'Shah'
-              (Shah 2017, boiling on tube bundles)
+            - working fluid (cold side)  : single phase 'Zukauskas'; boiling (two-phase working fluid): EXTERNAL
+              pool boiling curve 'Boiling_curve' (tube_boiling_curve_HTC, VDI H2: nucleate Gorenflo with the
+              alpha_0 of the fluid, from the wall superheat; T_wc_o bounded to the nucleate branch), default since
+              2026-12-09 (Basile; before: 'Shah', Shah 2017 bundle boiling)
         Correlation choice: params Corr_HTC_H, Corr_HTC_C, Corr_DP_H (a name or a dict {'SP': ..., 'EVAP': ...});
-        absent / None / 'auto' = automatic rule of the dispatchers.
+        absent / None / 'auto' = automatic rule of the dispatchers, except Corr_HTC_C absent / None:
+        {'SP': 'Zukauskas', 'EVAP': 'Boiling_curve'}.
 
         T_e_o_su, T_e_o_ex : flue gas temperatures upstream / downstream of the column [K]
         T_we_o             : outer wall temperature of the evaporator [K]
@@ -530,9 +535,9 @@ class HexThermosyphon(BaseComponent):
         T_wc_o             : outer wall temperature of the condenser [K]
         P_cond_ex          : working fluid pressure [Pa]
         h_wf               : working fluid enthalpy of the column [J/kg] (phase of the working fluid)
-        q_c_o              : heat flux on the condenser outer surface [W/m2] (boiling correlation): heat flux
-                             of the PREVIOUS column (lagged, self.q_c_o_prev), not an unknown of fsolve
-                             (the boiling HTC depends on q; with q from the unknowns fsolve diverged)
+        q_c_o              : heat flux on the condenser outer surface [W/m2] (boiling correlation): MEAN heat
+                             flux of the guessed outlet state (self.q_c_o_mean, see System), not an unknown of
+                             fsolve (the boiling HTC depends on q; with q from the unknowns fsolve diverged)
 
         Returns (h_c_o [W/m2/K], h_c_e_o [W/m2/K], DP_evap [Pa] of the column, flag_1_phase (1: single-phase
         working fluid, 0: two-phase)). Properties of the single-phase sides at the mean temperature of the
@@ -563,13 +568,20 @@ class HexThermosyphon(BaseComponent):
                       'rho': self.AS_C.rhomass(), 'mu': self.AS_C.viscosity(),
                       'k': self.AS_C.conductivity(), 'Pr': self.AS_C.Prandtl()}
         else:
+            # 'Boiling_curve' (wall-temperature mode, default): h from the wall superheat T_wc_o - T_sat of
+            # the column; T_wc_o is bounded to the nucleate branch in thermosyphon_model. q (mean heat flux
+            # of the guess) is read by the q-based correlations ('Shah')
             cond_C = {'side': 'fin', 'flow_state': 'EVAP', 'phase': 'two-phase', 'm_dot': self.su_C.m_dot,
                       'p': P_cond_ex, 'x': x_wf, 'q': q_c_o, 'T_w': T_wc_o}
+        # Working-fluid correlations: default = external pool boiling curve when the working fluid boils
+        corr_C = self.params.get('Corr_HTC_C')
+        if corr_C is None:
+            corr_C = {'SP': 'Zukauskas', 'EVAP': 'Boiling_curve'}
         try:
-            h_c_o = heat_transfer_coefficient(self.AS_C, self.geom_ext_C, cond_C, self.params.get('Corr_HTC_C'))
+            h_c_o = heat_transfer_coefficient(self.AS_C, self.geom_ext_C, cond_C, corr_C)
         except:
             self.AS_C_sigma.update(CP.HmassP_INPUTS, h_wf, P_cond_ex)
-            h_c_o = heat_transfer_coefficient(self.AS_C_sigma, self.geom_ext_C, cond_C, self.params.get('Corr_HTC_C'))
+            h_c_o = heat_transfer_coefficient(self.AS_C_sigma, self.geom_ext_C, cond_C, corr_C)
 
         # --- Flue gas on the evaporators (single phase)
         T_m_h = (T_e_o_su + T_e_o_ex)/2
@@ -600,7 +612,7 @@ class HexThermosyphon(BaseComponent):
             print(T_we_o)
         
         # external heat transfer coefficients (condenser and evaporator sides) and gas pressure drop of the column
-        q_c_o = self.q_c_o_prev # heat flux on the condenser outer surface (boiling): previous column, lagged
+        q_c_o = self.q_c_o_mean # heat flux on the condenser outer surface (boiling): mean of the guess
         (h_c_o, h_c_e_o, DP_evap, flag_1_phase) = self.external_coefficients(T_e_o_su, T_e_o_ex, T_we_o, P_evap_su,
                                                                              T_c_o_su, T_c_o_ex, T_wc_o, P_cond_ex,
                                                                              h_wf, q_c_o)
@@ -772,9 +784,57 @@ class HexThermosyphon(BaseComponent):
         x_init = vect_init
         syst_param = (self.AS_HP.fluid_names()[0], self.su_C.fluid, self.params['F_r'], self.D_i, self.L_e, self.L_c, L_eff, T_e_o_su, T_c_o_ex, R_axial, A_c_o, A_e_o, R_wc, R_we, self.S_T, self.S_L, P_cond_ex, u_wf_in, self.N_col, self.params['D_o'], M_dot_wf, self.L_M, self.params['p_CO2'], self.params['p_H2O'], P_evap_su, M_dot_g, u_h, h_wf, self.params['foul'], self.params['arrang'], self.f_0, self.f_1, self.f_2, self.f_3)
     
+        # Bound of the outer condenser wall temperature T_wc_o (unknown number 8) when the working fluid
+        # boils with the boiling curve: nucleate branch only, T_sat < T_wc_o < T_sat + dT_crit (the
+        # boiling curve is not monotonic: without the bound fsolve found film-boiling solutions too).
+        # The bound is exact: fsolve solves on z, T_wc_o = T_sat + dT_crit / (1 + exp(-z)).
+        corr_C = self.params.get('Corr_HTC_C')
+        if corr_C is None:
+            corr_C = {'SP': 'Zukauskas', 'EVAP': 'Boiling_curve'}
+        if isinstance(corr_C, dict):
+            evap_corr = corr_C.get('EVAP')
+        else:
+            evap_corr = corr_C
+        two_phase_wf = False
+        try:
+            self.AS_C.update(CP.HmassP_INPUTS, h_wf, P_cond_ex)
+            if 0.0 <= self.AS_C.Q() <= 1.0:
+                two_phase_wf = True
+        except ValueError:
+            pass
+        bounded = two_phase_wf and evap_corr == 'Boiling_curve'
+        i_T_wc_o = 8
+
+        if bounded:
+            AS_sat = CP.AbstractState('HEOS', self.su_C.fluid)
+            AS_sat.update(CP.PQ_INPUTS, P_cond_ex, 0.0)
+            T_sat_wf = AS_sat.T()
+            q_crit, dT_crit = tube_pool_boiling_CHF(AS_sat, self.geom_ext_C, {'p': P_cond_ex})
+
+            # initial z from the initial wall temperature (middle of the interval if outside)
+            fraction_0 = (x_init[i_T_wc_o] - T_sat_wf)/dT_crit
+            if not 0.0 < fraction_0 < 1.0:
+                fraction_0 = 0.5
+            z_init = np.array(x_init, dtype=float)
+            z_init[i_T_wc_o] = np.log(fraction_0/(1.0 - fraction_0))
+
+            def unknowns_from_z(z):
+                x = np.array(z, dtype=float)
+                x[i_T_wc_o] = T_sat_wf + dT_crit/(1.0 + np.exp(-z[i_T_wc_o]))
+                return x
+
+            def equ_syst_bounded(z, *param):
+                return self.equ_syst(unknowns_from_z(z), *param)
+
+            system = equ_syst_bounded
+            start = z_init
+        else:
+            system = self.equ_syst
+            start = x_init
+
         sol, info, ier, msg = fsolve(
-            self.equ_syst,
-            x0=x_init,
+            system,
+            x0=start,
             args=syst_param,
             xtol=1e-4,        # tolérance relative sur x (défaut ~1.49e-8)
             maxfev=2000,      # nb max d'évaluations de la fonction (défaut 200*(n+1))
@@ -782,13 +842,20 @@ class HexThermosyphon(BaseComponent):
             factor=10,        # borne du pas initial (0.1 à 100, défaut 100)
             full_output=True,
         )
+        if bounded:
+            sol = unknowns_from_z(sol)
+            # wall superheat close to dT_crit: the column heat flux reaches the critical heat flux
+            if sol[i_T_wc_o] - T_sat_wf > 0.999*dT_crit and self.print_flag:
+                print(f"hex_thermosyphon: condenser wall superheat at the critical heat flux "
+                      f"(q_crit = {q_crit:.0f} W/m2): boiling crisis possible (film boiling not modelled "
+                      f"with the bounded wall temperature).")
         
         (P_HP_c, P_HP_h, Q_dot_axial, Q_dot_radial, T_HP_c, T_HP_h, T_wc, T_wc_i, T_wc_o, T_we, T_we_i, T_we_o, DP_v, T_c_o_su, T_e_o_ex, P_evap_ex, R_tube_tot) = sol
     
         "4) Results computation"
 
         # external convective heat transfer coefficients at the solution (same function as in equ_syst)
-        q_c_o = self.q_c_o_prev
+        q_c_o = self.q_c_o_mean
         (h_c_o, h_e_o, DP_evap, flag_1_phase) = self.external_coefficients(T_e_o_su, T_e_o_ex, T_we_o, P_evap_su,
                                                                            T_c_o_su, T_c_o_ex, T_wc_o, P_cond_ex,
                                                                            h_wf, q_c_o)
@@ -796,8 +863,9 @@ class HexThermosyphon(BaseComponent):
         R_c_o = 1/(A_c_o*h_c_o)
         R_e_o = 1/(A_e_o*h_e_o)
 
-        # heat flux on the condenser outer surface of this column: used by the boiling HTC of the next column
-        self.q_c_o_prev = abs(Q_dot_axial + Q_dot_radial)/A_c_o
+        # heat flux on the condenser outer surface of this column (kept for information; the boiling HTC
+        # uses the mean heat flux of the guess, self.q_c_o_mean, see System)
+        self.q_c_o_column = abs(Q_dot_axial + Q_dot_radial)/A_c_o
     
         # Results
         
@@ -919,9 +987,13 @@ class HexThermosyphon(BaseComponent):
         # the guessed outlet enthalpy (T_c[0] is computed from it above; the former code recomputed
         # h from (p, T_c[0]) after the first column, which is ambiguous for a two-phase state)
         self.h_c[0] = h_wf_out_guess
-        # heat flux of the boiling HTC for the first column: initial guess of Q_dot_radial (vect_init) over the
-        # condenser outer area; then the heat flux of the previous column (thermosyphon_model)
-        self.q_c_o_prev = vect_init[3]/(np.pi*self.L_c*self.params['D_o'])
+        # heat flux of the boiling HTC (all columns): MEAN heat flux on the condenser outer surface from the
+        # guessed outlet state, Q_guess = m_dot (h_out,guess - h_su) over the outer area of all condenser
+        # tubes (2026-12-09, Basile's idea: the lagged heat flux of the previous column made the bisection
+        # noisy with the boiling curve, h ~ q^0.7, and it did not converge)
+        Q_guess = abs(self.su_C.m_dot*(h_wf_out_guess - self.su_C.h))
+        A_cond_total = self.N_col*self.N_tubes_row*np.pi*self.L_c*self.params['D_o']
+        self.q_c_o_mean = Q_guess/A_cond_total
 
         for i in range(self.N_col):
             R_tot_tube_mean = 0
@@ -1024,7 +1096,14 @@ class HexThermosyphon(BaseComponent):
         
         n_it = 0
         self.res = 10000
-            
+
+        # Search interval as given, and number of residuals of each sign: if the residual keeps the
+        # same sign at every iteration, the solution seems to be outside the search interval
+        Tc_out_bound_low = Tc_out_guess_1
+        Tc_out_bound_high = Tc_out_guess_2
+        n_res_positive = 0
+        n_res_negative = 0
+
         import warnings
         warnings.filterwarnings("ignore", category=RuntimeWarning)
         
@@ -1041,6 +1120,15 @@ class HexThermosyphon(BaseComponent):
                     
             if n_it >= n_it_max:
                 print("No convergence in the fixed number of iterations")
+                # Message (unless mute_print): residual of the same sign at every iteration
+                if self.print_flag:
+                    interval = f"[{Tc_out_bound_low:.2f} ; {Tc_out_bound_high:.2f}] K"
+                    if n_res_negative == 0:
+                        print(f"The solution seems to be ABOVE the search interval {interval}: "
+                              f"raise the upper guess (Tc_out_guess_2).")
+                    elif n_res_positive == 0:
+                        print(f"The solution seems to be BELOW the search interval {interval}: "
+                              f"lower the lower guess (Tc_out_guess_1).")
                 return
                 
             (Tc_in, hc_it, hc_out, Ph_out, Th_out) = self.System(hc_out_guess, Tc_out_guess)
@@ -1053,8 +1141,10 @@ class HexThermosyphon(BaseComponent):
     
             if self.res > 0: # h_real > h_est => T_in > T_in,est => T_out > T_out_est => Rise the value of T_out_guess_1            
                 Tc_out_guess_1 = self.AS_C.T()
+                n_res_positive = n_res_positive + 1
             else:
                 Tc_out_guess_2 = self.AS_C.T()
+                n_res_negative = n_res_negative + 1
                 
             Tc_out_guess = (Tc_out_guess_1 + Tc_out_guess_2)/2
             

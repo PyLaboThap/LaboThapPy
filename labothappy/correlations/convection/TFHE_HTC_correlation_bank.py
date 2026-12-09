@@ -4,7 +4,8 @@ Finned-side heat transfer correlations of tube & fins heat exchangers (TFHE), (A
 
 Source : Handbook for transversely finned tube heat exchanger design,
          E. Pis'mennyi, G. Polupan, I. Carvajal-Mariscal, F. Sanchez-Silva, I. Pioro.
-         Staggered bank of transversely finned tubes.
+         Staggered or in-line bank of transversely finned tubes (geom 'theta': 0 / 90 in-line,
+         30 / 45 / 60 staggered; in-line added 2026-12-09).
 
 Both functions return the REDUCED heat transfer coefficient of the finned side
     h_rdc = (A_f/A * eta_f * psi_eta + A_t/A) * h_c       [W/m2/K]
@@ -101,13 +102,13 @@ def _fin_efficiency_straight_rect(t_fin, L_fin, h_c, k_f, D_fin, D_tube):
 def _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin_eff):
     """
     Common part: gas velocity in the narrowest section, h_c, fin efficiency, and reduced
-    heat transfer coefficient for staggered tube bundles (Pis'mennyi et al., 2016).
+    heat transfer coefficient for staggered and in-line tube bundles (Pis'mennyi et al., 2016).
 
     Parameters
     ----------
     geom : dict
         Geometry dictionary with SI units (D_t_o, t_f, L_t, D_f_o, f_density, k_f,
-        n_t, n_rows, n_passes, w, etc.).
+        n_t, n_rows, n_passes, w, theta, etc.).
     cond : dict
         Operating conditions dictionary with SI units (m_dot, rho, mu, k, Pr).
     area_fractions : tuple of float
@@ -130,7 +131,8 @@ def _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin_eff):
     ---------
     Pis'mennyi E., Polupan G., Carvajal-Mariscal I., Sanchez-Silva F., Pioro I. (2016).
     Handbook for Transversely Finned Tube Heat Exchanger Design. Academic Press (Elsevier),
-    ISBN 978-0-12-804397-4. Chapter 2: Eqs. 2.20-2.37.
+    ISBN 978-0-12-804397-4. Chapter 2: Eqs. 2.20-2.37 (staggered: 2.21, 2.24, 2.31, 2.35-2.37;
+    in-line: 2.23, 2.32, 2.35, 2.37).
     """
     d = geom['D_t_o']
     delta = geom['t_f']
@@ -141,6 +143,20 @@ def _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin_eff):
     w = geom['w']
     f_density = geom['f_density']
     k_f = geom['k_f']
+
+    # Read layout angle theta to determine tube arrangement (hex_geometry convention)
+    theta = geom.get('theta', 45)
+
+    # Tube arrangement: in-line if theta is 0 or 90, staggered if 30, 45 or 60
+    if theta == 0 or theta == 90:
+        in_line = True
+    elif theta == 30 or theta == 45 or theta == 60:
+        in_line = False
+    else:
+        raise ValueError(
+            f"Pis'mennyi: theta = {theta} deg: expected 0 or 90 (in-line), "
+            "30, 45 or 60 (staggered)."
+        )
 
     # Fin pitch s_r (Eq. notation s_r = 1 / f_density)
     s_r = 1.0 / f_density
@@ -162,8 +178,8 @@ def _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin_eff):
     # Eq. 2.23: minimum free flow area F
     F = L * w - z1 * L * d_cl
 
-    # Eq. 2.24: flow area correction if phi_cl > 2
-    if phi_cl > 2.0:
+    # Eq. 2.24: flow area correction if phi_cl > 2 (staggered bundles only)
+    if not in_line and phi_cl > 2.0:
         F = F * 2.0 / phi_cl
 
     # n_parallel paths
@@ -179,9 +195,14 @@ def _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin_eff):
     s1 = S1 / d
     s2 = S2 / d
 
-    # Eq. 2.31 (staggered bundles): parameter X
-    term_Psi = 1.26 / Psi_f
-    X = s1 / s2 - term_Psi - 2.0
+    # Shape parameter X depending on tube arrangement
+    if in_line:
+        # Eq. 2.32 (in-line bundles): parameter X
+        X = 4.0 * (2.0 + Psi_f / 7.0 - s2)
+    else:
+        # Eq. 2.31 (staggered bundles): parameter X
+        term_Psi = 1.26 / Psi_f
+        X = s1 / s2 - term_Psi - 2.0
 
     # Eq. 2.29: exponent n
     n = 0.7 + 0.08 * np.tanh(X) + 0.005 * Psi_f
@@ -189,15 +210,27 @@ def _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin_eff):
     # Eq. 2.30: coefficient C_q
     C_q = (1.36 - np.tanh(X)) * (1.1 / (Psi_f + 8.0) - 0.014)
 
-    # Eqs. 2.35-2.37: coefficient C_z depending on row count z2
+    # Coefficient C_z depending on tube arrangement and row count z2
     if z2 >= 8.0:
+        # Eq. 2.37: C_z = 1 for z2 >= 8, both arrangements
         C_z = 1.0
-    elif s1 / s2 >= 2.0:
-        # Eq. 2.35
+    elif in_line:
+        if z2 < 2.0:
+            # One row in-line bundle not covered by source
+            warnings.warn(
+                f"Pis'mennyi: in-line bundle with z2 = {z2} < 2 rows: "
+                "Eq. 2.35 used outside its range",
+                ValidityRangeWarning
+            )
+        # Eq. 2.35 for in-line bundles (2 <= z2 < 8)
         C_z = 3.5 * (z2 ** 0.03) - 2.72
     else:
-        # Eq. 2.36
-        C_z = 3.15 * (z2 ** 0.05) - 2.50
+        if s1 / s2 >= 2.0:
+            # Eq. 2.35 for staggered bundles
+            C_z = 3.5 * (z2 ** 0.03) - 2.72
+        else:
+            # Eq. 2.36 for staggered bundles
+            C_z = 3.15 * (z2 ** 0.05) - 2.50
 
     # Eq. 2.28: convective heat transfer coefficient h_c
     Re_d = u_g * d / nu
@@ -220,8 +253,8 @@ def _bank_h(geom, cond, area_fractions, Psi_f, S1, S2, D_fin_eff):
 
 def TFHE_pismennyi_annular_HTC(AS, geom, cond):
     """
-    Gas-side heat transfer coefficient of a staggered bank of transversely finned tubes
-    with annular (round) fins (Pis'mennyi et al., 2016).
+    Gas-side heat transfer coefficient of a staggered or in-line bank (geom 'theta', see _bank_h)
+    of transversely finned tubes with annular (round) fins (Pis'mennyi et al., 2016).
 
     Parameters
     ----------
@@ -302,8 +335,8 @@ def TFHE_pismennyi_annular_HTC(AS, geom, cond):
 
 def TFHE_pismennyi_square_HTC(AS, geom, cond):
     """
-    Gas-side heat transfer coefficient of a staggered bank of transversely finned tubes
-    with square (plate) fins (Pis'mennyi et al., 2016).
+    Gas-side heat transfer coefficient of a staggered or in-line bank (geom 'theta', see _bank_h)
+    of transversely finned tubes with square (plate) fins (Pis'mennyi et al., 2016).
 
     Parameters
     ----------

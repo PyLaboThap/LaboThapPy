@@ -134,7 +134,7 @@ def off_design_orc(fluid, CSource, HSource, guesses, inputs, exp_params, evap_SW
     # Evaporator
     evaporator_geom = PlateGeomSWEP()
     evaporator_geom.set_parameters(evap_SWEP_model)
-
+    
     Evaporator.set_parameters(
         # Set the geometry of the evaporator (BPHE parameters of HexMB)
         A_C=evaporator_geom.A_c, A_H=evaporator_geom.A_h, h=evaporator_geom.h, l=evaporator_geom.l, l_v=evaporator_geom.l_v, w=evaporator_geom.w,
@@ -218,7 +218,7 @@ def off_design_orc(fluid, CSource, HSource, guesses, inputs, exp_params, evap_SW
 
 if __name__ == "__main__":
     
-    study_case = "Zorlu"
+    study_case = "off_design"
     
     if study_case == "off_design":
         
@@ -238,7 +238,7 @@ if __name__ == "__main__":
             'alpha'       : 1.16e-1, 
             'C_loss'      : 1.13, 
             'rv_in'       : 1.7, 
-            'V_s'         : 2*0.0000712, 
+            'V_s'         : 3*0.0000712, 
             'mode'        :'P_M',
             'T_amb'       : 293, 
             }

@@ -414,11 +414,19 @@ class STHEGeometry(_TubeGeometry):
 
 
 class TFHEGeometry(_TubeGeometry):
+    """Finned tube bank (crossflow). Wall and fouling resistances, in series with the films (R_extra):
+        k_wall  tube conductivity [W/m/K]: R = ln(D_t_o / D_t_i) / (2 pi k_wall L_t n_tot)
+        R_f_T   fouling inside the tubes [m2 K/W] (optional, default 0): R = R_f_T / A_t (inner tube area)
+        R_f     former single fouling value: used as R_f_T when R_f_T is not given (optional)
+        R_f_F   fouling on the fin side [m2 K/W] (optional, default 0): R = R_f_F / A_f (finned outer area,
+                fin efficiency not applied to the fouling layer)
+    (same definitions as the finite volume model hexFVTFHE, 2026-12-09)"""
     HTX_TYPE = 'TFHE'
 
     def required_parameters(self, p=None):
+        # R_f (fouling) optional since 2026-12-09 (R_f_T / R_f_F, see the class docstring)
         return ['A_flow', 'D_f_o', 'f_density', 't_f', 'fin_type', 'finned', 'L_t', 'D_t_o',
-                'k_wall', 't_t', 'R_f', 'h', 'k_f', 'n_passes', 'n_rows', 'n_series', 'n_parallel',
+                'k_wall', 't_t', 'h', 'k_f', 'n_passes', 'n_rows', 'n_series', 'n_parallel',
                 'n_t', 'P', 'PR', 'theta', 'w', 'fin_side']
 
     def _fins(self, p, D_t_i):
@@ -449,6 +457,12 @@ class TFHEGeometry(_TubeGeometry):
         self._fins(p, D_t_i)
         # tube conduction (k_wall is a required parameter of the finned tubes)
         R_cond = wall_resistance('TFHE', p, L=p['L_t'], n_tot=p['n_t'] * n_s * n_p)
+        # fouling, on the same areas as the films: tube side on A_t, fin side on A_f
+        R_f_T = p.get('R_f_T')
+        if R_f_T is None:
+            R_f_T = p.get('R_f')                    # former single fouling value
+        R_ft = R_f_T / p['A_t'] if R_f_T else 0.0
+        R_ff = p['R_f_F'] / p['A_f'] if p.get('R_f_F') else 0.0
         outer_is_hot = p['fin_side'] == 'H'
         A_min, A_face = self._bank_flow_areas(p)              # outer side, ONE bank
         sides = {}
@@ -460,7 +474,7 @@ class TFHEGeometry(_TubeGeometry):
             if is_outer:                                # crossflow bank: G on the minimum free flow area
                 g['A_min'], g['A_face'] = A_min, A_face
             sides[pre] = SideGeometry(g, A, A_min * n_p if is_outer else A_flow, p['V_F'] if is_outer else p['V_T'])
-        return GeometryResult(sides['H'], sides['C'], R_extra=R_cond)
+        return GeometryResult(sides['H'], sides['C'], R_extra=R_cond + R_ft + R_ff)
 
 
 class PCHEGeometry(HXGeometry):

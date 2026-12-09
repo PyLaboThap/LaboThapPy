@@ -137,9 +137,27 @@ class hexFVTFHE(BaseComponent):
 
             n_passes (int, optional): number of tube passes. Default 1. (former Tube_pass)
 
-            R_f (float, optional): fouling resistance (former fouling) and k_wall (float, optional): tube
-            conductivity [W/(m*K)] (former Tube_cond): NOT used by the calculation (no fouling and no
-            wall resistance in UA), kept in params.
+            Wall and fouling resistances (added in series to the two film resistances of each cell):
+
+            k_wall (float, optional): tube wall conductivity [W/(m*K)] (former Tube_cond).
+            Absent or 0: no wall resistance. Cylindrical wall of one tube over the cell length
+            L_t / n_disc:
+            R_wall = ln(D_t_o / D_t_i) / (2 pi k_wall L_t / n_disc) [K/W] (same formula as hex_MB,
+            hex_geometry.wall_resistance, TFHE).
+
+            R_f_T (float, optional): fouling resistance inside the tubes [m2*K/W], referred to the
+            inner tube area A_in_tot (R = R_f_T / A_in of the cell). Default 0.
+            R_f (float, optional): former single fouling value (former fouling): used as R_f_T when
+            R_f_T is not given.
+
+            R_f_F (float, optional): fouling resistance on the fin side [m2*K/W], referred to the
+            total outer (finned) area A_finned (R = R_f_F / A_out of the cell, fin efficiency not
+            applied to the fouling layer). Default 0.
+
+            UA of one tube in one cell:
+            UA = 1 / (1/(alpha_t A_in) + R_f_T/A_in + R_wall + R_f_F/A_out + 1/(alpha_b A_out)),
+            A_in = inner tube area of the cell (A_in_tot / (n_t n_disc)),
+            A_out = finned outer area of the cell (A_finned / (n_t n_disc)).
 
         Geometry Parameters (names of hex_MB / hex_geometry TFHE, 2026-12-02; former names in brackets):
 
@@ -173,7 +191,8 @@ class hexFVTFHE(BaseComponent):
             fin_side : Fin side 'H' or 'C' (Fin_Side)
 
         Computed by the model: n_t (number of tubes, former params['n_tubes']), n_rows, A_flow, A_unfinned,
-        A_finned, A_in_tot, B_V_tot, T_V_tot.
+        A_finned, A_in_tot, B_V_tot, T_V_tot. And self.R_wall_cell, self.R_fouling_cell [K/W]
+        (one tube, one cell).
 
     **Inputs**:
 
@@ -341,6 +360,32 @@ class hexFVTFHE(BaseComponent):
 
         self.params['B_V_tot'] = self.params['L_t']*self.params['w']*self.params['h']
         self.params['T_V_tot'] = self.params['A_in_tot']*self.params['L_t']
+
+        # Wall conduction and fouling resistances of ONE tube in ONE cell [K/W], added in series to
+        # the film resistances in compute_cell
+        n_cells_tot = self.params['n_t']*self.params['n_disc']
+        L_cell = self.params['L_t']/self.params['n_disc']
+        D_t_i = self.params['D_t_o'] - 2*self.params['t_t']
+        A_in_cell = self.params['A_in_tot']/n_cells_tot
+        A_out_cell = self.params['A_finned']/n_cells_tot
+
+        # Tube wall: cylindrical conduction (as hex_geometry.wall_resistance for TFHE)
+        k_wall = self.params.get('k_wall')
+        if k_wall:
+            self.R_wall_cell = np.log(self.params['D_t_o']/D_t_i)/(2*np.pi*k_wall*L_cell)
+        else:
+            self.R_wall_cell = 0.0
+
+        # Fouling: tube side on the inner area, fin side on the finned outer area
+        R_f_T = self.params.get('R_f_T')
+        if R_f_T is None:
+            R_f_T = self.params.get('R_f')          # former single fouling value
+        if R_f_T is None:
+            R_f_T = 0.0
+        R_f_F = self.params.get('R_f_F')
+        if R_f_F is None:
+            R_f_F = 0.0
+        self.R_fouling_cell = R_f_T/A_in_cell + R_f_F/A_out_cell
 
         # Geometry in the names of the correlation banks (names of hex_geometry, TFHE type)
         self.geom_corr = {
@@ -529,10 +574,14 @@ class hexFVTFHE(BaseComponent):
         # Areas and flow rates of ONE tube in ONE cell
         n_cells_tot = self.params['n_t']*self.params['n_disc']
         A_out_1_tube = self.params['A_finned']/n_cells_tot
-        A_in_1_tube = self.params['A_unfinned']/n_cells_tot
-        A_in_cell_q = self.params['A_in_tot']/n_cells_tot           # inner area for the heat flux
-        A_in_one_tube = (np.pi/4)*(self.params['D_t_o'] - 2*self.params['t_t'])**2
+        # inner tube area of the cell (tube-side film, tube fouling, heat flux); before
+        # 2026-12-09 the film used A_unfinned (OUTER bare tube area)
+        A_in_1_tube = self.params['A_in_tot']/n_cells_tot
+        A_in_cell_q = A_in_1_tube                                   # inner area for the heat flux
+        A_in_one_tube = (np.pi/4)*(self.params['D_t_o'] - 2*self.params['t_t'])**2  # flow section
         G_1t = m_dot_1_tube_in/A_in_one_tube
+        # wall conduction + fouling of the cell [K/W] (compute_detailed_geom)
+        R_extra = self.R_wall_cell + self.R_fouling_cell
         G_b = m_dot_b_in_all/self.geom_fin['A_min']
         m_dot_b_in = m_dot_b_in_all/(self.params['n_disc']*(self.params['n_t']/self.params['n_rows']))
         m_dot_t_in = m_dot_1_tube_in
@@ -566,8 +615,12 @@ class hexFVTFHE(BaseComponent):
                 cond_q['q'] = q
                 AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
                 alpha_t_local = heat_transfer_coefficient(AS_t, self.geom_tube, cond_q, name)
-                AU = 1 / (1 / (alpha_t_local * A_in_one_tube) + 1 / (alpha_b * A_out_1_tube))
-                C_b = m_dot_b_in_all * AS_b.cpmass()
+                # same UA and capacity rates as section 2 below (before 2026-12-09: flow section
+                # A_in_one_tube instead of the inner area, whole bank flow rate in C_b)
+                R_film_t = 1 / (alpha_t_local * A_in_1_tube)
+                R_film_b = 1 / (alpha_b * A_out_1_tube)
+                AU = 1 / (R_film_t + R_extra + R_film_b)
+                C_b = m_dot_b_in * AS_b.cpmass()
                 C_t = 20000
                 C_min = min(C_b, C_t)
                 C_max = max(C_b, C_t)
@@ -577,13 +630,16 @@ class hexFVTFHE(BaseComponent):
                 Q_dot_1_tube = Q_dot_max * eps
                 return q - Q_dot_1_tube / A_in_cell_q
 
-            q_solution = fsolve(equation, 1.0)[0]
+            # start from the heat flux estimate of the cell: q = 0 is also a root (boiling HTC
+            # ~ q^n -> 0, Q -> 0) and the former start q = 1 W/m2 converged to it
+            q_solution = fsolve(equation, q_estimate)[0]
             cond_t['q'] = q_solution
             AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
             alpha_t = heat_transfer_coefficient(AS_t, self.geom_tube, cond_t, name)
         AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
 
-        AU = 1/(1/(alpha_t*A_in_1_tube) + 1/(alpha_b*A_out_1_tube))
+        # tube film + wall + fouling (both sides) + fin-side film, in series
+        AU = 1/(1/(alpha_t*A_in_1_tube) + R_extra + 1/(alpha_b*A_out_1_tube))
 
         if self.debug == 1:
             print("alpha_b",alpha_b)

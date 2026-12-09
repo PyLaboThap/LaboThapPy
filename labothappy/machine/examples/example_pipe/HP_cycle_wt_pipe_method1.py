@@ -70,14 +70,9 @@ P_su_w_ev = 1e5
 m_dot_w_ev = 5  # kg/s
 
 HP.add_source("CD_Water", CD_source, HP.components["Condenser"], "m-su_C")
-HP.set_source_properties(T=T_su_w_cd, fluid='Water', P=P_su_w_cd, m_dot = m_dot_w_cd, target="CD_Water")
+HP.set_source_properties(T=T_su_w_cd, fluid='Water', P=P_su_w_cd, m_dot = m_dot_w_cd, target="Condenser:su_C")
 HP.add_source("EV_Water", EV_source, HP.components["Evaporator"], "m-su_H")
-HP.set_source_properties(T=T_su_w_ev, fluid='Water', P=P_su_w_ev, m_dot = m_dot_w_ev, target="EV_Water")
-
-HP.add_source("CD_Water", CD_source, HP.components["Condenser"], "m-su_C")
-HP.set_source_properties(T=T_su_w_cd, fluid='Water', P=P_su_w_cd, m_dot = m_dot_w_cd, target="CD_Water")
-HP.add_source("EV_Water", EV_source, HP.components["Evaporator"], "m-su_H")
-HP.set_source_properties(T=T_su_w_ev, fluid='Water', P=P_su_w_ev, m_dot = m_dot_w_ev, target="EV_Water")
+HP.set_source_properties(T=T_su_w_ev, fluid='Water', P=P_su_w_ev, m_dot = m_dot_w_ev, target="Evaporator:su_H")
 
 
 # Set cycle inputs
@@ -108,16 +103,14 @@ HP.set_iteration_variable(
 
 # Set residual variables
 HP.set_residual_variable(
-    pre_target="ExpansionValve:su",
-    post_target="Condenser:ex_H",
-    variable="p",
+    target="Condenser:ex_H-p",
+    closes="ExpansionValve:su-p",
     tolerance=1e-3
 )
 
 HP.set_residual_variable(
-    pre_target="ExpansionValve:ex",
-    post_target="Evaporator:su_C",
-    variable="p",
+    target="Evaporator:su_C-p",
+    closes="ExpansionValve:ex-p",
     tolerance=1e-3
 )
 

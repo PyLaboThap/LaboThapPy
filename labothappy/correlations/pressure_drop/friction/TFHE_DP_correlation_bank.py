@@ -23,8 +23,9 @@ _NEEDED = ('D_t_o', 'L_t', 'D_f_o', 't_f', 'f_density', 'n_t', 'n_rows', 'n_pass
 
 def TFHE_pismennyi_DP(AS, geom, cond):
     """
-    Calculates the gas-side frictional pressure drop of a staggered bundle of transversely finned
-    tubes (annular or square fins) using the Pis'mennyi et al. (2016) handbook method.
+    Calculates the gas-side frictional pressure drop of a staggered or in-line bundle of
+    transversely finned tubes (annular or square fins) using the Pis'mennyi et al. (2016)
+    handbook method.
 
     Parameters
     ----------
@@ -43,6 +44,8 @@ def TFHE_pismennyi_DP(AS, geom, cond):
         - 'n_passes' : float, passes [-]
         - 'P_V' : float, transverse tube pitch S1 [m]
         - 'P_H' : float, longitudinal tube pitch S2 [m]
+        - 'theta' : float, optional, layout angle [deg]: 0 or 90 (in-line), 30, 45 or 60
+          (staggered) (default 45)
         - 'fin_type' : str, optional, 'Annular' (default) or 'Square' (case insensitive)
         - 'n_parallel' : float, optional, number of parallel banks (default 1)
         - 'n_series' : float, optional, number of banks in series (default 1)
@@ -64,13 +67,13 @@ def TFHE_pismennyi_DP(AS, geom, cond):
     Handbook for Transversely Finned Tube Heat Exchanger Design. Academic Press (Elsevier),
     ISBN 978-0-12-804397-4 (chapter 3 doi 10.1016/B978-0-12-804397-4.00003-3).
     Chapter 2 section 2.4.2 (gas velocity, Eqs. 2.20-2.24) and Chapter 3 (aerodynamic
-    resistance, Eqs. 3.1-3.4, 3.9-3.13, 3.15).
-    Staggered bundles only (the in-line Eqs. 3.5-3.8 and 3.14 are NOT implemented).
+    resistance, Eqs. 3.1-3.2, 3.3-3.4 staggered, 3.5-3.8 in-line, 3.9-3.12, 3.13 staggered,
+    3.14 in-line, 3.15).
 
     Validity Range
     --------------
     - 5e3 <= Re_eq <= 6e4
-    - Staggered bundles only
+    - Staggered and in-line bundles
     - Gases (air, flue gases); circular, helical or square fins.
 
     Definitions
@@ -87,6 +90,18 @@ def TFHE_pismennyi_DP(AS, geom, cond):
     miss = miss + [k for k in ('m_dot', 'rho', 'mu') if k not in cond]
     if miss:
         raise KeyError(f"TFHE DP: missing {miss} in geom / cond.")
+
+    # Step 0. Read tube arrangement from layout angle theta [deg]
+    theta = geom.get('theta', 45)
+    if theta == 0 or theta == 90:
+        in_line = True
+    elif theta == 30 or theta == 45 or theta == 60:
+        in_line = False
+    else:
+        raise ValueError(
+            f"Pis'mennyi: theta = {theta} deg: expected 0 or 90 (in-line), "
+            "30, 45 or 60 (staggered)."
+        )
 
     # Step 1. Geometry substitutions and definitions
     d = geom['D_t_o']
@@ -118,8 +133,9 @@ def TFHE_pismennyi_DP(AS, geom, cond):
 
     # Step 5. Minimum free area for the gas, Eqs. 2.23-2.24
     F = L_t * w - z1 * L_t * d_cl
-    if phi_cl > 2:
-        F = F * 2 / phi_cl
+    if not in_line:
+        if phi_cl > 2:
+            F = F * 2 / phi_cl
 
     # Step 6. Gas velocity in the minimum free area, Eq. 2.20
     n_parallel = geom.get('n_parallel', 1)
@@ -144,8 +160,9 @@ def TFHE_pismennyi_DP(AS, geom, cond):
     num_d_eq = 2 * (s_r * (S1 - d) - 2 * l_A * delta)
     den_d_eq = 2 * l_A + s_r
     d_eq = num_d_eq / den_d_eq
-    if phi_cl > 2:
-        d_eq = 2 * d_eq / phi_cl
+    if not in_line:
+        if phi_cl > 2:
+            d_eq = 2 * d_eq / phi_cl
 
     # Step 10. Reynolds number, Eq. 3.2
     nu = mu / rho
@@ -157,16 +174,27 @@ def TFHE_pismennyi_DP(AS, geom, cond):
             ValidityRangeWarning
         )
 
-    # Step 11. Staggered bundle exponent and coefficient, Eqs. 3.3-3.4
+    # Step 11. Bundle arrangement dependent exponent and coefficient, Eqs. 3.3-3.8
     ratio_pitch = S1 / S2
-    n = 0.17 * (A_F ** 0.25) * (ratio_pitch ** 0.57) * np.exp(-0.36 * ratio_pitch)
-    C_r = 2.8 * (A_F ** 0.53) * (ratio_pitch ** 1.30) * np.exp(-0.90 * ratio_pitch)
-
-    # Step 12. Small number of rows, staggered, Eqs. 3.13 and 3.15
-    if z2 < 6:
-        C_z = np.exp(0.1 * (6 / z2 - 1))
+    if in_line:
+        if ratio_pitch <= 2.1:
+            n = (A_F ** 0.08) * (0.184 - 0.088 * ratio_pitch)              # Eq. 3.5
+            C_r = 2.5 * (A_F ** 0.25) * np.exp(-1.70 * ratio_pitch)         # Eq. 3.6
+        else:
+            n = 0.0                                                         # Eq. 3.7
+            C_r = (A_F ** 0.1) * (0.132 - 0.016 * ratio_pitch)              # Eq. 3.8
     else:
-        C_z = 1.0
+        n = 0.17 * (A_F ** 0.25) * (ratio_pitch ** 0.57) * np.exp(-0.36 * ratio_pitch)  # Eq. 3.3
+        C_r = 2.8 * (A_F ** 0.53) * (ratio_pitch ** 1.30) * np.exp(-0.90 * ratio_pitch)  # Eq. 3.4
+
+    # Step 12. Small number of rows coefficient C_z, Eqs. 3.13-3.15
+    if z2 < 6:
+        if in_line:
+            C_z = 1.0 + 0.65 / (z2 ** 3)                            # Eq. 3.14
+        else:
+            C_z = np.exp(0.1 * (6 / z2 - 1))                        # Eq. 3.13
+    else:
+        C_z = 1.0                                                   # Eq. 3.15
 
     # Step 13. Resistance coefficient of one transverse row, Eq. 3.2
     xi_0 = C_z * C_r * (Re_eq ** (-n))

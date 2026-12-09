@@ -455,8 +455,10 @@ class ExpanderSE(BaseComponent):
         
         self.ex.set_fluid(self.su.fluid)
         self.ex.set_m_dot(self.m_dot)
+        # Outlet state from (h, p) only: the connector computes T. (h, p) defines a two-phase outlet too;
+        # the former third input set_T(T(p, h)) made the connector drop h (it keeps two variables) and
+        # rebuild the state from (p, T), i.e. saturated LIQUID for a two-phase outlet (2026-12-09).
         self.ex.set_h(self.h_ex)
-        self.ex.set_T(PropsSI('T', 'P', self.ex.p, 'H', self.ex.h, self.ex.fluid))
         self.ex.set_p(self.ex.p)
 
         self.W.set_W_dot(self.W_dot_exp)

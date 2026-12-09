@@ -5,6 +5,8 @@ Created on Wed Dec 17 12:50:00 2025
 @author: Basile
 """
 
+import os
+
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -13,10 +15,10 @@ from labothappy.component.expander.turbine_mean_line_Aungier import AxialTurbine
 
 if __name__ == "__main__":
 
-    solve_type    = "mean_line"   # "map" or "mean_line"
-    map_mode      = "M_N"   # "M_N", "P_N", or "P_M"
+    solve_type    = "map"   # "map" or "mean_line"
+    map_mode      = "P_N"   # "M_N", "P_N", or "P_M"
     case_study    = "TCO2_ORC"
-    map_generation = True
+    map_generation = False
 
     # -------------------------------------------------------------------------
     # Operating point — set all three so any mode can pick what it needs
@@ -24,7 +26,7 @@ if __name__ == "__main__":
     m_dot_op = 318.437   # kg/s
     N_rot_op = 2864.775  # RPM
     P_ex_op  = 5220928   # Pa
-
+    
     #%%
     if case_study == "Salah_Case":
         Turb_OD = AxialTurbineMeanLine('CO2')
@@ -164,8 +166,10 @@ if __name__ == "__main__":
         )
 
     #%%
-    # MAP_SAVE_PATH = r"Your_Path.parquet"   # <-- set your path here
-    MAP_SAVE_PATH = r"C:\Users\Basile\Desktop\Travail\Thèse\Travail\WP1\Turbomachines\Save Maps\turb_map.parquet"
+    # Map file: folder turbine_map next to this example (created if missing), one file per case study
+    MAP_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "turbine_map")
+    os.makedirs(MAP_FOLDER, exist_ok=True)
+    MAP_SAVE_PATH = os.path.join(MAP_FOLDER, f"turb_map_{case_study}.parquet")
     
     # -------------------------------------------------------------------------
     # Map generation (optional)
@@ -299,7 +303,7 @@ if __name__ == "__main__":
     
             # Right: inversion result — query_PN over the P_ex range of this N slice
             P_sweep = np.linspace(sub["P_ex_calc"].min(), sub["P_ex_calc"].max(), 40)
-            m_inv   = [interp.query_PN(N_target, P)["m_dot"] for P in P_sweep]
+            m_inv   = [interp.query_PN(N_target, P, Turb_OD.inputs['P_su'])["m_dot"] for P in P_sweep]
             axes[1].plot(P_sweep / 1e5, m_inv,
                          color=color, lw=1.8, label=label)
     

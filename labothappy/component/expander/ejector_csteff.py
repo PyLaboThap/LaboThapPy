@@ -4,7 +4,8 @@ from labothappy.connector.mass_connector import MassConnector
 from labothappy.connector.work_connector import WorkConnector
 import CoolProp.CoolProp as CP
 from scipy.optimize import brentq
-from labothappy.correlations.properties.void_fraction import void_fraction
+# Cioncolini & Thome (2012) annular-flow void fraction (the former properties.void_fraction.void_fraction)
+from labothappy.correlations.void_fraction.void_fraction import void_fraction_cioncolini_thome
 
 class EjectorCstEff(BaseComponent):
     """
@@ -370,7 +371,7 @@ class EjectorCstEff(BaseComponent):
         try:
             self.AS.update(CP.HmassP_INPUTS, self.h_mix, self.P_mix)
             self.x_mix = self.AS.Q()
-            eps = void_fraction(self.x_mix, rho_g_mix, rho_l_mix)[0]
+            eps = void_fraction_cioncolini_thome(rho_l_mix, rho_g_mix, self.x_mix)
 
         except:
             self.x_mix = -1

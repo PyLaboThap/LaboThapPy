@@ -24,11 +24,21 @@ Functions (drafts written by gemini-flash-lite-latest, reviewed and corrected by
                                     registered as 'Rose_Kern'
   tube_lienhard_eichhorn_CHF        CRITICAL heat flux in crossflow boiling
                                     (not an HTC, not registered)
+  tube_pool_boiling_CHF             critical heat flux of pool boiling on ONE horizontal tube and
+                                    wall superheat at it (VDI H2 Eqs. 26-29; not an HTC, not
+                                    registered)
+  tube_boiling_curve_HTC            pool boiling curve on ONE horizontal tube (nucleate Gorenflo,
+                                    transition, film Bromley; VDI H2), registered as
+                                    'Boiling_curve' (2026-12-09, draft by openrouter-nemotron,
+                                    reviewed by Claude)
 """
 import warnings
 import numpy as np
+import CoolProp.CoolProp as CP
+from scipy.optimize import brentq
 from labothappy.correlations.convection.pipe_HTC_correlation_bank import _sat_props, _need_sigma
 from labothappy.correlations.convection.BPHE_HTC_correlation_bank import BPHE_cooper_boiling_HTC
+from labothappy.correlations.convection.STHE_HTC_correlation_bank import STHE_gorenflo_boiling_HTC
 from labothappy.correlations.convection.correlation_warnings import (
     AssumedParameterWarning, ValidityRangeWarning)
 
@@ -970,4 +980,416 @@ def tube_bank_rose_kern_condensing_HTC(AS, geom, cond):
     # 12) Mean heat transfer coefficient over the bundle
     h = h_1 * F_inund
 
+    return h
+
+
+def tube_pool_boiling_CHF(AS, geom, cond):
+    """
+    Critical heat flux of saturated POOL boiling on the outer surface of ONE horizontal tube, and the
+    wall superheat at which nucleate boiling reaches it (end of the nucleate branch of the boiling
+    curve). Used by tube_boiling_curve_HTC and by models that bound the wall temperature to the
+    nucleate branch (hex_thermosyphon).
+
+    Parameters
+    ----------
+    AS : CoolProp AbstractState of the boiling fluid (moved by the function).
+    geom : dict
+        - 'D_t_o' : outer tube diameter [m] (required)
+        - 'Ra', 'b_wall' : passed unchanged to STHE_gorenflo_boiling_HTC (nucleate boiling)
+    cond : dict
+        - 'p' : saturation pressure of the boiling fluid [Pa] (required)
+        - other keys passed on to _sat_props (overrides such as 'sigma')
+
+    Returns
+    -------
+    q_crit : float
+        Critical heat flux [W/m2], per unit OUTER tube area.
+    dT_crit : float
+        Wall superheat T_w - T_sat(p) at the critical heat flux on the nucleate branch [K]
+        (dT_crit = q_crit / h_nb(q_crit), h_nb = STHE_gorenflo_boiling_HTC).
+
+    Reference
+    ---------
+    Gorenflo, D., Kenning, D. (2010). H2 Pool Boiling. In: VDI Heat Atlas, 2nd ed., Springer,
+    Berlin Heidelberg, pp. 757-792, doi:10.1007/978-3-540-77877-6_34. Section 5.1, Eqs. (26)
+    (K1 = 0.13, Zuber) at the reference pressure p* = 0.1, (27) (pressure dependence), (28)-(29)
+    (Lienhard and Dhir small-heater correction, L = tube radius). Nucleate boiling (Section 3) through
+    STHE_gorenflo_boiling_HTC.
+
+    Validity
+    --------
+    - Saturated pool boiling, single horizontal tube; VDI: "only an approximate estimate".
+    - Eq. (29) valid for 0.1 <= L' <= 2 (warning below 0.1); applied for L' < 2.
+    - The source applies K2 to Eq. (26); applying it to Eq. (27) is a choice.
+
+    Written 2026-12-09 by Claude from steps 1-2 of tube_boiling_curve_HTC (drafts by
+    openrouter-nemotron and gemini, reviewed); test reference: ht.Zuber (q_crit,0).
+    """
+    g = 9.81  # m/s2
+
+    # 0. Saturation properties at the operating pressure p, reduced pressure
+    p = cond['p']
+    sat = _sat_props(AS, p, cond)
+    _need_sigma(AS, sat)
+    rho_l = sat['rho_l']
+    rho_v = sat['rho_v']
+    sigma = sat['sigma']
+
+    p_critical = AS.p_critical()
+    p_red = p / p_critical
+    if p_red <= 0.0 or p_red >= 1.0:
+        raise ValueError(f"tube_pool_boiling_CHF: reduced pressure p* = {p_red:.4f} "
+                         "must be in (0, 1).")
+
+    # 1a. Eq. (26) at reference pressure p_0 = 0.1 * p_critical, K1 = 0.13 (Zuber)
+    p_0 = 0.1 * p_critical
+    sat_0 = _sat_props(AS, p_0, cond)
+    _need_sigma(AS, sat_0)
+
+    rho_l_0 = sat_0['rho_l']
+    rho_v_0 = sat_0['rho_v']
+    h_lv_0 = sat_0['h_lv']
+    sigma_0 = sat_0['sigma']
+
+    q_crit_0 = (0.13 * h_lv_0 * rho_v_0**0.5 *
+                (sigma_0 * (rho_l_0 - rho_v_0) * g)**0.25)
+
+    # 1b. Eq. (27): pressure dependence
+    q_crit = q_crit_0 * 2.8 * p_red**0.4 * (1.0 - p_red)
+
+    # 1c. Eqs. (28)-(29): Lienhard and Dhir small-heater correction
+    # Characteristic length L = D_t_o / 2 (radius of horizontal cylinder)
+    D_t_o = geom['D_t_o']
+    L = D_t_o / 2.0
+
+    # Dimensionless length L' = L / (sigma / ((rho_l - rho_v) * g))**0.5
+    capillary_length = (sigma / ((rho_l - rho_v) * g))**0.5
+    L_prime = L / capillary_length
+
+    if L_prime < 2.0:
+        K2 = 1.19 * L_prime**(-0.25)
+        # The source applies K2 to Eq. (26); applying it to Eq. (27) is a choice.
+        q_crit = K2 * q_crit
+        if L_prime < 0.1:
+            warnings.warn("tube_pool_boiling_CHF: L' = {:.3f} < 0.1, "
+                          "Eq. (29) valid for 0.1 <= L' <= 2.".format(L_prime),
+                          ValidityRangeWarning)
+
+    # 2. Wall superheat at the critical heat flux (nucleate branch, Gorenflo)
+    cond_crit = {'p': p, 'q': q_crit}
+    h_crit = STHE_gorenflo_boiling_HTC(AS, geom, cond_crit)
+    dT_crit = q_crit / h_crit
+
+    return q_crit, dT_crit
+
+
+def tube_boiling_curve_HTC(AS, geom, cond):
+    """
+    Heat transfer coefficient for saturated pool boiling on the OUTER surface of a SINGLE
+    horizontal tube, over the whole boiling curve (nucleate, transition, film boiling) in
+    wall-temperature-controlled mode, or nucleate / film boiling in heat-flux-controlled mode.
+
+    Parameters
+    ----------
+    AS : CoolProp AbstractState
+        Fluid state (will be moved by the function).
+    geom : dict
+        - 'D_t_o' : outer tube diameter [m] (required)
+        - 'eps_wall' : emissivity of the tube outer surface [-] (optional, default 0.9)
+        - 'Ra', 'b_wall' : passed unchanged to STHE_gorenflo_boiling_HTC
+    cond : dict
+        - 'p' : saturation pressure of the boiling fluid [Pa] (required)
+        - 'boiling_control' : str (optional, default 'wall_temperature')
+          - 'wall_temperature' : wall temperature mode (uses 'T_w')
+          - 'heat_flux' : heat flux controlled mode (uses 'q')
+        - 'T_w' : outer wall temperature [K] (required for 'wall_temperature' mode)
+        - 'q' : heat flux [W/m2] (required for 'heat_flux' mode, or optional fallback in wall mode)
+
+    Returns
+    -------
+    h : float
+        Heat transfer coefficient [W/(m2 K)], defined by q = h * dT with dT = T_w - T_sat(p)
+        in wall temperature mode, or h = q / (T_w - T_sat) in heat flux mode,
+        referred to the OUTER tube area.
+
+    Reference
+    ---------
+    Gorenflo, D., Kenning, D. (2010). H2 Pool Boiling. In: VDI Heat Atlas, 2nd ed., Springer,
+    Berlin Heidelberg, pp. 757-792, doi:10.1007/978-3-540-77877-6_34.
+    - Nucleate boiling: Section 3, via STHE_gorenflo_boiling_HTC (fluid-specific alpha_0 from
+      VDI H2 Table 1 or Eq. 8; wall roughness Ra and effusivity b_wall from geom).
+    - Critical heat flux: Section 5.1, Eqs. (26)-(29) (Zuber, Lienhard & Dhir small-heater
+      correction).
+    - Film boiling: Section 5.2, Eqs. (30a), (31) (Bromley, K_f = 0.62 for horizontal tubes).
+    - Minimum heat flux: Eq. (32) for p* >= 0.6 (q_crit/q_min = 8); Zuber (1959) / Berenson (1961)
+      coefficient 0.09 for p* < 0.6 (Incropera et al., Fundamentals of Heat and Mass Transfer,
+      minimum heat flux, large horizontal plate; TODO: equation number in Incropera not checked).
+    - Transition boiling: NO correlation in the source ("predictions differ widely"). Linear
+      interpolation of q versus dT between (dT_crit, q_crit) and (dT_min, q_min) is a MODELLING
+      CHOICE (Basile, 2026-12-09), not from the source.
+
+    Control mode
+    ------------
+    - Wall temperature ('wall_temperature'): Whole boiling curve is covered depending on
+      T_w - T_sat,
+      including the unstable transition branch (linear interpolation).
+    - Heat flux ('heat_flux'): Imposed heat flux q = cond['q']. The transition branch cannot be
+      reached as it is unstable; the wall stays in nucleate boiling up to the critical heat flux
+      (q < q_crit) and jumps directly to film boiling above it (q >= q_crit, boiling crisis).
+      Used by hex_thermosyphon with the heat flux of the column.
+
+    Properties
+    ----------
+    - Saturation properties at p (and at p_0 = 0.1 * p_critical for q_crit_0) via _sat_props.
+    - Film boiling vapour properties at T_m = (T_w + T_sat) / 2 and pressure p via CoolProp.
+
+    Validity and warnings
+    ---------------------
+    - Nucleate boiling: validity as in STHE_gorenflo_boiling_HTC (p* <= 0.9, etc.).
+    - Critical heat flux: VDI states "only an approximate estimate".
+    - Lienhard & Dhir correction (Eq. 29) valid for 0.1 <= L' <= 2; warning if L' < 0.1.
+    - Bromley radiation combination (Eq. 30a) valid for 0 < alpha_rad < 10 * alpha_cond.
+    - K_f = 0.62 +- 0.04 for horizontal tubes.
+    - Emissivity: geom['eps_wall'], default 0.9 (provisional; wall material properties planned).
+    - Independent implementation: reference values for the tests from ht.Zuber (critical heat flux)
+      and a separate implementation of Eqs. (30a)-(31).
+
+    Definitions
+    -----------
+    - Single horizontal tube in a saturated liquid pool. NO tube-bundle effect, no subcooling.
+    - h referred to the OUTER tube area, dT = T_w - T_sat(p) (wall superheat).
+    - Characteristic length for small-heater correction: L = D_t_o / 2 (radius).
+    - Radiation: liquid taken as a black surface surrounding the tube (Eq. 1 of H2).
+    """
+    # H0 / 0. Read boiling control mode
+    boiling_control = cond.get('boiling_control', 'wall_temperature')
+
+    # H0. Read saturation properties at operating pressure p
+    p = cond['p']
+    sat = _sat_props(AS, p, cond)
+    _need_sigma(AS, sat)
+
+    T_sat = sat['T_sat']
+    rho_l = sat['rho_l']
+    rho_v = sat['rho_v']
+    h_lv = sat['h_lv']
+    sigma = sat['sigma']
+    h_l = sat['h_l']
+
+    g = 9.81  # m/s2
+
+    # Reduced pressure
+    p_critical = AS.p_critical()
+    p_red = p / p_critical
+    if p_red <= 0.0 or p_red >= 1.0:
+        raise ValueError(f"tube_boiling_curve_HTC: reduced pressure p* = {p_red:.4f} "
+                         "must be in (0, 1).")
+
+    # Emissivity
+    if 'eps_wall' in geom:
+        eps_wall = geom['eps_wall']
+    else:
+        eps_wall = 0.9
+        warnings.warn("tube_boiling_curve_HTC: eps_wall not given, 0.9 assumed.",
+                      AssumedParameterWarning)
+
+    # 4. Film boiling heat flux function (nested, only helper allowed)
+    def film_heat_flux(dT_f):
+        """
+        Film boiling heat flux and HTC at a given wall superheat dT_f > 0.
+        Returns (q_film, alpha_film).
+        """
+        T_wf = T_sat + dT_f
+        T_m = (T_wf + T_sat) / 2.0
+
+        # Vapour properties at (p, T_m)
+        try:
+            AS.update(CP.PT_INPUTS, p, T_m)
+            k_v = AS.conductivity()
+            rho_v_m = AS.rhomass()
+            mu_v = AS.viscosity()
+            h_v_m = AS.hmass()
+        except ValueError as e:
+            raise ValueError("tube_boiling_curve_HTC: film boiling property evaluation "
+                             "failed at T_m = {:.2f} K, p = {:.2f} Pa. "
+                             "T_m outside fluid range?".format(T_m, p)) from e
+
+        # Eq. (31): conduction component, K_f = 0.62 for horizontal tubes, L = D_t_o
+        d_rho = rho_l - rho_v_m
+        d_h = h_v_m - h_l
+        alpha_cond = (0.62 * (D_t_o * dT_f)**(-0.25) *
+                      (k_v**3 * rho_v_m * d_h * d_rho * g / mu_v)**0.25)
+
+        # Radiation: Eq. 1 of H2, q_rad = C12 (T_w^4 - T_sat^4), C12 = eps_wall * sigma_SB
+        # Liquid taken as a black surface surrounding the tube.
+        sigma_SB = 5.670374419e-8
+        alpha_rad = (eps_wall * sigma_SB * (T_wf**4 - T_sat**4) / dT_f)
+
+        # Eq. (30a), Bromley combination
+        # Valid for 0 < alpha_rad < 10 * alpha_cond
+        if alpha_rad <= 0.0 or alpha_rad >= 10.0 * alpha_cond:
+            warnings.warn("tube_boiling_curve_HTC: alpha_rad = {:.2f}, "
+                          "alpha_cond = {:.2f}, "
+                          "Bromley Eq. (30a) valid for 0 < alpha_rad < 10*alpha_cond."
+                          .format(alpha_rad, alpha_cond),
+                          ValidityRangeWarning)
+
+        ratio = alpha_cond / alpha_rad
+        term = 3.0 / 4.0 + (1.0 / 4.0) / (1.0 + 2.62 * ratio)
+        alpha_film = alpha_cond + alpha_rad * term
+
+        q_film = alpha_film * dT_f
+        return q_film, alpha_film
+
+    # Control mode: 'wall_temperature' (default) or 'heat_flux'
+    if boiling_control not in ('wall_temperature', 'heat_flux'):
+        raise ValueError("tube_boiling_curve_HTC: unknown boiling_control "
+                         f"'{boiling_control}'.")
+
+    # 1-2. Critical heat flux q_crit and wall superheat dT_crit at q_crit on the nucleate branch
+    # (VDI H2 Eqs. 26-29, tube_pool_boiling_CHF)
+    D_t_o = geom['D_t_o']
+    q_crit, dT_crit = tube_pool_boiling_CHF(AS, geom, cond)
+
+    # H. Heat-flux-controlled mode (q_crit from step 1)
+    if boiling_control == 'heat_flux':
+        if 'q' not in cond:
+            raise ValueError("tube_boiling_curve_HTC: heat_flux control mode requires "
+                             "'q' in cond.")
+        q_imposed = cond['q']
+        if q_imposed <= 0.0:
+            raise ValueError(f"tube_boiling_curve_HTC: imposed heat flux q = {q_imposed} "
+                             "must be > 0.")
+
+        # H2. If q < q_crit (nucleate boiling)
+        if q_imposed < q_crit:
+            cond_nb = {'p': p, 'q': q_imposed}
+            h_nb = STHE_gorenflo_boiling_HTC(AS, geom, cond_nb)
+            return h_nb
+
+        # H3. If q >= q_crit (film boiling, boiling crisis)
+        else:
+            warnings.warn("tube_boiling_curve_HTC: heat flux q >= q_crit: "
+                          "film boiling (boiling crisis).",
+                          ValidityRangeWarning)
+
+            dT_lo = 1e-3
+            dT_hi = 10.0
+            max_doublings = 20
+            found_bracket = False
+
+            for _ in range(max_doublings):
+                try:
+                    q_hi, _ = film_heat_flux(dT_hi)
+                    if q_hi >= q_imposed:
+                        found_bracket = True
+                        break
+                except ValueError:
+                    break
+                dT_hi *= 2.0
+
+            if not found_bracket:
+                raise ValueError("tube_boiling_curve_HTC: could not bracket dT for q = {:.2f} "
+                                 "W/m2 (film boiling property range exceeded or q too high)."
+                                 .format(q_imposed))
+
+            def f_film_imposed(dT_f):
+                q_film, alpha_film = film_heat_flux(dT_f)
+                return q_film - q_imposed
+
+            dT_solved = brentq(f_film_imposed, dT_lo, dT_hi)
+            h_film = film_heat_flux(dT_solved)[1]
+            return h_film
+
+    # Wall-temperature-controlled mode: wall superheat
+    T_w = cond['T_w']
+    dT = T_w - T_sat
+
+    # If wall not superheated: no boiling
+    if dT <= 0.0:
+        if 'q' in cond and cond['q'] > 0.0:
+            warnings.warn("tube_boiling_curve_HTC: T_w <= T_sat: no boiling; "
+                          "nucleate value at cond['q'] returned.",
+                          ValidityRangeWarning)
+            cond_nb = {'p': p, 'q': cond['q']}
+            h_nb = STHE_gorenflo_boiling_HTC(AS, geom, cond_nb)
+            return h_nb
+        else:
+            raise ValueError("tube_boiling_curve_HTC: T_w <= T_sat and no positive "
+                             "cond['q'] provided for nucleate boiling evaluation.")
+
+    # 3. Minimum heat flux q_min (Leidenfrost point)
+    if p_red >= 0.6:
+        # Eq. (32): q_crit / q_min = 8
+        q_min = q_crit / 8.0
+    else:
+        # Zuber / Berenson (1959/1961), coefficient 0.09
+        term = (g * sigma * (rho_l - rho_v) / (rho_l + rho_v)**2)**0.25
+        q_min = 0.09 * rho_v * h_lv * term
+
+    if q_min >= q_crit:
+        warnings.warn("tube_boiling_curve_HTC: q_min >= q_crit, setting q_min = q_crit.",
+                      ValidityRangeWarning)
+        q_min = q_crit
+
+    # 5. Wall superheat at minimum heat flux dT_min
+    # Solve film_heat_flux(dT)[0] = q_min
+    dT_lo = 1e-3  # K
+    dT_hi = 10.0  # K
+    max_doublings = 20
+    found_bracket = False
+
+    for _ in range(max_doublings):
+        try:
+            q_hi, _ = film_heat_flux(dT_hi)
+            if q_hi >= q_min:
+                found_bracket = True
+                break
+        except ValueError:
+            # Property range exceeded
+            break
+        dT_hi *= 2.0
+
+    if not found_bracket:
+        raise ValueError("tube_boiling_curve_HTC: could not bracket dT_min for q_min = {:.2f} "
+                         "W/m2 (film boiling property range exceeded or q_min too high)."
+                         .format(q_min))
+
+    def f_film(dT_f):
+        q_film, alpha_film = film_heat_flux(dT_f)
+        return q_film - q_min
+
+    dT_min = brentq(f_film, dT_lo, dT_hi)
+
+    if dT_min <= dT_crit:
+        warnings.warn("tube_boiling_curve_HTC: dT_min <= dT_crit, no transition region; "
+                      "setting dT_min = dT_crit.",
+                      ValidityRangeWarning)
+        dT_min = dT_crit
+
+    # 6. Regime and heat flux at the given dT
+    if dT <= dT_crit:
+        # Nucleate boiling: solve q = h_nb(q) * dT
+        q_lo = 1e-6 * q_crit
+        q_hi = q_crit
+
+        def f_nb(q):
+            cond_nb = {'p': p, 'q': q}
+            h_nb = STHE_gorenflo_boiling_HTC(AS, geom, cond_nb)
+            return q - h_nb * dT
+
+        q = brentq(f_nb, q_lo, q_hi)
+
+        h = q / dT
+
+    elif dT < dT_min:
+        # Transition boiling: linear interpolation of q vs dT (modelling choice)
+        q = q_crit + (q_min - q_crit) * (dT - dT_crit) / (dT_min - dT_crit)
+        h = q / dT
+
+    else:
+        # Film boiling
+        h = film_heat_flux(dT)[1]
+
+    # 7. Return heat transfer coefficient
     return h
