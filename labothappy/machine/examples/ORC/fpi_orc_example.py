@@ -137,14 +137,31 @@ def off_design_orc(fluid, CSource, HSource, guesses, inputs, exp_params, evap_SW
     
     Evaporator.set_parameters(
         # Set the geometry of the evaporator (BPHE parameters of HexMB)
-        A_C=evaporator_geom.A_c, A_H=evaporator_geom.A_h, h=evaporator_geom.h, l=evaporator_geom.l, l_v=evaporator_geom.l_v, w=evaporator_geom.w,
-        n_p=evaporator_geom.n_plates, t_p=evaporator_geom.t_plate, n_ch_C=evaporator_geom.n_channel_c, n_ch_H=evaporator_geom.n_channel_h,
-        beta=evaporator_geom.alpha_ch, R_f=evaporator_geom.fooling, k_wall=evaporator_geom.plate_cond,
+        # P200THx140 parameters of hex_MB_BPHE_example (Basile, 2026-12-09)
+        A_C=17.8, A_H=17.8, h=0.346, l=0.525, l_v=0.450, w=0.243,
+        n_p=140, t_p=0.0005, n_ch_C=70, n_ch_H=69,     # t_p: !!! arbitrary
+        beta=30*np.pi/180, R_f=0.258/100, k_wall=45,   # beta: !!! arbitrary
         V_H=evaporator_geom.H_V_tot, V_C=evaporator_geom.C_V_tot,
-        Flow_Type='CounterFlow', n_disc=0,
+        Flow_Type='CounterFlow', n_disc=10,
     )
 
-    Evaporator.set_htc(htc_type="Correlation", Corr_H={"1P": "auto"}, Corr_C={"1P": "Martin", "2P": "Amalfi"}) # 'User-Defined' or 'Correlation' # 28
+    # UD_H_HTC = {'Liquid': 2000,
+    #             'Vapor' : 2000,
+    #             'Two-Phase' : 10000,
+    #             'Vapor-wet' : 10000,
+    #             'Dryout' : 10000,
+    #             'Transcritical' : 2000}
+    
+    # UD_C_HTC = {'Liquid': 2000,
+    #             'Vapor' : 2000,
+    #             'Two-Phase' : 10000,
+    #             'Vapor-wet' : 10000,
+    #             'Dryout' : 10000,
+    #             'Transcritical' : 2000}
+
+    # Evaporator.set_htc(htc_type = 'User-Defined', UD_H_HTC = UD_H_HTC, UD_C_HTC = UD_C_HTC) # 'User-Defined' or 'Correlation'
+
+    Evaporator.set_htc(htc_type="Correlation", Corr_H={"1P": "Water_plate"}, Corr_C={"1P": "Martin", "2P": "Amalfi"}) # 'User-Defined' or 'Correlation' # 28
     Evaporator.set_DP()
 
     # Condenser
@@ -153,14 +170,31 @@ def off_design_orc(fluid, CSource, HSource, guesses, inputs, exp_params, evap_SW
 
     Condenser.set_parameters(
         # Set the geometry of the condenser (BPHE parameters of HexMB)
-        A_C=condenser_geom.A_c, A_H=condenser_geom.A_h, h=condenser_geom.h, l=condenser_geom.l, l_v=condenser_geom.l_v, w=condenser_geom.w,
-        n_p=condenser_geom.n_plates, t_p=condenser_geom.t_plate, n_ch_C=condenser_geom.n_channel_c, n_ch_H=condenser_geom.n_channel_h,
-        beta=condenser_geom.alpha_ch, R_f=condenser_geom.fooling, k_wall=condenser_geom.plate_cond,
+        # P200THx140 parameters of hex_MB_BPHE_example (Basile, 2026-12-09)
+        A_C=17.8, A_H=17.8, h=0.346, l=0.525, l_v=0.450, w=0.243,
+        n_p=140, t_p=0.0005, n_ch_C=70, n_ch_H=69,     # t_p: !!! arbitrary
+        beta=30*np.pi/180, R_f=0.258/100, k_wall=45,   # beta: !!! arbitrary
         V_H=condenser_geom.H_V_tot, V_C=condenser_geom.C_V_tot,
         Flow_Type='CounterFlow', n_disc=10,
     )
 
-    Condenser.set_htc(htc_type="Correlation", Corr_H={"1P": "Martin", "2P": "Shah"}, Corr_C={"1P": "auto"}) # 'User-Defined' or 'Correlation' # 28
+    # UD_H_HTC = {'Liquid': 2000,
+    #             'Vapor' : 2000,
+    #             'Two-Phase' : 10000,
+    #             'Vapor-wet' : 10000,
+    #             'Dryout' : 10000,
+    #             'Transcritical' : 2000}
+    
+    # UD_C_HTC = {'Liquid': 2000,
+    #             'Vapor' : 2000,
+    #             'Two-Phase' : 10000,
+    #             'Vapor-wet' : 10000,
+    #             'Dryout' : 10000,
+    #             'Transcritical' : 2000}
+
+    # Condenser.set_htc(htc_type = 'User-Defined', UD_H_HTC = UD_H_HTC, UD_C_HTC = UD_C_HTC) # 'User-Defined' or 'Correlation'
+
+    Condenser.set_htc(htc_type="Correlation", Corr_H={"1P": "Martin", "2P": "Shah"}, Corr_C={"1P": "Water_plate"}) # 'User-Defined' or 'Correlation' # 28
     Condenser.set_DP()
 
     # Pump
@@ -227,7 +261,7 @@ if __name__ == "__main__":
         "Component parameters"
         
         # Expander
-        exp_params = {
+        exp_params = { 
             'AU_amb'      : 9.3, 
             'AU_su_n'     : 4.75, 
             'AU_ex_n'     : 17.7, 
@@ -241,7 +275,7 @@ if __name__ == "__main__":
             'V_s'         : 3*0.0000712, 
             'mode'        :'P_M',
             'T_amb'       : 293, 
-            }
+            } 
         
         # Evaporator
         evap_SWEP_model = "P200THx140/1P_Evaporator"
@@ -249,39 +283,39 @@ if __name__ == "__main__":
         # Condenser 
         cond_SWEP_model = "P200THx140/1P_Condenser"
         
-        # Pump
-        pump_params = {
-            'V_dot_curve'   : np.array([20, 30, 40, 50, 60, 70, 80]),   # m3/h
-            'Delta_H_curve' : np.array([57, 55, 52, 49, 45, 42, 36]),  # m (head falls with flow)
-            'eta_is_curve'  : np.array([0.45, 0.59, 0.69, 0.75, 0.79, 0.79, 0.75]),  # eff peaks near mid-flow
-            'NPSH_r_curve'  : np.array([1.1, 1.1, 1.4, 1.8, 2, 3, 4.7]),  # m, increases again near max flow
-            'N_rot_rated'   : 2900, # RPM
-            'mode'          : "P_M"
-        }
+        # Pump 
+        pump_params = { 
+            'V_dot_curve'   : np.array([20, 30, 40, 50, 60, 70, 80]),   # m3/h 
+            'Delta_H_curve' : np.array([57, 55, 52, 49, 45, 42, 36]),  # m (head falls with flow) 
+            'eta_is_curve'  : np.array([0.45, 0.59, 0.69, 0.75, 0.79, 0.79, 0.75]),  # eff peaks near mid-flow 
+            'NPSH_r_curve'  : np.array([1.1, 1.1, 1.4, 1.8, 2, 3, 4.7]),  # m, increases again near max flow 
+            'N_rot_rated'   : 2900, # RPM 
+            'mode'          : "P_M" 
+            } 
         
-        "Sources"
-        CSource = MassConnector('Water')
-        CSource.set_properties(fluid = 'Water', T = 10 + 273.15, p = 2e5, m_dot = 2)
+        "Sources" 
+        CSource = MassConnector('Water') 
+        CSource.set_properties(fluid = 'Water', T = 10 + 273.15, p = 2e5, m_dot = 2) 
     
-        HSource = MassConnector('Water')
-        HSource.set_properties(fluid = 'Water', T = 70+273.15, p = 2e5, m_dot = 3)
+        HSource = MassConnector('Water') 
+        HSource.set_properties(fluid = 'Water', T = 70+273.15, p = 2e5, m_dot = 3) 
         
         "Cycle inputs & guesses"
-        inputs = {
-            'm_dot_ref' : 0.45, # kg/s
-            'SC_cd'     : 7,  # K
-            'N_exp'     : 6000, # RPM
-            'T_amb'     : 293, # K
-            'damping_factor_SC' : 0.3
-        }
+        inputs = { 
+            'm_dot_ref' : 0.45, # kg/s 
+            'SC_cd'     : 7,  # K 
+            'N_exp'     : 6000, # RPM 
+            'T_amb'     : 293, # K 
+            'damping_factor_SC' : 0.1 
+            } 
         
         guesses = {
-            'P_low'  : PropsSI("P", "T", CSource.T+10, "Q", 0, fluid),
-            'P_high' : PropsSI("P", "T", HSource.T-10, "Q", 1, fluid)
+            'P_low'  : PropsSI("P", "T", CSource.T+15, "Q", 0, fluid),
+            'P_high' : PropsSI("P", "T", HSource.T-15, "Q", 1, fluid)
         }
         
         orc = off_design_orc(fluid = fluid, CSource = CSource, HSource = HSource, guesses = guesses, inputs = inputs, exp_params=exp_params, evap_SWEP_model = evap_SWEP_model, cond_SWEP_model = cond_SWEP_model, pump_params=pump_params)
-        orc.solve(method="wegstein", max_iter=100)
+        orc.solve(method="wegstein", max_iter=100, root_tol = 1e-5, tol=1e-4)
         
         orc.plot_cycle_Ts()
     

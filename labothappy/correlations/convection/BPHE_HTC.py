@@ -9,7 +9,7 @@ Created on Thu Nov  5 10:51:41 2026
 
 from labothappy.correlations.convection.BPHE_HTC_correlation_bank import (
     chevron_deg, BPHE_sinnott_SP_HTC, BPHE_martin_SP_HTC, BPHE_kumar_SP_HTC,
-    BPHE_thonon_SP_HTC, BPHE_muley_manglik_SP_HTC, BPHE_khan_khan_SP_HTC)
+    BPHE_thonon_SP_HTC, BPHE_muley_manglik_SP_HTC, BPHE_khan_khan_SP_HTC, BPHE_water_plate_SP_HTC)
 
 _BPHE_SP_HTC = {
     'Sinnott': BPHE_sinnott_SP_HTC,
@@ -18,6 +18,7 @@ _BPHE_SP_HTC = {
     'Muley_Manglik': BPHE_muley_manglik_SP_HTC,
     'Martin': BPHE_martin_SP_HTC,
     'Khan_Khan': BPHE_khan_khan_SP_HTC,
+    'Water_plate': BPHE_water_plate_SP_HTC,   # water side only (Longo & Gasparella 2007)
 }
 # These need cond['mu_w']; Martin treats it as optional.
 _NEEDS_MU_W = {'Sinnott', 'Kumar', 'Muley_Manglik'}
@@ -200,6 +201,7 @@ def BPHE_HTC(AS, geom, cond, flow_state, choices=None):
 # (correlation_warnings.parameters_by_removal) and by reading the code.
 _REQUIRED_PARAMETERS = {
     'Sinnott': (),
+    'Water_plate': (),
     'Kumar': (),
     'Thonon': (),
     'Muley_Manglik': (),

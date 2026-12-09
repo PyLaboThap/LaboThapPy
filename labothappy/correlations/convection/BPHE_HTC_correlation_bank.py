@@ -137,6 +137,81 @@ def BPHE_sinnott_SP_HTC(AS, geom, cond):
     
     return h_conv
 
+def BPHE_water_plate_SP_HTC(AS, geom, cond):
+    """
+    Single-phase heat transfer coefficient for the water side of a brazed plate heat exchanger.
+
+    Reference
+    ---------
+    Longo, G.A., Gasparella, A. (2007). Refrigerant R134a vaporisation heat transfer and
+    pressure drop inside a small brazed plate heat exchanger. International Journal of
+    Refrigeration 30, 821-830 (water-side calibration).
+    TODO: equation, Re range and test geometry not checked in the paper (not in LOGS/papers);
+    equation taken from the former labothappy water_plate_HTC.
+
+    Parameters
+    ----------
+    AS : CoolProp.AbstractState
+        Fluid state object. Kept for common signature.
+    geom : dict
+        Geometry dictionary with key:
+        - 'Dh' : hydraulic diameter of the channel [m]
+    cond : dict
+        Operating conditions with keys:
+        - 'G' : mass flux in ONE channel [kg/(m2 s)]
+        - 'mu' : dynamic viscosity (bulk water) [Pa s]
+        - 'Pr' : Prandtl number (bulk water) [-]
+        - 'k' : thermal conductivity (bulk water) [W/(m K)]
+        - 'fluid' : fluid name (optional) [str]
+
+    Returns
+    -------
+    h : float
+        Heat transfer coefficient [W/(m2 K)].
+
+    Definitions
+    -----------
+    Reynolds number based on the channel hydraulic diameter Dh with the mass flux of ONE channel.
+    Bulk properties used.
+    No wall-viscosity correction.
+    Registered as 'Water_plate' in BPHE_HTC (single phase).
+
+    Validity
+    --------
+    TODO: validity range (Re, Pr, geometry) to be read in the paper.
+    Valid for water. Emits a ValidityRangeWarning if the fluid is not water.
+    Draft by gemini (1st attempt), reviewed by Claude, 2026-12-09.
+    """
+    # 1) Condition Extraction
+    G = cond['G']
+    mu = cond['mu']
+    Pr = cond['Pr']
+    k = cond['k']
+
+    # 2) Geometry Parameters
+    Dh = geom['Dh']
+
+    # 3) Reynolds number on the channel hydraulic diameter Dh with the mass flux of ONE channel
+    Re = G * Dh / mu
+
+    # 4) Nusselt number (Longo & Gasparella 2007, water-side calibration)
+    Nu = 0.277 * (Re ** 0.766) * (Pr ** 0.333)
+
+    # 5) Heat transfer coefficient
+    h = Nu * k / Dh
+
+    # 6) Fluid validation check
+    fluid = cond.get('fluid')
+    if fluid is not None:
+        fluid_lower = str(fluid).lower()
+        if 'water' not in fluid_lower:
+            warnings.warn(
+                f"water_plate: correlation calibrated for WATER, used for {fluid}",
+                ValidityRangeWarning
+            )
+
+    return h
+
 def BPHE_kumar_SP_HTC(AS, geom, cond):
     """Kumar, H., The Plate Heat Exchanger: Construction and Design,
     IChemE Symp. Ser. 86, 1275-1288, 1984.
