@@ -414,10 +414,21 @@ class EjectorCstEff(BaseComponent):
         self.ex.set_m_dot(m_dot_ex)
 
     def print_results(self):
-        print("=== Expander Results ===")
+        print("=== Ejector Results ===")
+        
+        print(f"  - h_su_1: {self.su_1.h} [J/kg]")
+        print(f"  - T_su_1: {self.su_1.T} [K]")
+        print(f"  - P_su_1: {self.su_1.p} [Pa]")
+        print("=========================")
+        
+        print(f"  - h_su_2: {self.su_2.h} [J/kg]")
+        print(f"  - T_su_2: {self.su_2.T} [K]")
+        print(f"  - P_su_2: {self.su_2.p} [Pa]")
+        print("=========================")
+        
         print(f"  - h_ex: {self.ex.h} [J/kg]")
         print(f"  - T_ex: {self.ex.T} [K]")
-        print(f"  - W_dot_exp: {self.W.W_dot} [W]")
+        print(f"  - P_ex: {self.ex.p} [Pa]")
         print("=========================")
 
     def print_states_connectors(self):

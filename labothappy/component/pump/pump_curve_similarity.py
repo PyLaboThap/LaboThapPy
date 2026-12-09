@@ -346,7 +346,8 @@ class PumpCurveSimilarity(BaseComponent):
         # Flag if the equivalent point lies outside the manufacturer curves
         if V_dot_eq < V_dot_rated[0] or V_dot_eq > V_dot_rated[-1]:
             self.V_dot_flag = 1
-            print("Warning: equivalent flow outside curve range, results are extrapolated.")
+            if self.print_flag:
+                print("Warning: equivalent flow outside curve range, results are extrapolated.")
 
         # 2. Head: rated head at V_dot_eq, scaled to actual speed (H ~ N²)
         self.Delta_H = float(H_interp(V_dot_eq)) * s**2
@@ -515,9 +516,12 @@ class PumpCurveSimilarity(BaseComponent):
 
     def update_connectors(self, h_ex, w_pp, W_dot_pp):
         """Update the connectors with the calculated values."""
+        # exhaust pressure: input in modes P_N / P_M, computed by solve_MN in mode M_N (before 2026-12-09:
+        # inputs['P_ex'], KeyError in mode M_N)
+        P_ex = self.ex.p
         self.ex.reset()
 
-        self.ex.set_p(self.inputs['P_ex'])        
+        self.ex.set_p(P_ex)
         self.ex.set_h(h_ex)
         self.ex.set_fluid(self.su.fluid)
         self.ex.set_m_dot(self.su.m_dot)

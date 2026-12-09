@@ -220,21 +220,29 @@ def off_design_orc(fluid, CSource, HSource, guesses, inputs, exp_params, evap_SW
         
     # 7) Set inputs and guesses
     P_low = guesses["P_low"]
-    P_high = guesses["P_high"]
     
     SC_cd = inputs["SC_cd"]
-    m_dot_ref = inputs["m_dot_ref"]
     T_amb = inputs["T_amb"]
     N_exp = inputs["N_exp"]
+    N_pp = inputs["N_pp"]
+    m_dot_guess = guesses["m_dot"]
     
     T_sat_LP_guess = PropsSI("T", "P", P_low, "Q", 0.5, fluid)
 
     h_SC_guess = PropsSI("H", "P", P_low, "T", T_sat_LP_guess - SC_cd, fluid)
 
-    orc.set_cycle_guess(target="Pump:su", m_dot = m_dot_ref, h=h_SC_guess, p=P_low)
-    orc.set_cycle_guess(target="Pump:ex", p=P_high)
+    # Rotational speeds of the pump and of the expander are INPUTS (fixed properties), 2026-12-09.
+    # Before: pump and expander in 'P_M' mode (m_dot imposed, both speeds computed) and the high pressure
+    # was never updated (it stayed at its guess). Now:
+    #   - pump 'M_N'     : (P_su, h_su, m_dot, N_pp)        -> P_ex = high pressure (head curve)
+    #   - expander 'P_N' : (P_su, h_su, P_ex, N_exp, T_amb) -> m_dot (swallowing capacity)
+    # The flow rate (guess at the pump inlet) is updated by substitution with the expander flow rate,
+    # the high pressure is the pump outlet, the low pressure is the iteration variable on the subcooling.
+    orc.set_fixed_properties(target="Pump:W", N_rot = N_pp)
+    orc.set_fixed_properties(target="Expander:W", N_rot = N_exp)
 
-    orc.set_cycle_guess(target="Expander:W", N_rot = N_exp)
+    orc.set_cycle_guess(target="Pump:su", m_dot = m_dot_guess, h=h_SC_guess, p=P_low)
+
     orc.set_cycle_guess(target="Expander:Q_amb", T_amb=T_amb)
     orc.set_cycle_guess(target="Expander:ex",    p=P_low)
 
@@ -273,11 +281,11 @@ if __name__ == "__main__":
             'C_loss'      : 1.13, 
             'rv_in'       : 1.7, 
             'V_s'         : 3*0.0000712, 
-            'mode'        :'P_M',
+            'mode'        :'P_N',   # N_rot and P_ex given, m_dot computed (before 2026-12-09: 'P_M')
             'T_amb'       : 293, 
             } 
         
-        # Evaporator
+        # Evaporator 
         evap_SWEP_model = "P200THx140/1P_Evaporator"
         
         # Condenser 
@@ -290,7 +298,7 @@ if __name__ == "__main__":
             'eta_is_curve'  : np.array([0.45, 0.59, 0.69, 0.75, 0.79, 0.79, 0.75]),  # eff peaks near mid-flow 
             'NPSH_r_curve'  : np.array([1.1, 1.1, 1.4, 1.8, 2, 3, 4.7]),  # m, increases again near max flow 
             'N_rot_rated'   : 2900, # RPM 
-            'mode'          : "P_M" 
+            'mode'          : "M_N"  # N_rot and m_dot given, P_ex computed (before 2026-12-09: "P_M")
             } 
         
         "Sources" 
@@ -302,20 +310,31 @@ if __name__ == "__main__":
         
         "Cycle inputs & guesses"
         inputs = { 
-            'm_dot_ref' : 0.45, # kg/s 
             'SC_cd'     : 7,  # K 
             'N_exp'     : 6000, # RPM 
+            'N_pp'      : 1700, # RPM (pump speed, input since 2026-12-09; former m_dot_ref = 0.45 kg/s
+                                #      gave N_pp = 1684 rpm)
             'T_amb'     : 293, # K 
-            'damping_factor_SC' : 0.1 
+            'damping_factor_SC' : 0.1,
             } 
         
         guesses = {
-            'P_low'  : PropsSI("P", "T", CSource.T+15, "Q", 0, fluid),
-            'P_high' : PropsSI("P", "T", HSource.T-15, "Q", 1, fluid)
+            # P_low: with N_pp imposed, P_high = P_low + pump head. A too high P_low guess (CSource.T+20:
+            # 1.55 bar instead of 1.22) gives a P_high at which the expander swallows more than the
+            # evaporator can vaporise: the expander floods and the flow rate runs away (no convergence)
+            'P_low'  : PropsSI("P", "T", CSource.T+12, "Q", 0, fluid),
+            'm_dot'  : 0.45, # kg/s, guess only (computed by the expander)
+            # P_high: no longer a guess (pump outlet)
         }
         
         orc = off_design_orc(fluid = fluid, CSource = CSource, HSource = HSource, guesses = guesses, inputs = inputs, exp_params=exp_params, evap_SWEP_model = evap_SWEP_model, cond_SWEP_model = cond_SWEP_model, pump_params=pump_params)
         orc.solve(method="wegstein", max_iter=100, root_tol = 1e-5, tol=1e-4)
+
+        # With the pump speed imposed, a too high N_pp (e.g. 1900 rpm here) has no superheated solution: the
+        # expander floods (two-phase inlet) and the loop ends at a non-physical state (very high flow rate)
+        expander_su = orc.components["Expander"].model.su
+        if expander_su.SH is None or expander_su.SH <= 0:
+            print("WARNING: expander inlet not superheated (flooded expander): lower the pump speed N_pp.")
         
         orc.plot_cycle_Ts()
     

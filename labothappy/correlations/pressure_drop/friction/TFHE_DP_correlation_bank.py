@@ -17,8 +17,9 @@ import warnings
 import numpy as np
 from labothappy.correlations.convection.correlation_warnings import ValidityRangeWarning
 
-_NEEDED = ('D_t_o', 'L_t', 'D_f_o', 't_f', 'f_density', 'n_t', 'n_rows', 'n_passes', 'w',
-           'P_V', 'P_H')
+_NEEDED = ('D_t_o', 'L_t', 'D_f_o', 't_f', 'f_density', 'n_t', 'n_rows', 'n_passes', 'w')
+# tube pitches (2026-12-09): 'P_V' and 'P_H' if both given ('PR' ignored), otherwise 'PR'
+# (S1 = S2 = PR * D_t_o)
 
 
 def TFHE_pismennyi_DP(AS, geom, cond):
@@ -42,8 +43,10 @@ def TFHE_pismennyi_DP(AS, geom, cond):
         - 'n_t' : float, total number of tubes [-]
         - 'n_rows' : float, rows per pass [-]
         - 'n_passes' : float, passes [-]
-        - 'P_V' : float, transverse tube pitch S1 [m]
-        - 'P_H' : float, longitudinal tube pitch S2 [m]
+        - tube pitches, EITHER:
+          'P_V' and 'P_H' : float, transverse pitch S1 and longitudinal pitch S2 [m] ('PR' ignored)
+          OR 'PR' : float, pitch ratio (S1 / D_t_o = S2 / D_t_o) [-] (used when P_V / P_H are not
+          both given)
         - 'theta' : float, optional, layout angle [deg]: 0 or 90 (in-line), 30, 45 or 60
           (staggered) (default 45)
         - 'fin_type' : str, optional, 'Annular' (default) or 'Square' (case insensitive)
@@ -88,6 +91,9 @@ def TFHE_pismennyi_DP(AS, geom, cond):
     # Check for missing keys in geom and cond
     miss = [k for k in _NEEDED if k not in geom]
     miss = miss + [k for k in ('m_dot', 'rho', 'mu') if k not in cond]
+    pitches_given = 'P_V' in geom and 'P_H' in geom
+    if not pitches_given and 'PR' not in geom:
+        miss = miss + ["'P_V' and 'P_H' (or 'PR')"]
     if miss:
         raise KeyError(f"TFHE DP: missing {miss} in geom / cond.")
 
@@ -113,8 +119,13 @@ def TFHE_pismennyi_DP(AS, geom, cond):
     n_t = geom['n_t']
     n_rows = geom['n_rows']
     n_passes = geom['n_passes']
-    S1 = geom['P_V']
-    S2 = geom['P_H']
+    # Tube pitches: P_V / P_H (PR ignored), otherwise PR
+    if pitches_given:
+        S1 = geom['P_V']
+        S2 = geom['P_H']
+    else:
+        S1 = geom['PR'] * d
+        S2 = geom['PR'] * d
 
     s_r = 1 / f_density
     l_r = (D_f_o - d) / 2

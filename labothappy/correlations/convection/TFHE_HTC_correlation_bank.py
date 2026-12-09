@@ -273,7 +273,10 @@ def TFHE_pismennyi_annular_HTC(AS, geom, cond):
         - 'n_rows' : float or int, number of tube rows [-]
         - 'n_passes' : float or int, number of tube passes [-]
         - 'w' : float, bundle width [m]
-        - 'PR' : float, pitch ratio (S1 / D_t_o = S2 / D_t_o) [-]
+        - tube pitches, EITHER:
+          'P_V' and 'P_H' : float, transverse pitch S1 and longitudinal pitch S2 [m] ('PR' ignored)
+          OR 'PR' : float, pitch ratio (S1 / D_t_o = S2 / D_t_o) [-] (used when P_V / P_H are not
+          both given)
         - 'n_parallel' : float or int, optional, number of parallel paths [-]
     cond : dict
         Operating conditions dictionary containing:
@@ -294,7 +297,12 @@ def TFHE_pismennyi_annular_HTC(AS, geom, cond):
     Handbook for Transversely Finned Tube Heat Exchanger Design. Academic Press (Elsevier),
     ISBN 978-0-12-804397-4. Chapter 2: Eqs. 2.3, 2.10-2.37.
     """
-    _need(geom, cond, ('PR',))
+    # Tube pitches: P_V and P_H if both given, otherwise PR (before 2026-12-09 PR was always required)
+    pitches_given = 'P_V' in geom and 'P_H' in geom
+    if not pitches_given and 'PR' not in geom:
+        raise KeyError("TFHE HTC Pis'mennyi: give the tube pitches 'P_V' and 'P_H' [m], or the pitch "
+                       "ratio 'PR' [-].")
+    _need(geom, cond)
 
     d = geom['D_t_o']
     delta = geom['t_f']
@@ -319,8 +327,8 @@ def TFHE_pismennyi_annular_HTC(AS, geom, cond):
     fin_term = (D_fin ** 2.0) - (d ** 2.0) + 2.0 * D_fin * delta
     Psi_f = fin_term / (2.0 * d * s_r) + 1.0 - delta / s_r
 
-    # Transverse pitch S1 and longitudinal pitch S2 from PR or P_V/P_H
-    if 'P_V' in geom and 'P_H' in geom:
+    # Transverse pitch S1 and longitudinal pitch S2: P_V / P_H (PR ignored), otherwise PR
+    if pitches_given:
         S1 = geom['P_V']
         S2 = geom['P_H']
     else:
@@ -355,8 +363,10 @@ def TFHE_pismennyi_square_HTC(AS, geom, cond):
         - 'n_rows' : float or int, number of tube rows [-]
         - 'n_passes' : float or int, number of tube passes [-]
         - 'w' : float, bundle width [m]
-        - 'P_V' : float, transverse pitch S1 [m]
-        - 'P_H' : float, longitudinal pitch S2 [m]
+        - tube pitches, EITHER:
+          'P_V' and 'P_H' : float, transverse pitch S1 and longitudinal pitch S2 [m] ('PR' ignored)
+          OR 'PR' : float, pitch ratio (S1 / D_t_o = S2 / D_t_o) [-] (used when P_V / P_H are not
+          both given)
         - 'n_parallel' : float or int, optional, number of parallel paths [-]
     cond : dict
         Operating conditions dictionary containing:
@@ -377,7 +387,12 @@ def TFHE_pismennyi_square_HTC(AS, geom, cond):
     Handbook for Transversely Finned Tube Heat Exchanger Design. Academic Press (Elsevier),
     ISBN 978-0-12-804397-4. Chapter 2: Eqs. 2.4, 2.10-2.37.
     """
-    _need(geom, cond, ('P_V', 'P_H'))
+    # Tube pitches: P_V and P_H if both given, otherwise PR (2026-12-09, same rule as the annular fins)
+    pitches_given = 'P_V' in geom and 'P_H' in geom
+    if not pitches_given and 'PR' not in geom:
+        raise KeyError("TFHE HTC Pis'mennyi: give the tube pitches 'P_V' and 'P_H' [m], or the pitch "
+                       "ratio 'PR' [-].")
+    _need(geom, cond)
 
     d = geom['D_t_o']
     delta = geom['t_f']
@@ -402,9 +417,13 @@ def TFHE_pismennyi_square_HTC(AS, geom, cond):
     fin_term = (c_sq ** 2.0) - 0.785 * (d ** 2.0) + 2.0 * c_sq * delta
     Psi_f = 2.0 * fin_term / (pi * d * s_r) + 1.0 - delta / s_r
 
-    # Transverse pitch S1 and longitudinal pitch S2
-    S1 = geom['P_V']
-    S2 = geom['P_H']
+    # Transverse pitch S1 and longitudinal pitch S2: P_V / P_H (PR ignored), otherwise PR
+    if pitches_given:
+        S1 = geom['P_V']
+        S2 = geom['P_H']
+    else:
+        S1 = geom['PR'] * d
+        S2 = geom['PR'] * d
 
     # Equivalent diameter for square fins D = 1.13 * c_sq
     D_fin_eff = 1.13 * c_sq

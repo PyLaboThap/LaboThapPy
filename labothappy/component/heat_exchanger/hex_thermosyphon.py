@@ -20,6 +20,10 @@ from labothappy.correlations.heat_pipe.HP_h_coeffs import fg_radiative_htc_corr,
 # crossflow, global dispatchers (HTX_Type 'TFHE', side 'fin', finned = 0 -> bare_tube_bank_HTC / _DP)
 from labothappy.correlations.convection.heat_transfer_coefficient_dispatch import heat_transfer_coefficient
 from labothappy.correlations.pressure_drop.pressure_drop_dispatch import pressure_drop
+# friction + momentum + gravity of one column of a bank (2026-12-09)
+from labothappy.correlations.pressure_drop.pressure_drop_dispatch import cell_pressure_drop
+# minimum free flow area and face area of a bank (momentum term of the tube banks, Kays & London)
+from labothappy.toolbox.heat_exchangers.hex_MB_charge_sensitive.hex_geometry import TFHEGeometry
 # critical heat flux and wall superheat at it (bound of the condenser wall temperature, boiling curve)
 from labothappy.correlations.convection.bare_tube_bank_HTC_correlation_bank import tube_pool_boiling_CHF
 
@@ -69,6 +73,23 @@ class HexThermosyphon(BaseComponent):
         pitch_T, pitch_L (float): Transverse and longitudinal tube pitch ratios [-].
         D_chimney (float): Chimney diameter for flue gas outlet [m].
         Bank_side (str): Bank side configuration (optional/advanced).
+        Pressure drop (optional parameters, 2026-12-09):
+        Corr_DP_H, Corr_DP_C: bank pressure drop correlation of the flue gas / working fluid (bare tube bank:
+            'Zukauskas' single phase, 'Ishihara' two phase; name, dict or None = automatic)
+        C_DP_ON (bool): pressure drop of the working fluid (default True; False: outlet pressure = inlet)
+        dz_H, dz_C (float): elevation change of the flue gas / working fluid across the whole bank, from its
+            inlet to its outlet [m] (> 0 upward, default 0: horizontal crossflow)
+
+    **Pressure drops** (2026-12-09):
+        Flue gas: inlet / outlet nozzles (chimney <-> casing, as before) + per column: friction (bank
+        correlation / N_col, as before) + gravity (dz_H / N_col), in the equations of a tube, + momentum of the
+        column (Kays & London form for tube banks, G on the minimum free flow area, column temperatures),
+        added in System after the column.
+        Working fluid (new; before: no pressure drop): per column friction + momentum + gravity (same terms,
+        cell_pressure_drop). The pressure profile of the working fluid used for its states is the one of the
+        previous evaluation of System (lagged by one bisection iteration; first evaluation: inlet pressure).
+        No inlet / outlet nozzle on the working fluid side (no casing geometry). Results: DP_h, DP_c [Pa],
+        P_c (working fluid pressure at the column boundaries, index 0 = outlet), DP_c_columns.
     
     **Inputs**:
 
@@ -592,9 +613,16 @@ class HexThermosyphon(BaseComponent):
                   'k': self.AS_H.conductivity(), 'Pr': self.AS_H.Prandtl()}
         h_c_e_o = heat_transfer_coefficient(self.AS_H, self.geom_ext_H, cond_H, self.params.get('Corr_HTC_H'))
 
-        # pressure drop of the whole gas bank at the state of this column, divided by the number of columns
+        # pressure drop of the flue gas across this column: friction of the whole gas bank at the state of this
+        # column divided by the number of columns (as before) + gravity (dz_H / n_rows, 2026-12-09). The
+        # momentum term is added per COLUMN in System (here T_e_o_ex is the gas temperature after ONE tube).
+        cond_H['G'] = self.su_H.m_dot/self.geom_ext_H['A_min']
+        dz_column = self.params.get('dz_H', 0.0)/n_rows
         self.AS_H.update(CP.PT_INPUTS, P_evap_su, T_m_h)
-        DP_evap = pressure_drop(self.AS_H, self.geom_ext_H, cond_H, self.params.get('Corr_DP_H'))/n_rows
+        h_gas_mean = self.AS_H.hmass()
+        terms = cell_pressure_drop(self.AS_H, self.geom_ext_H, cond_H, self.params.get('Corr_DP_H'), 1.0/n_rows,
+                                   h_gas_mean, h_gas_mean, dz_column, 'Homogeneous')
+        DP_evap = terms['friction'] + terms['gravity']
 
         return h_c_o, h_c_e_o, DP_evap, flag_1_phase
 
@@ -880,6 +908,32 @@ class HexThermosyphon(BaseComponent):
 #%%            
 
     # With compressor speed and mass flow rate known
+    def working_fluid_column_DP(self, h_in, h_out, p):
+        """Pressure drop of the working fluid across ONE column of condensers [Pa] (2026-12-09): friction of
+        the whole bank / N_col + momentum (Kays & London, G on the minimum free flow area) + gravity (dz_C / N_col),
+        cell_pressure_drop. h_in, h_out : working fluid enthalpies at the column inlet / outlet in its flow
+        direction [J/kg]; p : pressure of the column [Pa]. Single phase: 'Zukauskas' by default; two phase
+        (heated working fluid: 'EVAP'): 'Ishihara' by default (params Corr_DP_C)."""
+        n_rows = self.geom_ext_C['n_rows']
+        h_mean = 0.5*(h_in + h_out)
+        G = self.su_C.m_dot/self.geom_ext_C['A_min']
+        self.AS_C.update(CP.HmassP_INPUTS, h_mean, p)
+        x_mean = -1.0
+        try:
+            x_mean = self.AS_C.Q()
+        except ValueError:
+            x_mean = -1.0
+        if 0.0 < x_mean < 1.0:
+            cond = {'side': 'fin', 'flow_state': 'EVAP', 'phase': 'two-phase', 'm_dot': self.su_C.m_dot,
+                    'p': p, 'x': x_mean, 'G': G}
+        else:
+            cond = {'side': 'fin', 'flow_state': 'SP', 'phase': 'liquid', 'm_dot': self.su_C.m_dot,
+                    'p': p, 'G': G, 'rho': self.AS_C.rhomass(), 'mu': self.AS_C.viscosity()}
+        dz_column = self.params.get('dz_C', 0.0)/n_rows
+        terms = cell_pressure_drop(self.AS_C, self.geom_ext_C, cond, self.params.get('Corr_DP_C'), 1.0/n_rows,
+                                   h_in, h_out, dz_column, 'Homogeneous')
+        return terms['friction'] + terms['momentum'] + terms['gravity']
+
     def System(self, h_wf_out_guess, T_wf_out_guess):
 
         "1) Tube matrix parameters"
@@ -918,6 +972,18 @@ class HexThermosyphon(BaseComponent):
         self.geom_ext_H['L_t'] = self.L_e
         self.geom_ext_C = dict(geom_bank)
         self.geom_ext_C['L_t'] = self.L_c
+        # minimum free flow area and face area of each bank (momentum term of the pressure drop, 2026-12-09)
+        for geom_ext in (self.geom_ext_H, self.geom_ext_C):
+            A_min, A_face = TFHEGeometry._bank_flow_areas(geom_ext)
+            geom_ext['A_min'] = A_min
+            geom_ext['A_face'] = A_face
+
+        # Working fluid pressure at the column boundaries (index 0 = outlet, index N_col = inlet), from the
+        # pressure drops of the previous evaluation of System (lagged; first evaluation: no pressure drop)
+        lag = getattr(self, '_DP_c_from_inlet', None)
+        if lag is None or len(lag) != self.N_col + 1:
+            lag = np.zeros(self.N_col + 1)
+        self.P_c_used = self.su_C.p - lag
     
         # Evaporator
         self.W_casing = self.params['W_core']  # [m] : cross-sectional width of thermosyphon evaporator
@@ -966,7 +1032,7 @@ class HexThermosyphon(BaseComponent):
         DP_gas_nozzle_vect = DP_gas_nozzle
         
         "2.3) Evaporating Working Fluid"     
-        self.AS_C.update(CP.HmassP_INPUTS, h_wf_out_guess, self.su_C.p)
+        self.AS_C.update(CP.HmassP_INPUTS, h_wf_out_guess, self.P_c_used[0])
         self.T_c[0] = self.AS_C.T()
             
         H_casing = self.L_c + 0.02  # [m] height of oil divergent
@@ -995,13 +1061,16 @@ class HexThermosyphon(BaseComponent):
         A_cond_total = self.N_col*self.N_tubes_row*np.pi*self.L_c*self.params['D_o']
         self.q_c_o_mean = Q_guess/A_cond_total
 
+        self.DP_c_columns = np.zeros(self.N_col)
         for i in range(self.N_col):
+            # working fluid pressure of the column: mean of its boundaries (lagged profile)
+            P_c_column = 0.5*(self.P_c_used[i] + self.P_c_used[i+1])
             R_tot_tube_mean = 0
             R_e_o_mean = 0
             R_c_o_mean = 0
 
             try:
-                (Q_dot_tube[i], self.T_wc_o[i], self.T_we_o[i], self.P_HP_h[i], self.T_HP_h[i], self.P_h[i+1], self.R_tot_tube[i], self.R_e_o[i], self.R_c_o[i]) = self.thermosyphon_model(vect_init, self.T_h[i], self.T_c[i], self.P_h[i], self.su_C.p, u_h, self.su_H.m_dot, u_wf_in, self.su_C.m_dot, self.h_c[i])  # call of the model for one tube
+                (Q_dot_tube[i], self.T_wc_o[i], self.T_we_o[i], self.P_HP_h[i], self.T_HP_h[i], self.P_h[i+1], self.R_tot_tube[i], self.R_e_o[i], self.R_c_o[i]) = self.thermosyphon_model(vect_init, self.T_h[i], self.T_c[i], self.P_h[i], P_c_column, u_h, self.su_H.m_dot, u_wf_in, self.su_C.m_dot, self.h_c[i])  # call of the model for one tube
             except ValueError:
                 # The start from the previous column failed (e.g. the working fluid starts boiling: its HTC jumps).
                 # New consistent start: thermosyphon at T_HP = T_c + 0.25 (T_h - T_c), P_HP = saturation pressure
@@ -1015,7 +1084,7 @@ class HexThermosyphon(BaseComponent):
                     P_HP_0 = self.AS_HP_sigma.p()
                 vect_init = (P_HP_0, P_HP_0, 1000, vect_init[3], T_HP_0, T_HP_0, T_HP_0 - 5, T_HP_0 - 5, T_HP_0 - 5,
                              T_HP_0 + 10, T_HP_0 + 10, T_HP_0 + 10, 0, self.T_c[i], self.T_h[i], self.P_h[i], vect_init[16])
-                (Q_dot_tube[i], self.T_wc_o[i], self.T_we_o[i], self.P_HP_h[i], self.T_HP_h[i], self.P_h[i+1], self.R_tot_tube[i], self.R_e_o[i], self.R_c_o[i]) = self.thermosyphon_model(vect_init, self.T_h[i], self.T_c[i], self.P_h[i], self.su_C.p, u_h, self.su_H.m_dot, u_wf_in, self.su_C.m_dot, self.h_c[i])
+                (Q_dot_tube[i], self.T_wc_o[i], self.T_we_o[i], self.P_HP_h[i], self.T_HP_h[i], self.P_h[i+1], self.R_tot_tube[i], self.R_e_o[i], self.R_c_o[i]) = self.thermosyphon_model(vect_init, self.T_h[i], self.T_c[i], self.P_h[i], P_c_column, u_h, self.su_H.m_dot, u_wf_in, self.su_C.m_dot, self.h_c[i])
                         
             DP_h = DP_h + self.P_h[i]-self.P_h[i+1]
     
@@ -1025,17 +1094,33 @@ class HexThermosyphon(BaseComponent):
     
             cp_h = self.AS_H.cpmass()
             self.T_h[i+1] = self.T_h[i] - self.Q_dot_row[i]/(cp_h*self.su_H.m_dot)
+
+            # momentum pressure change of the flue gas across the column (2026-12-09), Kays & London form for
+            # tube banks: (1 + sigma^2)/2 G^2 (1/rho_out - 1/rho_in), sigma = A_min / A_face (< 0 when cooled)
+            rho_h_in = self.AS_H.rhomass()
+            self.AS_H.update(CP.PT_INPUTS, self.P_h[i+1], self.T_h[i+1])
+            rho_h_col_out = self.AS_H.rhomass()
+            G_gas = self.su_H.m_dot/self.geom_ext_H['A_min']
+            sigma = self.geom_ext_H['A_min']/self.geom_ext_H['A_face']
+            DP_momentum = 0.5*(1 + sigma**2)*G_gas**2*(1/rho_h_col_out - 1/rho_h_in)
+            self.P_h[i+1] = self.P_h[i+1] - DP_momentum
+            self.AS_H.update(CP.PT_INPUTS, self.P_h[i], self.T_h[i])
             
             self.h_c[i+1] = self.h_c[i] - self.Q_dot_row[i]/self.su_C.m_dot
             
             try:
-                self.AS_C.update(CP.HmassP_INPUTS, self.h_c[i+1], self.su_C.p)
+                self.AS_C.update(CP.HmassP_INPUTS, self.h_c[i+1], self.P_c_used[i+1])
                 self.T_c[i+1] = self.AS_C.T()
             except:
-                T_current = CP.PropsSI('T', 'H', self.h_c[i+1]-1000, 'P', self.su_C.p, self.su_C.fluid)
+                T_current = CP.PropsSI('T', 'H', self.h_c[i+1]-1000, 'P', self.P_c_used[i+1], self.su_C.fluid)
                 # self.AS_C.update(CP.HmassP_INPUTS, self.h_c[i+1]-10, self.su_C.p)
                 self.T_c[i+1] = T_current
                 
+            # pressure drop of the working fluid across this column (2026-12-09); its flow goes from column
+            # boundary i+1 (inlet side) to i (outlet side)
+            if self.params.get('C_DP_ON', True):
+                self.DP_c_columns[i] = self.working_fluid_column_DP(self.h_c[i+1], self.h_c[i], P_c_column)
+
             R_tot_tube_mean = R_tot_tube_mean + self.R_tot_tube[i]
             R_e_o_mean = R_e_o_mean + self.R_e_o[i]
             R_c_o_mean = R_c_o_mean + self.R_c_o[i]
@@ -1043,6 +1128,13 @@ class HexThermosyphon(BaseComponent):
             vect_init = (self.P_HP_h[i],self.P_HP_h[i],1000,Q_dot_tube[i],self.T_HP_h[i],self.T_HP_h[i],self.T_wc_o[i],self.T_wc_o[i],self.T_wc_o[i],self.T_we_o[i],self.T_we_o[i],self.T_we_o[i], 0, self.T_c[i+1], self.T_h[i+1], self.P_h[i+1], self.R_tot_tube[i])
                         # P_HP_c, P_HP_h, Q_dot_axial, Q_dot_radial, T_HP_c, T_HP_h, T_wc, T_wc_i, T_wc_o, T_we, T_we_i, T_we_o, DP_v, T_c_o_ex, T_e_o_ex, P_evap_ex, R_tube_tot
                 
+        # working fluid pressure profile of this evaluation (inlet = su_C.p at index N_col), kept for the next one
+        self.P_c = np.zeros(self.N_col + 1)
+        self.P_c[self.N_col] = self.su_C.p
+        for i in range(self.N_col - 1, -1, -1):
+            self.P_c[i] = self.P_c[i+1] - self.DP_c_columns[i]
+        self._DP_c_from_inlet = self.su_C.p - self.P_c
+
         self.AS_H.update(CP.PT_INPUTS, self.P_h[-1], self.T_h[-1])
         rho_h_out = self.AS_H.rhomass()
         
@@ -1081,9 +1173,11 @@ class HexThermosyphon(BaseComponent):
         self.AS_HP = CP.AbstractState('BICUBIC&HEOS', self.params['HP_fluid']) 
         self.AS_HP_sigma = CP.AbstractState('HEOS', self.params['HP_fluid']) 
         
+        # guesses in increasing order (before 2026-12-09 the swap set both guesses to Tc_out_guess_1:
+        # search interval of zero width)
         if Tc_out_guess_1 > Tc_out_guess_2:
             temp = Tc_out_guess_1
-            Tc_out_guess_2 = Tc_out_guess_1
+            Tc_out_guess_1 = Tc_out_guess_2
             Tc_out_guess_2 = temp
         
         if self.params['arrang'] == "inline":
@@ -1110,8 +1204,13 @@ class HexThermosyphon(BaseComponent):
         # ---- Guess cold outlet state -------------
         
         Tc_out_guess = (Tc_out_guess_1 + Tc_out_guess_2)/2
+
+        # working fluid outlet pressure: inlet pressure at the first evaluation, then the outlet pressure of the
+        # previous evaluation of System (pressure drop, 2026-12-09)
+        self._DP_c_from_inlet = None
+        P_c_out = self.su_C.p
         
-        self.AS_C.update(CP.PT_INPUTS, self.su_C.p, Tc_out_guess)
+        self.AS_C.update(CP.PT_INPUTS, P_c_out, Tc_out_guess)
         hc_out_guess = self.AS_C.hmass() 
     
         # ---- Bisection Iteration to find cold outlet -------------
@@ -1119,8 +1218,11 @@ class HexThermosyphon(BaseComponent):
         while abs(self.res) > res_tol:
                     
             if n_it >= n_it_max:
-                print("No convergence in the fixed number of iterations")
-                # Message (unless mute_print): residual of the same sign at every iteration
+                self.solved = False
+                # Messages unless mute_print (before 2026-12-09 "No convergence" was always printed)
+                if self.print_flag:
+                    print("No convergence in the fixed number of iterations")
+                # residual of the same sign at every iteration: solution outside the search interval
                 if self.print_flag:
                     interval = f"[{Tc_out_bound_low:.2f} ; {Tc_out_bound_high:.2f}] K"
                     if n_res_negative == 0:
@@ -1137,7 +1239,8 @@ class HexThermosyphon(BaseComponent):
                         
             self.res = (self.su_C.h - hc_it)/self.su_C.h
 
-            self.AS_C.update(CP.HmassP_INPUTS, hc_out, self.su_C.p)
+            P_c_out = self.P_c[0]
+            self.AS_C.update(CP.HmassP_INPUTS, hc_out, P_c_out)
     
             if self.res > 0: # h_real > h_est => T_in > T_in,est => T_out > T_out_est => Rise the value of T_out_guess_1            
                 Tc_out_guess_1 = self.AS_C.T()
@@ -1148,7 +1251,7 @@ class HexThermosyphon(BaseComponent):
                 
             Tc_out_guess = (Tc_out_guess_1 + Tc_out_guess_2)/2
             
-            self.AS_C.update(CP.PT_INPUTS, self.su_C.p, Tc_out_guess)
+            self.AS_C.update(CP.PT_INPUTS, P_c_out, Tc_out_guess)
 
             hc_out_guess = self.AS_C.hmass()
     
@@ -1161,7 +1264,11 @@ class HexThermosyphon(BaseComponent):
                 print("T_out_guess :", Tc_out_guess)
                 print("Tc_out_guesses : [", Tc_out_guess_1, " ; ", Tc_out_guess_2, "]")
         
-        self.update_connectors(Th_out, Ph_out, Tc_in)
+        self.update_connectors(Th_out, Ph_out, hc_out)
+        # pressure drops of the two sides [Pa] (flue gas: nozzles + bank; working fluid: bank)
+        self.DP_h = self.su_H.p - Ph_out
+        self.DP_c = self.su_C.p - self.P_c[0]
+        self.solved = True
         
         if abs(self.res) < res_tol and print_flag == 1:
                 print("-------------------------")
@@ -1175,17 +1282,24 @@ class HexThermosyphon(BaseComponent):
                 
     #%%  
     
-    def update_connectors(self, Th_out, Ph_out, Tc_in):
+    def update_connectors(self, Th_out, Ph_out, hc_out):
+        """Outlet connectors and heat connector. Working fluid outlet from (h, p) (2026-12-09; before: set_T of the
+        temperature computed at the working fluid INLET, Tc_in, i.e. an outlet at the inlet temperature, and the
+        heat connector Q_dot was never set)."""
     
         self.ex_H.set_fluid(self.su_H.fluid)
-        self.ex_H.set_m_dot(self.su_H.m_dot)  # Example mass flow rate [kg]
-        self.ex_H.set_T(Th_out) # Example temperature [K]
-        self.ex_H.set_p(Ph_out)  # Example Pressure [Pa]
+        self.ex_H.set_m_dot(self.su_H.m_dot)
+        self.ex_H.set_T(Th_out)
+        self.ex_H.set_p(Ph_out)
     
+        self.ex_C.reset()
         self.ex_C.set_fluid(self.su_C.fluid)
-        self.ex_C.set_m_dot(self.su_C.m_dot)  # Example mass flow rate [kg]
-        self.ex_C.set_T(Tc_in) # Example temperature [K]
-        self.ex_C.set_p(self.su_C.p)  # Example Pressure [Pa]
+        self.ex_C.set_m_dot(self.su_C.m_dot)
+        self.ex_C.set_h(hc_out)       # working fluid outlet enthalpy (outlet end of the columns, index 0)
+        self.ex_C.set_p(self.P_c[0])  # outlet pressure of the working fluid (pressure drop, 2026-12-09)
+
+        # heat rate of the exchanger [W] = sum of the column heat rates
+        self.Q_dot.set_Q_dot(float(np.sum(self.Q_dot_row)))
     
     def plot_disc(self):
         

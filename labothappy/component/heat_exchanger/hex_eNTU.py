@@ -9,6 +9,11 @@ from labothappy.component.base_component import BaseComponent
 
 # In-channel single-phase HTC: pipe correlations on the hydraulic diameter (former gnielinski_pipe_htc)
 from labothappy.correlations.convection.pipe_HTC import pipe_HTC
+# Pressure drop of each side (2026-12-09): friction of the equivalent channel (pipe correlations), momentum,
+# gravity, optional ports
+from labothappy.correlations.pressure_drop.friction.pipe_DP import pipe_DP
+from labothappy.correlations.pressure_drop.momentum import pressure_drop_pipe_momentum
+from labothappy.correlations.pressure_drop.gravity import gravity_pressure_drop
 from labothappy.correlations.heat_exchanger.e_NTU import e_NTU
 
 from labothappy.connector.mass_connector import MassConnector
@@ -16,6 +21,7 @@ from labothappy.connector.heat_connector import HeatConnector
 
 import warnings
 
+import numpy as np
 import CoolProp.CoolProp as CP
 
 class HexeNTU(BaseComponent):
@@ -39,7 +45,8 @@ class HexeNTU(BaseComponent):
 
         - Steady-state operation.
         - No heat loss to the environment.
-        - No pressure drop considered (isenthalpic mixing assumed).
+        - Pressure drop (2026-12-09): optional, per side (H_DP_ON / C_DP_ON, default False = no pressure
+          drop as before). It does not change the heat transfer (properties at the inlet states).
         - Thermophysical properties are evaluated at average temperatures.
         - No phase change within the exchanger.
 
@@ -74,6 +81,25 @@ class HexeNTU(BaseComponent):
             (correlations.convection.pipe_HTC, table 'SP', on the hydraulic diameter Dh of the side and the
             length L). Default 'Gnielinski' (the former gnielinski_pipe_htc); None or 'auto' = automatic
             choice of pipe_HTC (select_pipe_HTC).
+
+        Pressure drop (optional, 2026-12-09):
+        H_DP_ON, C_DP_ON: compute the pressure drop of the side (default False: outlet pressure = inlet)
+        DP_correlation_H, DP_correlation_C: friction correlation of the equivalent channel (pipe_DP names,
+            single phase 'Churchill', 'Haaland', ...; two phase 'Friedel', 'MSH', ...); a name, a dict
+            {'SP': ..., 'EVAP': ..., 'COND': ...} or None / 'auto' (default: automatic choice of pipe_DP)
+        roughness: wall roughness of the channels [m] (default 0, smooth)
+        dz_H, dz_C: elevation change of the side from its inlet to its outlet [m] (> 0 upward, default 0)
+        K_port_H, K_port_C and D_port_H, D_port_C: sum of the local loss coefficients of the inlet + outlet
+            ports [-] (velocity heads, user value) and port diameter [m]; both needed, otherwise no port loss
+
+    **Pressure drop of a side** (when *_DP_ON): DP = friction + momentum + gravity + ports [Pa]
+        friction : pipe_DP over the flow length L on the equivalent channel (diameter Dh of the side,
+                   G = m_dot / A_flow of the side), state at the mean enthalpy of the side and the inlet
+                   pressure (flow state SP, or COND (hot side) / EVAP (cold side) if this state is two-phase)
+        momentum : G^2 (1/rho_out - 1/rho_in), homogeneous (pressure_drop_pipe_momentum)
+        gravity  : g rho_m dz, rho_m averaged between inlet and outlet (gravity_pressure_drop)
+        ports    : K_port G_port^2 / (2 rho_in), G_port = m_dot / (pi D_port^2 / 4)
+        Results: DP_h, DP_c [Pa] and DP_detail = {'H': {'friction', 'momentum', 'gravity', 'ports'}, 'C': {...}}.
 
     **Heat transfer coefficients**: properties at the inlet state of each side (bulk), mass flux
         G = m_dot / A_flow of the side, no wall-viscosity correction (mu_w = mu).
@@ -258,9 +284,24 @@ class HexeNTU(BaseComponent):
             
             Q = eps*Qmax  # Actual heat exchanged
 
-            # --- Set exhaust states (new enthalpies) and link to connectors ---
-            self.ex_H.set_properties(H = self.su_H.h - Q/self.su_H.m_dot, fluid = self.su_H.fluid, m_dot = self.su_H.m_dot, P = self.su_H.p)
-            self.ex_C.set_properties(H = self.su_C.h + Q/self.su_C.m_dot, fluid = self.su_C.fluid, m_dot = self.su_C.m_dot, P = self.su_C.p)
+            # --- Outlet enthalpies ---
+            h_ex_H = self.su_H.h - Q/self.su_H.m_dot
+            h_ex_C = self.su_C.h + Q/self.su_C.m_dot
+
+            # --- Pressure drops (2026-12-09, optional: H_DP_ON / C_DP_ON) ---
+            self.DP_detail = {}
+            for side, AS, su, h_out, key in (('H', self.AS_H, self.su_H, h_ex_H, 'H_DP_ON'),
+                                             ('C', self.AS_C, self.su_C, h_ex_C, 'C_DP_ON')):
+                if self.params.get(key, False):
+                    self.DP_detail[side] = self._side_pressure_drop(side, AS, su, h_out)
+                else:
+                    self.DP_detail[side] = {'friction': 0.0, 'momentum': 0.0, 'gravity': 0.0, 'ports': 0.0}
+            self.DP_h = sum(self.DP_detail['H'].values())
+            self.DP_c = sum(self.DP_detail['C'].values())
+
+            # --- Set exhaust states (new enthalpies, pressures) and link to connectors ---
+            self.ex_H.set_properties(H = h_ex_H, fluid = self.su_H.fluid, m_dot = self.su_H.m_dot, P = self.su_H.p - self.DP_h)
+            self.ex_C.set_properties(H = h_ex_C, fluid = self.su_C.fluid, m_dot = self.su_C.m_dot, P = self.su_C.p - self.DP_c)
 
             self.Q_hex.set_Q_dot(Q)
 
@@ -279,6 +320,68 @@ class HexeNTU(BaseComponent):
                     if param not in self.params:
                         print(f"  - {param}")
     
+    def _side_pressure_drop(self, side, AS, su, h_out):
+        """Pressure drop terms of one side [Pa] (see the class docstring). side : 'H' or 'C'.
+        AS : AbstractState of the side, su : inlet connector, h_out : outlet enthalpy [J/kg]."""
+        p_in = su.p
+        h_in = su.h
+        A_flow = self.params['A_flow_' + side]
+        Dh = self.params['Dh_' + side]
+        G = su.m_dot / A_flow
+
+        # Equivalent channel of the side (as for the heat transfer coefficient), with the roughness
+        geom = {'D_t_i': Dh, 'Dh': Dh, 'L_t': self.params['L'], 'L': self.params['L'],
+                'K': self.params.get('roughness', 0.0)}
+
+        # Friction: state at the mean enthalpy of the side and the inlet pressure
+        h_mean = 0.5 * (h_in + h_out)
+        AS.update(CP.HmassP_INPUTS, h_mean, p_in)
+        x_mean = -1.0
+        if not getattr(self, 'incomp_' + side):
+            try:
+                x_mean = AS.Q()
+            except ValueError:
+                x_mean = -1.0
+        if 0.0 < x_mean < 1.0:
+            # two-phase mean state: condensation on the hot side, evaporation on the cold side
+            if side == 'H':
+                flow_state = 'COND'
+            else:
+                flow_state = 'EVAP'
+            cond = {'G': G, 'm_dot': su.m_dot, 'p': p_in, 'x': x_mean}
+        else:
+            flow_state = 'SP'
+            cond = {'G': G, 'm_dot': su.m_dot, 'p': p_in, 'mu': AS.viscosity(), 'rho': AS.rhomass()}
+        choice = self.params.get('DP_correlation_' + side)
+        if isinstance(choice, dict):
+            choices = choice
+        else:
+            choices = {flow_state: choice}
+        friction = pipe_DP(AS, geom, cond, flow_state, choices)
+
+        # Momentum (acceleration) between the inlet and the outlet, homogeneous flow
+        momentum = pressure_drop_pipe_momentum(AS, G, h_in, h_out, p_in, 'Homogeneous', geom)
+
+        # Gravity: elevation change of the side from its inlet to its outlet
+        dz = self.params.get('dz_' + side, 0.0)
+        gravity = gravity_pressure_drop(AS, h_in, h_out, p_in, dz, 'Homogeneous', geom, G)
+
+        # Ports: user loss coefficient (velocity heads) and port diameter
+        K_port = self.params.get('K_port_' + side)
+        D_port = self.params.get('D_port_' + side)
+        ports = 0.0
+        if K_port is not None and D_port is not None:
+            AS.update(CP.HmassP_INPUTS, h_in, p_in)
+            rho_in = AS.rhomass()
+            G_port = su.m_dot / (np.pi * D_port**2 / 4)
+            ports = K_port * G_port**2 / (2 * rho_in)
+        elif K_port is not None or D_port is not None:
+            warnings.warn(f"hex_eNTU: K_port_{side} and D_port_{side} are both needed for the port loss: "
+                          "port loss set to 0.")
+
+        return {'friction': float(friction), 'momentum': float(momentum), 'gravity': float(gravity),
+                'ports': float(ports)}
+
     def print_results(self):
         if self.defined:
             print("=== Heat Exchanger Results ===")

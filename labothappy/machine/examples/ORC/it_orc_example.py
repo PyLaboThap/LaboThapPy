@@ -258,14 +258,16 @@ def off_design_orc(fluid, CSource, HSource, guesses, inputs, exp_params, evap_SW
 
     h_SC_guess = PropsSI("H", "P", P_low, "T", T_sat_LP_guess - SC_cd, fluid)
 
-    orc.set_cycle_input(target="Pump:su", m_dot = m_dot_ref, SC=SC_cd, P=P_high)
-    orc.set_cycle_input(target="Expander:su", p = P_low)
+    # Loop cut at the pump inlet: flow rate and subcooling imposed; its pressure is the LOW pressure
+    # iteration variable below (before 2026-12-09: P=P_high here, the pump inlet was at the high pressure,
+    # and Expander:su was given p = P_low)
+    orc.set_cycle_input(target="Pump:su", m_dot = m_dot_ref, SC=SC_cd)
     orc.set_cycle_input(target="Expander:W", N_rot = N_exp)
     orc.set_cycle_input(target="Expander:Q_amb", T_amb=T_amb)
 
     # 8) Set iteration variables
     orc.set_iteration_variable(
-        target=["Expander:ex"],
+        target=["Expander:ex", "Pump:su"],
         variable="p",
         guess=P_low,
         tolerance=1e-6

@@ -226,90 +226,85 @@ def CO2_OD_TC(mdot_CO2_guess, P_high, SC_target, N_pp, N_exp, mute_print=1):
         R_c_R = Turb_params['rotor']["R_c_R"],
         )
 
-    MAP_SAVE_PATH = r"C:\Users\Basile\Desktop\Travail\Thèse\Travail\WP1\Turbomachines\Save Maps\turb_map.parquet"   # <-- set your path here
+    # Turbine map of the repository (same file as the former absolute path on Basile's Desktop, checked
+    # 2026-12-09): component/examples/expander/turbine_map, relative to this file
+    MAP_SAVE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                                 "component", "examples", "expander", "turbine_map",
+                                 "turb_map_TCO2_ORC.parquet")
     Turbine.load_map_df(MAP_SAVE_PATH)
 
     # 3.2) GasHeater
     "Geometry Loading"
+    # Parameter names of hex_MB (2026-12-09, renaming of 2026-11-25): Baffle_cut -> BC, Shell_ID -> D_s,
+    # Tube_L -> L_t, Tube_OD -> D_t_o, Tube_t -> t_t, central_spacing -> B, Tube_pass -> n_passes,
+    # n_tubes -> n_t, pitch_ratio -> PR, tube_cond -> k_wall, tube_layout -> theta (same angle, deg),
+    # foul_s -> R_f_S, foul_t -> R_f_T, Shell_Side -> shell_side
     params_GH = {'n_series': 1,
               'n_parallel': 3,
-              'foul_t': 0.000176,
-              'foul_s': 0.000176,
-              'tube_cond': 20,
-              'Shell_Side': 'H',
+              'R_f_T': 0.000176,
+              'R_f_S': 0.000176,
+              'k_wall': 20,
+              'shell_side': 'H',
               'Flow_Type': 'Shell&Tube',
               'n_disc': 20,
-              'Shell_ID': 1.8288,
-              'Tube_L': 5.832,
-              'Tube_OD': 0.009525,
-              'Tube_t': 0.0005588,
-              'central_spacing': 0.37,
-              'Tube_pass': 1,
-              'n_tubes': 16164,
-              'pitch_ratio': 1.33,
-              'tube_layout': 0,
-              'Baffle_cut': 34.973}
+              'D_s': 1.8288,
+              'L_t': 5.832,
+              'D_t_o': 0.009525,
+              't_t': 0.0005588,
+              'B': 0.37,
+              'n_passes': 1,
+              'n_t': 16164,
+              'PR': 1.33,
+              'theta': 0,
+              'BC': 34.973}
     
-    GasHeater.set_parameters(
-        Baffle_cut = params_GH['Baffle_cut'], Shell_ID = params_GH['Shell_ID'], Tube_L = params_GH['Tube_L'], 
-        Tube_OD = params_GH['Tube_OD'], Tube_pass = params_GH['Tube_pass'], Tube_t = params_GH['Tube_t'],
-        central_spacing = params_GH['central_spacing'], foul_s = params_GH['foul_s'],
-        foul_t = params_GH['foul_t'], n_series = params_GH['n_series'], n_parallel = params_GH['n_parallel'], n_tubes = params_GH['n_tubes'], 
-        pitch_ratio = params_GH['pitch_ratio'], tube_cond = params_GH['tube_cond'], tube_layout = params_GH['tube_layout'],
+    GasHeater.set_parameters(**params_GH)
     
-        Shell_Side = params_GH['Shell_Side'],
+    # Correlation names of the dispatchers (2026-12-09): Shell_Kern_HTC / _DP -> 'Kern' (shell side),
+    # Gnielinski_DP -> 'Petukhov' (Gnielinski's friction factor), Choi_DP -> 'Choi',
+    # Flow_boiling -> None (automatic choice; the CO2 of the gas heater is transcritical anyway)
+    GH_H_Corr = {"SC" : "Kern", "1P" : "Kern", "2P" : "Kern"}
+    GH_C_Corr = {"SC" : "Gnielinski", "1P" : "Gnielinski", "2P" : None}
     
-        Flow_Type = params_GH['Flow_Type'], n_disc = params_GH['n_disc'])
+    GH_H_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "Kern"}
+    GH_C_DP = {"SC" : "Petukhov", "1P" : "Petukhov", "2P" : "Choi"}
     
-    GH_H_Corr = {"SC" : "Shell_Kern_HTC", "1P" : "Shell_Kern_HTC", "2P" : "Shell_Kern_HTC"}
-    GH_C_Corr = {"SC" : "Gnielinski", "1P" : "Gnielinski", "2P" : "Flow_boiling"}
-    
-    GH_H_DP = {"SC" : "Shell_Kern_DP", "1P" : "Shell_Kern_DP", "2P" : "Shell_Kern_DP"}
-    GH_C_DP = {"SC" : "Gnielinski_DP", "1P" : "Gnielinski_DP", "2P" : "Choi_DP"}
-    
-    GasHeater.set_htc(htc_type="Correlation_Disc", Corr_H=GH_H_Corr, Corr_C=GH_C_Corr) # 'User-Defined' or 'Correlation' # 28
+    GasHeater.set_htc(htc_type="Correlation", Corr_H=GH_H_Corr, Corr_C=GH_C_Corr) # 'User-Defined' or 'Correlation'
     GasHeater.set_DP(DP_type="Correlation_Disc", Corr_C=GH_C_DP, Corr_H=GH_H_DP)
     
     # 3.3) Condenser
+    # same renaming as the gas heater ('cross_passes' removed: not a parameter of hex_MB)
     params_CD = {"n_series": 1,
-                "n_parallel": 10.0,
-                "foul_t": 0.000176,
-                "foul_s": 0.000176,
-                "tube_cond": 20,
-                "Shell_Side": "C",
+                "n_parallel": 10,
+                "R_f_T": 0.000176,
+                "R_f_S": 0.000176,
+                "k_wall": 20,
+                "shell_side": "C",
                 'Flow_Type': 'Shell&Tube',
                 'n_disc': 20,
-                "Shell_ID": 1.6764,
-                "Tube_L": 6.8,
-                "Tube_OD": 0.0254,
-                "Tube_t": 0.0012446,
-                "central_spacing": 1.7,
-                "Tube_pass": 1.0,
-                "cross_passes": 3,
-                "n_tubes": 2106,
-                "pitch_ratio": 1.25,
-                "tube_layout": 0.0,
-                "Baffle_cut": 18.0,
+                "D_s": 1.6764,
+                "L_t": 6.8,
+                "D_t_o": 0.0254,
+                "t_t": 0.0012446,
+                "B": 1.7,
+                "n_passes": 1,
+                "n_t": 2106,
+                "PR": 1.25,
+                "theta": 0,
+                "BC": 18.0,
               }
     
-    Condenser.set_parameters(
-        Baffle_cut = params_CD['Baffle_cut'], Shell_ID = params_CD['Shell_ID'], Tube_L = params_CD['Tube_L'], 
-        Tube_OD = params_CD['Tube_OD'], Tube_pass = params_CD['Tube_pass'], Tube_t = params_CD['Tube_t'],
-        central_spacing = params_CD['central_spacing'], foul_s = params_CD['foul_s'],
-        foul_t = params_CD['foul_t'], n_series = params_CD['n_series'], n_parallel = params_CD['n_parallel'], n_tubes = params_CD['n_tubes'], 
-        pitch_ratio = params_CD['pitch_ratio'], tube_cond = params_CD['tube_cond'], tube_layout = params_CD['tube_layout'],
+    Condenser.set_parameters(**params_CD)
     
-        Shell_Side = params_CD['Shell_Side'],
+    # Thome_Condensation -> 'Thome' (pipe condensation), Shell_Kern_HTC / _DP -> 'Kern',
+    # Gnielinski_DP -> 'Petukhov', Choi_DP -> 'Choi'
+    CD_H_Corr = {"SC" : "Gnielinski", "1P" : "Gnielinski", "2P" : "Thome"}
+    CD_C_Corr = {"SC" : "Kern", "1P" : "Kern", "2P" : "Kern"}
     
-        Flow_Type = params_CD['Flow_Type'], n_disc = params_CD['n_disc'])
+    CD_H_DP = {"SC" : "Petukhov", "1P" : "Petukhov", "2P" : "Choi"}
+    CD_C_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "Kern"}
     
-    CD_H_Corr = {"SC" : "Gnielinski", "1P" : "Gnielinski", "2P" : "Thome_Condensation"}
-    CD_C_Corr = {"SC" : "Shell_Kern_HTC", "1P" : "Shell_Kern_HTC", "2P" : "Shell_Kern_HTC"}
-    
-    CD_H_DP = {"SC" : "Gnielinski_DP", "1P" : "Gnielinski_DP", "2P" : "Choi_DP"}
-    CD_C_DP = {"SC" : "Shell_Kern_DP", "1P" : "Shell_Kern_DP", "2P" : "Shell_Kern_DP"}
-    
-    Condenser.set_htc(htc_type="Correlation_Disc", Corr_H=CD_H_Corr, Corr_C=CD_C_Corr) # 'User-Defined' or 'Correlation' # 28
+    Condenser.set_htc(htc_type="Correlation", Corr_H=CD_H_Corr, Corr_C=CD_C_Corr) # 'User-Defined' or 'Correlation'
     Condenser.set_DP(DP_type="Correlation_Disc", Corr_C=CD_C_DP, Corr_H=CD_H_DP)
     
     # 3.4) Pump
@@ -339,33 +334,34 @@ def CO2_OD_TC(mdot_CO2_guess, P_high, SC_target, N_pp, N_exp, mute_print=1):
     
     # 3.5) Recuperator
     
+    # PCHE parameter names of hex_MB (as hex_MB_PCHE_example 'TCO2_recup', same geometry): D_c -> D_ch,
+    # k_cond -> k_wall, L_c -> L_ch, N_c -> n_ch_p, N_p -> n_p; type_channel is now passed to the model
     params_REC = {'alpha': 32.62, # Channel zigzag angle
-              'D_c': 2.42*1e-3, # Channel diameter
+              'D_ch': 2.42*1e-3, # Channel diameter
               'C_V_tot' : 1, 
               'H_V_tot' : 1, 
-              'k_cond': 60, # plate conductivity
-              'L_c': 0.7432303013776589, # channel length
-              'N_c': 736, # n channels per plate
-              'N_p': 563, # n plates
+              'k_wall': 60, # plate conductivity
+              'L_ch': 0.7432303013776589, # channel length
+              'n_ch_p': 736, # n channels per plate
+              'n_p': 563, # n plates
               'R_p': 1, # n_hot_channel_row / n_cold_channel_row
-              't_2': 0.0012282802564224898, # Horizontal pitch
-              't_3': 0.0009428803890487963, # Plate_thickness
+              't_2': 0.0012282802564224898, # Ridge between two channels (channel pitch = D_ch + t_2)
+              't_3': 0.0009428803890487963, # Solid between two stacked channel layers
               'type_channel' : 'Zigzag',
               "AS_Type" : "HEOS"} 
     
-    Recuperator.set_parameters(
-        alpha = params_REC['alpha'], C_V_tot = params_REC['C_V_tot'], H_V_tot = params_REC['H_V_tot'], D_c = params_REC['D_c'], k_cond = params_REC['k_cond'], L_c = params_REC['L_c'], 
-        N_c = params_REC['N_c'], N_p = params_REC['N_p'], R_p = params_REC['R_p'], t_2 = params_REC['t_2'], t_3 = params_REC['t_3'],
-        
+    Recuperator.set_parameters(**params_REC,
         Flow_Type = 'CounterFlow', H_DP_ON = True, C_DP_ON = True, n_disc = 20)
     
-    REC_Corr_H = {"1P" : "Gnielinski", "SC" : "Gnielinski", "2P" : "Thome_Condensation"}
-    REC_Corr_C = {"1P" : "Gnielinski", "SC" : "Gnielinski", "2P" : "Flow_boiling"}   
+    # Thome_Condensation -> 'Thome', Flow_boiling -> None (automatic), Darcy_Weisbach -> 'Haaland'
+    # (pipe friction factor on the equivalent channel, as hex_MB_PCHE_example), Choi_DP -> 'Choi'
+    REC_Corr_H = {"1P" : "Gnielinski", "SC" : "Gnielinski", "2P" : "Thome"}
+    REC_Corr_C = {"1P" : "Gnielinski", "SC" : "Gnielinski", "2P" : None}   
     
-    REC_Corr_H_DP = {"SC" : "Darcy_Weisbach", "1P" : "Darcy_Weisbach", "2P" : "Choi_DP"}
-    REC_Corr_C_DP = {"SC" : "Darcy_Weisbach", "1P" : "Darcy_Weisbach", "2P" : "Choi_DP"}  
+    REC_Corr_H_DP = {"SC" : "Haaland", "1P" : "Haaland", "2P" : "Choi"}
+    REC_Corr_C_DP = {"SC" : "Haaland", "1P" : "Haaland", "2P" : "Choi"}  
     
-    Recuperator.set_htc(htc_type = 'Correlation_Disc', Corr_H = REC_Corr_H, Corr_C = REC_Corr_C) # 'User-Defined' or 'Correlation' # 28
+    Recuperator.set_htc(htc_type = 'Correlation', Corr_H = REC_Corr_H, Corr_C = REC_Corr_C) # 'User-Defined' or 'Correlation'
     Recuperator.set_DP(DP_type="Correlation_Disc", Corr_C=REC_Corr_C_DP, Corr_H=REC_Corr_H_DP)
     
     #%%
@@ -457,7 +453,10 @@ if case_study == "Simulation":
     SC_target = 3 # K
     mdot_guess = 280 # kg/s
     P_high_guess = 140*1e5 # Pa
-    CO2_TC = CO2_OD_TC(mdot_guess, P_high_guess, SC_target, mute_print=0, N_pp = 3200, N_exp = 3000)
+    # N_pp = 3200 rpm (before 2026-12-09): high pressure ~174 bar, the turbine exhaust (304.5 K) becomes colder
+    # than the pump outlet (305.8 K): reversed recuperator, hex_MB raises -> no convergence. Rated speed 2900 rpm:
+    # converged in 22 iterations.
+    CO2_TC = CO2_OD_TC(mdot_guess, P_high_guess, SC_target, mute_print=0, N_pp = 2900, N_exp = 3000)
     CO2_TC.solve(method=METHOD, max_iter=200, tol = 1*1e-3, oscillation_window = 8)
 
     W_pp = CO2_TC.components['Pump'].model.W.W_dot
@@ -594,296 +593,260 @@ if case_study == "Simulation":
     plt.show()
 
 elif case_study == "Sensitivity":
-    
-    # -------- TARGET SPECIFICATIONS --------
-    N_pump_target = 2900   # RPM
-    SC_cd_target  = 5.0    # K
-    
-    # -------- SCALING FACTORS --------
-    P_scale    = 1e5
-    mdot_scale = 1.0
-    
-    last_obj = [np.inf]
-        
+
+    # 2026-12-09: the pump and turbine speeds are INPUTS of CO2_OD_TC (pump 'M_N', turbine map 'P_N'); the
+    # cycle computes the high pressure and the flow rate, the low pressure meets SC_target. The former sweep on
+    # (P_high, m_dot) looking for N_pump = 2900 rpm is replaced by a sweep on (N_pp, N_exp).
+
+    # -------- FIXED INPUTS AND GUESSES --------
+    SC_target    = 3          # K
+    mdot_guess   = 280        # kg/s, guess only
+    P_high_guess = 140*1e5    # Pa, guess only
+
     import numpy as np
     import matplotlib.pyplot as plt
-    
+
     # -------- SWEEP RANGES --------
-    P_sweep    = np.linspace(140, 160, 40) * 1e5   # Pa
-    mdot_sweep = np.linspace(290, 330, 40)          # kg/s
-    
+    # turbine map: N in [859, 4297] rpm; N_pp = 3200 rpm already gives a reversed recuperator
+    N_pp_sweep  = np.linspace(2600, 3100, 20)    # rpm
+    N_exp_sweep = np.linspace(2000, 4000, 20)    # rpm
+
     from joblib import Parallel, delayed
     from tqdm import tqdm
-    
+
     # -------- SINGLE POINT EVALUATION --------
-    def evaluate_point(i, j, m, P):
+    def evaluate_point(i, j, N_pp, N_exp):
         try:
-            CO2_TC = CO2_OD_TC(m, P)
-            CO2_TC.mute_print()
-            CO2_TC.solve(method='wegstein', max_iter=100)
+            CO2_TC = CO2_OD_TC(mdot_guess, P_high_guess, SC_target, N_pp, N_exp, mute_print=1)
+            CO2_TC.solve(method='wegstein', max_iter=100, tol = 1*1e-3, oscillation_window = 8)
         except Exception as e:
-            print(f"  [{i+1}/{len(mdot_sweep)}, {j+1}/{len(P_sweep)}]"
-                  f" [EXCEPTION] m={m:.1f} kg/s | P={P/1e5:.1f} bar — {e}")
+            print(f"  [{i+1}/{len(N_pp_sweep)}, {j+1}/{len(N_exp_sweep)}]"
+                  f" [EXCEPTION] N_pp={N_pp:.0f} rpm | N_exp={N_exp:.0f} rpm — {e}")
             return i, j, np.nan, np.nan, np.nan, np.nan
-    
+
         if not CO2_TC.converged:
-            print(f"  [{i+1}/{len(mdot_sweep)}, {j+1}/{len(P_sweep)}]"
-                  f" [NOT CONVERGED] m={m:.1f} kg/s | P={P/1e5:.1f} bar")
+            print(f"  [{i+1}/{len(N_pp_sweep)}, {j+1}/{len(N_exp_sweep)}]"
+                  f" [NOT CONVERGED] N_pp={N_pp:.0f} rpm | N_exp={N_exp:.0f} rpm")
             return i, j, np.nan, np.nan, np.nan, np.nan
-    
-        N_pump_actual = CO2_TC.components["Pump"].model.W.N_rot
-        SC_actual     = CO2_TC.components["Condenser"].model.ex_H.SC
-        
+
+        P_high_actual = CO2_TC.components["Pump"].model.ex.p
+        m_dot_actual  = CO2_TC.components["Pump"].model.su.m_dot
+        SC_actual     = CO2_TC.components["Pump"].model.su.SC
+
         if SC_actual is None:
             SC_actual = 0
-    
-        r0 = (N_pump_actual - N_pump_target) / N_pump_target
-        r1 = (SC_actual     - SC_cd_target)  / SC_cd_target
-    
+
         W_dot_turb = CO2_TC.components["Turbine"].model.W.W_dot
         W_dot_pp   = CO2_TC.components["Pump"].model.W.W_dot
         Q_dot_gh   = CO2_TC.components["GasHeater"].model.Q.Q_dot
         eta        = (W_dot_turb - W_dot_pp) / Q_dot_gh
-    
-        obj = r0**2 + r1**2
-    
-        print(f"  [{i+1}/{len(mdot_sweep)}, {j+1}/{len(P_sweep)}]"
-              f" P={P/1e5:.1f} bar | m={m:.1f} kg/s"
-              f" | N_pump={N_pump_actual:.1f} RPM | SC={SC_actual:.2f} K"
-              f" | obj={obj:.2e}")
-    
-        return i, j, obj, N_pump_actual, SC_actual, eta
-    
-    
+
+        print(f"  [{i+1}/{len(N_pp_sweep)}, {j+1}/{len(N_exp_sweep)}]"
+              f" N_pp={N_pp:.0f} rpm | N_exp={N_exp:.0f} rpm"
+              f" | P_HP={P_high_actual/1e5:.1f} bar | m={m_dot_actual:.1f} kg/s | SC={SC_actual:.2f} K"
+              f" | eta={eta:.4f}")
+
+        return i, j, eta, P_high_actual, m_dot_actual, SC_actual
+
+
     # -------- BUILD TASK LIST --------
     tasks = [
-        (i, j, m, P)
-        for i, m in enumerate(mdot_sweep)
-        for j, P in enumerate(P_sweep)
+        (i, j, N_pp, N_exp)
+        for i, N_pp in enumerate(N_pp_sweep)
+        for j, N_exp in enumerate(N_exp_sweep)
     ]
-    
+
     # -------- RUN IN PARALLEL --------
     results = Parallel(n_jobs=-2, backend='loky', verbose=0)(
-        delayed(evaluate_point)(i, j, m, P)
-        for i, j, m, P in tqdm(tasks, desc="2D Sweep", unit="pt", total=len(tasks))
+        delayed(evaluate_point)(i, j, N_pp, N_exp)
+        for i, j, N_pp, N_exp in tqdm(tasks, desc="2D Sweep", unit="pt", total=len(tasks))
     )
-    
+
     # -------- FILL ARRAYS --------
-    obj_2D    = np.full((len(mdot_sweep), len(P_sweep)), np.nan)
-    N_pump_2D = np.full((len(mdot_sweep), len(P_sweep)), np.nan)
-    SC_2D     = np.full((len(mdot_sweep), len(P_sweep)), np.nan)
-    eta_2D    = np.full((len(mdot_sweep), len(P_sweep)), np.nan)
-    
-    for i, j, obj, N_pump, SC, eta in results:
-        obj_2D[i, j]    = obj
-        N_pump_2D[i, j] = N_pump
-        SC_2D[i, j]     = SC
+    eta_2D    = np.full((len(N_pp_sweep), len(N_exp_sweep)), np.nan)
+    P_high_2D = np.full((len(N_pp_sweep), len(N_exp_sweep)), np.nan)
+    mdot_2D   = np.full((len(N_pp_sweep), len(N_exp_sweep)), np.nan)
+    SC_2D     = np.full((len(N_pp_sweep), len(N_exp_sweep)), np.nan)
+
+    for i, j, eta, P_high_actual, m_dot_actual, SC_actual in results:
         eta_2D[i, j]    = eta
-    
+        P_high_2D[i, j] = P_high_actual
+        mdot_2D[i, j]   = m_dot_actual
+        SC_2D[i, j]     = SC_actual
+
+    # Best converged point (seed of the PSO case if run in the same session)
+    if np.all(np.isnan(eta_2D)):
+        print("No converged point in the sweep.")
+    else:
+        i_best, j_best = np.unravel_index(np.nanargmax(eta_2D), eta_2D.shape)
+        print(f"Best point: N_pp={N_pp_sweep[i_best]:.0f} rpm | N_exp={N_exp_sweep[j_best]:.0f} rpm"
+              f" | eta={eta_2D[i_best, j_best]:.4f}")
+
     # -------- PLOT --------
-    P_grid, mdot_grid = np.meshgrid(P_sweep / 1e5, mdot_sweep)
-    
+    N_exp_grid, N_pp_grid = np.meshgrid(N_exp_sweep, N_pp_sweep)
+
     fig, axes = plt.subplots(1, 4, figsize=(20, 5))
-    fig.suptitle("2D Sensitivity Analysis", fontsize=14)
-    
+    fig.suptitle("2D Sensitivity Analysis (pump and turbine speeds)", fontsize=14)
+
     datasets = [
-        (obj_2D,    "Objective [-]",  "Objective"),
-        (N_pump_2D, "N_pump [RPM]",   "N_pump"),
-        (SC_2D,     "SC [K]",         "SC"),
-        (eta_2D,    "eta [-]",       "Efficiency"),
+        (eta_2D,          "eta [-]",        "Efficiency"),
+        (P_high_2D / 1e5, "P_HP [bar]",     "High pressure"),
+        (mdot_2D,         "m_dot [kg/s]",   "Mass flow rate"),
+        (SC_2D,           "SC [K]",         "Subcooling"),
     ]
-    
+
     for ax, (data, label, title) in zip(axes, datasets):
-        cf = ax.contourf(P_grid, mdot_grid, data, levels=20, cmap='viridis')
+        cf = ax.contourf(N_exp_grid, N_pp_grid, data, levels=20, cmap='viridis')
         fig.colorbar(cf, ax=ax, label=label)
-    
+
         # Overlay contour lines for readability
-        cs = ax.contour(P_grid, mdot_grid, data, levels=10, colors='white',
+        cs = ax.contour(N_exp_grid, N_pp_grid, data, levels=10, colors='white',
                         linewidths=0.5, alpha=0.5)
-        ax.clabel(cs, inline=True, fontsize=7, fmt='%.2g')
-    
-        # Mark initial guess
-        ax.plot(P_high / 1e5, mdot, 'r*', markersize=12, label='Initial guess')
-    
-        ax.set_xlabel("P_HP [bar]")
-        ax.set_ylabel("m_dot [kg/s]")
+        ax.clabel(cs, inline=True, fontsize=7, fmt='%.3g')
+
+        ax.set_xlabel("N_exp [rpm]")
+        ax.set_ylabel("N_pp [rpm]")
         ax.set_title(title)
-        ax.legend(fontsize=8)
-    
-    # Add target contours on N_pump and SC plots
-    for ax, data, target in [
-        (axes[1], N_pump_2D, N_pump_target),
-        (axes[2], SC_2D,     SC_cd_target),
-    ]:
-        ax.contour(P_grid, mdot_grid, data, levels=[target],
-                    colors='red', linewidths=2, linestyles='--')
-        ax.plot([], [], 'r--', linewidth=2, label='Target')
-        ax.legend(fontsize=8)
-    
+
     plt.tight_layout()
     plt.show()
 
 
 elif case_study == "Optimization_minimize":
 
-    mdot = 320 # kg/s
-    P_high = 153*1e5 # Pa
-    
-    # -------- TARGET SPECIFICATIONS --------
-    N_pump_target = 2900   # RPM
-    SC_cd_target  = 5.0    # K
-    
-    # -------- SCALING FACTORS --------
-    P_scale    = 1e5
-    mdot_scale = 1.0
-    
+    # 2026-12-09: decision variables = pump and turbine speeds (inputs of CO2_OD_TC). The subcooling is imposed
+    # by the cycle solver (SC_target) and the pump speed is an input: the former constraints on N_pump and SC
+    # are no longer needed. Maximise the efficiency within speed bounds.
+
+    # -------- FIXED INPUTS AND GUESSES --------
+    SC_target    = 3          # K
+    mdot_guess   = 280        # kg/s, guess only
+    P_high_guess = 140*1e5    # Pa, guess only
+
+    # -------- INITIAL POINT --------
+    N_pp_0  = 2900   # rpm
+    N_exp_0 = 3000   # rpm
+
     #%% Minimize
 
     import numpy as np
     import matplotlib.pyplot as plt
-    from scipy.optimize import minimize, NonlinearConstraint
-    
-    # -------- CONSTRAINT TOLERANCES --------
-    tol_N_pump = 0.01 * N_pump_target   # 1% = 29 RPM
-    tol_SC     = 0.02 * SC_cd_target    # 2% = 0.1 K
-    
+    from scipy.optimize import minimize
+
     # -------- SCALING FACTORS --------
-    P_scale    = 1e5
-    mdot_scale = 1.0
-    
-    # -------- INITIAL GUESS --------
-    x0 = [P_high / P_scale,
-          mdot    / mdot_scale]
-    
+    N_scale = 1e3    # rpm
+
+    x0 = [N_pp_0 / N_scale,
+          N_exp_0 / N_scale]
+
     # -------- BOUNDS --------
-    bounds = [(130, 170),    # P_HP in bar
-              (250, 400)]    # m_dot in kg/s
-    
+    bounds = [(2.6, 3.1),    # N_pp in krpm (3.2 krpm: reversed recuperator)
+              (2.0, 4.0)]    # N_exp in krpm (turbine map: 0.86 - 4.30 krpm)
+
     # -------- CACHE --------
     _cache = {'x': None, 'result': None}
-    
+
     # -------- CORE EVALUATION --------
     def evaluate_cycle(x):
         x = np.asarray(x)
-    
+
         # Return cached result if x unchanged
         if _cache['x'] is not None and np.allclose(x, _cache['x'], rtol=0, atol=1e-12):
             return _cache['result']
-    
-        P_high    = x[0] * P_scale
-        m_dot_CO2 = x[1] * mdot_scale
-    
-        if P_high < 1e6 or m_dot_CO2 < 1.0:
-            _cache['x']      = x.copy()
-            _cache['result'] = None
-            return None
-    
+
+        N_pp  = x[0] * N_scale
+        N_exp = x[1] * N_scale
+
         try:
-            CO2_TC = CO2_OD_TC(m_dot_CO2, P_high)
-            CO2_TC.mute_print()
-            CO2_TC.solve(method='wegstein', max_iter=100)
+            CO2_TC = CO2_OD_TC(mdot_guess, P_high_guess, SC_target, N_pp, N_exp, mute_print=1)
+            CO2_TC.solve(method='wegstein', max_iter=100, tol = 1*1e-3, oscillation_window = 8)
         except Exception as e:
             print(f"  [EXCEPTION] {e}")
             _cache['x']      = x.copy()
             _cache['result'] = None
             return None
-    
+
         if not CO2_TC.converged:
-            print(f"  [NOT CONVERGED] P_HP={P_high/1e5:.2f} bar | mdot={m_dot_CO2:.2f} kg/s")
+            print(f"  [NOT CONVERGED] N_pp={N_pp:.1f} rpm | N_exp={N_exp:.1f} rpm")
             _cache['x']      = x.copy()
             _cache['result'] = None
             return None
-    
-        N_pump_actual = CO2_TC.components["Pump"].model.W.N_rot
-        SC_actual     = CO2_TC.components["Condenser"].model.ex_H.SC
+
+        P_high_actual = CO2_TC.components["Pump"].model.ex.p
+        m_dot_actual  = CO2_TC.components["Pump"].model.su.m_dot
+        SC_actual     = CO2_TC.components["Pump"].model.su.SC
         W_dot_turb    = CO2_TC.components["Turbine"].model.W.W_dot
         W_dot_pp      = CO2_TC.components["Pump"].model.W.W_dot
         Q_dot_gh      = CO2_TC.components["GasHeater"].model.Q.Q_dot
         eta           = (W_dot_turb - W_dot_pp) / Q_dot_gh
-    
-        print(f"  P_HP={P_high/1e5:.2f} bar | mdot={m_dot_CO2:.2f} kg/s"
-              f" | N_pump={N_pump_actual:.1f} RPM | SC={SC_actual:.2f} K"
-              f" | eta={eta:.4f}")
-    
-        result = (eta, N_pump_actual, SC_actual)
+
+        print(f"  N_pp={N_pp:.1f} rpm | N_exp={N_exp:.1f} rpm"
+              f" | P_HP={P_high_actual/1e5:.2f} bar | mdot={m_dot_actual:.2f} kg/s"
+              f" | SC={SC_actual} K | eta={eta:.4f}")
+
+        result = (eta, P_high_actual, m_dot_actual, SC_actual)
         _cache['x']      = x.copy()
         _cache['result'] = result
         return result
-    
-    
+
+
     # -------- OBJECTIVE --------
     def efficiency_objective(x):
         out = evaluate_cycle(x)
         if out is None:
             return 1e6
-        eta, _, _ = out
+        eta = out[0]
         return -eta
-    
-    
-    # -------- CONSTRAINTS (vector-valued — single call for both) --------
-    def all_outputs(x):
-        out = evaluate_cycle(x)
-        if out is None:
-            return [N_pump_target * 10, SC_cd_target * 10]   # large violation
-        _, N_pump, SC = out
-        return [N_pump, SC]
-    
-    nc = NonlinearConstraint(
-        fun = all_outputs,
-        lb  = [N_pump_target - tol_N_pump, SC_cd_target - tol_SC],
-        ub  = [N_pump_target + tol_N_pump, SC_cd_target + tol_SC],
-    )
-    
+
+
     # -------- SOLVE --------
+    # derivative-free method: each evaluation is a converged cycle (residual noise ~ solver tolerance)
     result = minimize(
         efficiency_objective,
         x0,
-        method      = 'trust-constr',
-        bounds      = bounds,
-        constraints = nc,
-        options     = {
-            'maxiter'             : 100,
-            'disp'                : True,
-            'gtol'                : 1e-4,
-            'xtol'                : 1e-4,
-            'finite_diff_rel_step': [1.0 / 170, 1.0 / 400],
+        method  = 'Nelder-Mead',
+        bounds  = bounds,
+        options = {
+            'maxiter' : 100,
+            'disp'    : True,
+            'xatol'   : 1e-3,    # krpm (1 rpm)
+            'fatol'   : 1e-5,    # efficiency
         }
     )
-    
+
     # -------- RESULTS --------
-    P_HP_sol  = result.x[0] * P_scale
-    m_dot_sol = result.x[1] * mdot_scale
-    
+    N_pp_sol  = result.x[0] * N_scale
+    N_exp_sol = result.x[1] * N_scale
+
     # Re-evaluate solution point to get all outputs
     out_sol = evaluate_cycle(result.x)
-    eta_sol, N_pump_sol, SC_sol = out_sol if out_sol is not None else (np.nan, np.nan, np.nan)
-    
+    if out_sol is not None:
+        eta_sol, P_HP_sol, m_dot_sol, SC_sol = out_sol
+    else:
+        eta_sol, P_HP_sol, m_dot_sol, SC_sol = (np.nan, np.nan, np.nan, np.nan)
+
     print(f"\nOptimization converged : {result.success}")
     print(f"  Message              : {result.message}")
     print(f"  Iterations           : {result.nit}")
     print(f"  Function evals       : {result.nfev}")
+    print(f"  N_pp                 = {N_pp_sol:.1f} rpm")
+    print(f"  N_exp                = {N_exp_sol:.1f} rpm")
+    print(f"  Efficiency           = {eta_sol:.4f}")
     print(f"  P_HP                 = {P_HP_sol/1e5:.3f} bar")
     print(f"  m_dot                = {m_dot_sol:.3f} kg/s")
-    print(f"  Efficiency           = {eta_sol:.4f}")
-    print(f"  N_pump               = {N_pump_sol:.1f} RPM"
-          f"  (target: {N_pump_target} ± {tol_N_pump:.1f})")
-    print(f"  SC                   = {SC_sol:.2f} K"
-          f"  (target: {SC_cd_target} ± {tol_SC:.2f})")
-         
+    print(f"  SC                   = {SC_sol} K  (target: {SC_target})")
+
 #%% PSO
-    
+
 elif case_study == "Optimization_PSO":
 
-    mdot = 320 # kg/s
-    P_high = 153*1e5 # Pa
-    
-    # -------- TARGET SPECIFICATIONS --------
-    N_pump_target = 2900   # RPM
-    SC_cd_target  = 5.0    # K
-    
-    # -------- SCALING FACTORS --------
-    P_scale    = 1e5
-    mdot_scale = 1.0
+    # 2026-12-09: particles = (N_pp, N_exp), inputs of CO2_OD_TC; fitness = -eta (SC imposed by the solver,
+    # no penalty needed any more).
+
+    # -------- FIXED INPUTS AND GUESSES --------
+    SC_target    = 3          # K
+    mdot_guess   = 280        # kg/s, guess only
+    P_high_guess = 140*1e5    # Pa, guess only
 
     import pyswarms as ps
     from pyswarms.single import GlobalBestPSO
@@ -891,60 +854,44 @@ elif case_study == "Optimization_PSO":
     import matplotlib.pyplot as plt
     from joblib import Parallel, delayed
     from tqdm import tqdm
-    
-    # -------- CONSTRAINT TOLERANCES --------
-    tol_N_pump = 0.02 * N_pump_target
-    tol_SC     = 0.1
-    
+
     # -------- BOUNDS --------
     # pyswarms expects (min_bound, max_bound) as arrays of shape (n_dims,)
-    P_lo,    P_hi    = 130, 160    # bar
-    mdot_lo, mdot_hi = 250, 350    # kg/s
-    
-    min_bounds = np.array([P_lo,    mdot_lo])
-    max_bounds = np.array([P_hi,    mdot_hi])
+    N_pp_lo,  N_pp_hi  = 2600, 3100    # rpm (3200 rpm: reversed recuperator)
+    N_exp_lo, N_exp_hi = 2000, 4000    # rpm (turbine map: 859 - 4297 rpm)
+
+    min_bounds = np.array([N_pp_lo,  N_exp_lo])
+    max_bounds = np.array([N_pp_hi,  N_exp_hi])
     bounds     = (min_bounds, max_bounds)
-    
+
     # -------- SINGLE PARTICLE EVALUATION --------
     def evaluate_particle(x):
         """
-        x : array [P_HP_bar, mdot_kgs]
+        x : array [N_pp_rpm, N_exp_rpm]
         Returns fitness (scalar) — pyswarms minimises this.
         """
-        P_high    = x[0] * P_scale
-        m_dot_CO2 = x[1] * mdot_scale
-    
+        N_pp  = x[0]
+        N_exp = x[1]
+
         try:
-            CO2_TC = CO2_OD_TC(m_dot_CO2, P_high)
-            CO2_TC.mute_print()
-            CO2_TC.solve(method='wegstein', max_iter=100)
+            CO2_TC = CO2_OD_TC(mdot_guess, P_high_guess, SC_target, N_pp, N_exp, mute_print=1)
+            CO2_TC.solve(method='wegstein', max_iter=100, tol = 1*1e-3, oscillation_window = 8)
         except Exception as e:
             return np.inf
-    
+
         if not CO2_TC.converged:
             return np.inf
-    
-        N_pump_actual = CO2_TC.components["Pump"].model.W.N_rot
-        SC_actual     = CO2_TC.components["Condenser"].model.ex_H.SC
+
         W_dot_turb    = CO2_TC.components["Turbine"].model.W.W_dot
         W_dot_pp      = CO2_TC.components["Pump"].model.W.W_dot
         Q_dot_gh      = CO2_TC.components["GasHeater"].model.Q.Q_dot
         eta           = (W_dot_turb - W_dot_pp) / Q_dot_gh
-    
-        if SC_actual is None or N_pump_actual is None:
-            return 1e3
-    
-        # -------- PENALTY --------
-        viol_N  = max(0, abs(N_pump_actual - N_pump_target) - tol_N_pump) / N_pump_target
-        viol_SC = max(0, abs(SC_actual     - SC_cd_target)  - tol_SC)     / SC_cd_target
-        
-        penalty = 1 * (viol_N + viol_SC)
-    
-        fitness = -eta + penalty
-    
+
+        fitness = -eta
+
         return fitness
-    
-    
+
+
     # -------- BATCH OBJECTIVE (pyswarms interface) --------
     # pyswarms passes the entire swarm at once: particles shape (n_particles, n_dims)
     # Must return array of shape (n_particles,)
@@ -962,15 +909,15 @@ elif case_study == "Optimization_PSO":
             leave=False,
         )))
         return fitnesses
-    
-    
+
+
     # -------- PSO HYPERPARAMETERS --------
     options = {
         'c1': 1.5,   # cognitive weight
         'c2': 1.5,   # social weight
         'w' : 0.7,   # inertia
     }
-    
+
     # -------- INITIALISE OPTIMIZER --------
     optimizer = GlobalBestPSO(
         n_particles = 50,
@@ -979,16 +926,16 @@ elif case_study == "Optimization_PSO":
         bounds      = bounds,
         init_pos    = None,   # replace with np.array([...]) to seed particles
     )
-    
-    # Seed one particle at best guess from 2D map if available
+
+    # Seed one particle at the best point of the 2D sweep ('Sensitivity' case run in the same session)
     try:
         init_pos = np.random.uniform(
             low  = min_bounds,
             high = max_bounds,
             size = (50, 2)
         )
-        init_pos[0] = [P_sweep[j_best] / P_scale, mdot_sweep[i_best] / mdot_scale]
-    
+        init_pos[0] = [N_pp_sweep[i_best], N_exp_sweep[j_best]]
+
         optimizer = GlobalBestPSO(
             n_particles = 50,
             dimensions  = 2,
@@ -996,40 +943,41 @@ elif case_study == "Optimization_PSO":
             bounds      = bounds,
             init_pos    = init_pos,
         )
-        print(f"  Seeded particle 0 at P={init_pos[0,0]:.2f} bar | mdot={init_pos[0,1]:.2f} kg/s")
+        print(f"  Seeded particle 0 at N_pp={init_pos[0,0]:.0f} rpm | N_exp={init_pos[0,1]:.0f} rpm")
     except NameError:
         print("  No 2D map available — random initialisation")
-    
+
     # -------- RUN OPTIMISATION --------
     best_fitness, best_pos = optimizer.optimize(
         batch_objective,
         iters = 30,
     )
-    
+
     # -------- RESULTS --------
-    P_HP_sol  = best_pos[0] * P_scale
-    m_dot_sol = best_pos[1] * mdot_scale
-    
+    N_pp_sol  = best_pos[0]
+    N_exp_sol = best_pos[1]
+
     # Re-evaluate best position to extract all outputs
-    CO2_TC_sol = CO2_OD_TC(m_dot_sol, P_HP_sol)
-    CO2_TC_sol.mute_print()
-    CO2_TC_sol.solve(method='wegstein', max_iter=100)
-    
-    N_pump_sol = CO2_TC_sol.components["Pump"].model.W.N_rot
-    SC_sol     = CO2_TC_sol.components["Condenser"].model.ex_H.SC
+    CO2_TC_sol = CO2_OD_TC(mdot_guess, P_high_guess, SC_target, N_pp_sol, N_exp_sol, mute_print=1)
+    CO2_TC_sol.solve(method='wegstein', max_iter=100, tol = 1*1e-3, oscillation_window = 8)
+
+    P_HP_sol   = CO2_TC_sol.components["Pump"].model.ex.p
+    m_dot_sol  = CO2_TC_sol.components["Pump"].model.su.m_dot
+    SC_sol     = CO2_TC_sol.components["Pump"].model.su.SC
     W_dot_turb = CO2_TC_sol.components["Turbine"].model.W.W_dot
     W_dot_pp   = CO2_TC_sol.components["Pump"].model.W.W_dot
     Q_dot_gh   = CO2_TC_sol.components["GasHeater"].model.Q.Q_dot
     eta_sol    = (W_dot_turb - W_dot_pp) / Q_dot_gh
-    
+
     print(f"\nPSO Optimisation Results")
+    print(f"  N_pp       = {N_pp_sol:.1f} rpm")
+    print(f"  N_exp      = {N_exp_sol:.1f} rpm")
+    print(f"  Efficiency = {eta_sol:.4f}")
     print(f"  P_HP       = {P_HP_sol/1e5:.3f} bar")
     print(f"  m_dot      = {m_dot_sol:.3f} kg/s")
-    print(f"  Efficiency = {eta_sol:.4f}")
-    print(f"  N_pump     = {N_pump_sol:.1f} RPM  (target: {N_pump_target} ± {tol_N_pump:.1f})")
-    print(f"  SC         = {SC_sol:.2f} K    (target: {SC_cd_target} ± {tol_SC:.2f})")
+    print(f"  SC         = {SC_sol} K    (target: {SC_target})")
     print(f"  Fitness    = {best_fitness:.4e}")
-    
+
     # -------- CONVERGENCE PLOT --------
     fig, ax = plt.subplots(figsize=(8, 4))
     ax.plot(optimizer.cost_history, 'o-')
@@ -1038,4 +986,3 @@ elif case_study == "Optimization_PSO":
     ax.set_title("PSO Convergence")
     plt.tight_layout()
     plt.show()
-    

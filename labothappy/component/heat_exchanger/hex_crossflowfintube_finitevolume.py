@@ -359,7 +359,10 @@ class hexFVTFHE(BaseComponent):
         # B_V_tot and T_V_tot computation
 
         self.params['B_V_tot'] = self.params['L_t']*self.params['w']*self.params['h']
-        self.params['T_V_tot'] = self.params['A_in_tot']*self.params['L_t']
+        # T_V_tot: inner volume of all the tubes [m3] (before 2026-12-09: A_in_tot*L_t, an area times
+        # a length = not a volume)
+        D_t_i = self.params['D_t_o'] - 2*self.params['t_t']
+        self.params['T_V_tot'] = self.params['n_t']*self.params['L_t']*np.pi*D_t_i**2/4
 
         # Wall conduction and fouling resistances of ONE tube in ONE cell [K/W], added in series to
         # the film resistances in compute_cell
@@ -586,6 +589,16 @@ class hexFVTFHE(BaseComponent):
         m_dot_b_in = m_dot_b_in_all/(self.params['n_disc']*(self.params['n_t']/self.params['n_rows']))
         m_dot_t_in = m_dot_1_tube_in
 
+        # Largest heat rate the tube fluid of the cell can take or give (second law): from its inlet
+        # state to the bank inlet temperature at the same pressure [W]. Limits Q when the tube fluid
+        # is two-phase (infinite capacity rate), e.g. when the evaporation ends inside the cell.
+        AS_limit = CP.AbstractState("HEOS", self.T_su.fluid)
+        try:
+            AS_limit.update(CP.PT_INPUTS, p_t_in, T_b_in)
+            Q_dot_max_tube = m_dot_t_in*abs(AS_limit.hmass() - h_t_in)
+        except ValueError:
+            Q_dot_max_tube = np.inf     # bank inlet temperature = saturation temperature of the tube fluid
+
         # Heat flux estimate of the cell [W/m2]: maximum heat rate of the cell (bank-side capacity
         # rate, full temperature difference) over the inner tube area. Read by the correlations that
         # need q (and by the automatic choice); the evaporation HTC solves q below.
@@ -620,14 +633,12 @@ class hexFVTFHE(BaseComponent):
                 R_film_t = 1 / (alpha_t_local * A_in_1_tube)
                 R_film_b = 1 / (alpha_b * A_out_1_tube)
                 AU = 1 / (R_film_t + R_extra + R_film_b)
+                # evaporating tube fluid: infinite capacity rate (C_r = 0), as in section 2
                 C_b = m_dot_b_in * AS_b.cpmass()
-                C_t = 20000
-                C_min = min(C_b, C_t)
-                C_max = max(C_b, C_t)
-                NTU = max(0, AU / C_min)
-                eps = 1 - np.exp((1 / (C_min/C_max)) * NTU**0.22 * (np.exp(-(C_min/C_max) * NTU**0.78) - 1))
-                Q_dot_max = C_min * abs(T_b_in - T_t_in)
-                Q_dot_1_tube = Q_dot_max * eps
+                NTU = max(0, AU / C_b)
+                eps = 1 - np.exp(-NTU)
+                Q_dot_max = C_b * abs(T_b_in - T_t_in)
+                Q_dot_1_tube = min(Q_dot_max * eps, Q_dot_max_tube)
                 return q - Q_dot_1_tube / A_in_cell_q
 
             # start from the heat flux estimate of the cell: q = 0 is also a root (boiling HTC
@@ -648,25 +659,46 @@ class hexFVTFHE(BaseComponent):
 
         "2) Q_dot_cell : e-NTU method"
 
-        C_b = m_dot_b_in * AS_b.cpmass()
+        # Capacity rates [W/K]. A two-phase side changes phase at (almost) constant temperature:
+        # its capacity rate is infinite. Before 2026-12-09 a fixed C_t = 20000 W/K was used for a
+        # two-phase tube fluid (and cpmass for a two-phase bank fluid).
+        if phase_b == 'two-phase':
+            C_b = np.inf
+        else:
+            C_b = m_dot_b_in * AS_b.cpmass()
 
-        if phase_t != 'two-phase': # 1 phase case
+        if phase_t == 'two-phase':
+            C_t = np.inf
+        else:
             C_t = m_dot_t_in * AS_t.cpmass()
-        else: # 2 phase case
-            C_t = 20000
 
         C_min = min(C_b, C_t)
         C_max = max(C_b, C_t)
 
-        C_r = C_min/C_max
+        if np.isinf(C_min):
+            # both sides two-phase: no finite capacity rate, Q = AU (T_b - T_t)
+            C_r = 0.0
+            NTU = np.inf
+            eps = 1.0
+            Q_dot_max = AU*(abs(T_b_in - T_t_in))
+        elif np.isinf(C_max):
+            # one side two-phase: C_r = 0, eps = 1 - exp(-NTU) for any flow arrangement
+            C_r = 0.0
+            NTU = max(0,AU/C_min)
+            eps = 1 - np.exp(-NTU)
+            Q_dot_max = C_min*(abs(T_b_in - T_t_in))
+        else:
+            C_r = C_min/C_max
+            NTU = max(0,AU/C_min)
+            # CrossFlow, both unmixed
+            eps = 1 - np.exp((1/C_r)*NTU**0.22*(np.exp(-C_r*NTU**0.78)-1))
+            Q_dot_max = C_min*(abs(T_b_in - T_t_in))
 
-        NTU = max(0,AU/C_min)
-
-        # CrossFlow, both unmixed
-        eps = 1 - np.exp((1/C_r)*NTU**0.22*(np.exp(-C_r*NTU**0.78)-1))
-
-        Q_dot_max = C_min*(abs(T_b_in - T_t_in))
         Q_dot_1_tube = Q_dot_max*eps
+
+        # two-phase tube fluid: not beyond the bank inlet temperature (see Q_dot_max_tube)
+        if phase_t == 'two-phase':
+            Q_dot_1_tube = min(Q_dot_1_tube, Q_dot_max_tube)
 
         Q_dot_1_row = Q_dot_1_tube*(self.params['n_t']/self.params['n_rows'])
 
@@ -750,13 +782,15 @@ class hexFVTFHE(BaseComponent):
         M_vec = np.zeros(len(H_vec))
         x_vec = np.zeros(len(H_vec))
 
-        # Determine segment volume
+        # Volume of one node [m3]: the total volume of a side is shared equally between its nodes
+        # (bank: n_rows + 1 rows of n_disc nodes; tubes: n_rows rows of n_disc + 1 nodes, inlet and
+        # outlet included).
+        # Before 2026-12-09 the tube radius was (D_t_o - t_t)/2 instead of D_t_i/2 and the tube volume
+        # was divided by n_disc for n_disc + 1 nodes (tube mass x (n_disc + 1)/n_disc).
         if np.mod(i, 2) == 0:
             Volume = self.params['B_V_tot'] / (self.params['n_disc'] * (self.params['n_rows'] + 1))
         else:
-            N_tpr = self.params['n_t'] / self.params['n_rows']
-            Tube_vol = self.params['L_t'] * np.pi * ((self.params['D_t_o'] - self.params['t_t']) / 2) ** 2
-            Volume = N_tpr * Tube_vol / self.params['n_disc']
+            Volume = self.params['T_V_tot'] / (self.params['n_rows'] * (self.params['n_disc'] + 1))
 
         # Initialize AbstractState
         AS = CP.AbstractState("HEOS", fluid)

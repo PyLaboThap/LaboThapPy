@@ -29,4 +29,5 @@ ej.set_parameters(
     )
 
 ej.solve()
+ej.print_results()
 

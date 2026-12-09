@@ -257,7 +257,12 @@ class HexMB(BaseComponent):
 
     **Inputs**: P_su_H, T_su_H (or h_su_H), m_dot_H, fluid_H and the same for C.
 
-    **Outputs**: Q_dot [W], ex_H / ex_C states, DP_h / DP_c [Pa],
+    **Reversed inlet temperatures** (T_su_H < T_su_C, 2026-12-09): the heat goes from C to H; solved by a
+        mirror model (self.mirror, streams' roles exchanged, '2P' correlations chosen automatically),
+        Q_dot < 0, self.reversed = True. Inlet temperatures equal within 1e-2 K: Q_dot = 0, outlets = inlets.
+        Not available for SPHE / SCHE (ValueError).
+
+    **Outputs**: Q_dot [W] (> 0 from H to C), ex_H / ex_C states, DP_h / DP_c [Pa],
         Mvec_h / Mvec_c (charge per cell) [kg], M_h / M_c (total charge) [kg].
     """
 
@@ -1191,8 +1196,16 @@ class HexMB(BaseComponent):
         self.check_parametrized()
         self._setup_fluids()
         H, C = self.H, self.C
-        if not (H.T_su - C.T_su > 1e-2 and H.m_dot > 0 and C.m_dot > 0):
-            raise ValueError("Hot and cold temperatures seem to be reversed or a flow rate is not positive.")
+        if not (H.m_dot > 0 and C.m_dot > 0):
+            raise ValueError("hex_MB: a flow rate is not positive.")
+        # Inlet temperatures (2026-12-09; before: ValueError when T_su_H - T_su_C <= 1e-2 K):
+        #   equal within 1e-2 K -> no exchange (Q = 0);
+        #   reversed            -> heat from C to H, solved by a mirror model, Q_dot < 0
+        self.reversed = False
+        if abs(H.T_su - C.T_su) <= 1e-2:
+            return self._solve_no_exchange()
+        if H.T_su < C.T_su:
+            return self._solve_reversed()
 
         rtol_dp = self.params.get('DP_rtol', 1e-3)
         max_outer = int(self.params.get('max_outer_iter', 30))
@@ -1249,6 +1262,156 @@ class HexMB(BaseComponent):
 
         self._finalize(Q)
         return Q
+
+    # =========================================================================
+    # REVERSED INLET TEMPERATURES (2026-12-09)
+    # =========================================================================
+
+    # Parameters attached to the hot / cold STREAM, exchanged in the mirror model
+    _SWAP_PAIRS = (('A_H', 'A_C'), ('n_ch_H', 'n_ch_C'), ('V_H', 'V_C'), ('H_V_tot', 'C_V_tot'),
+                   ('H_DP_ON', 'C_DP_ON'), ('gamma_H', 'gamma_C'), ('A_flow_H', 'A_flow_C'),
+                   ('Dh_H', 'Dh_C'))
+    # Default inclination of the streams when gamma_H / gamma_C are not given (hex_geometry, BPHE:
+    # hot stream downward, cold stream upward)
+    _GAMMA_DEFAULT = {'BPHE': (-90.0, 90.0)}
+    # Spiral exchangers: inner / outer channel topology, the mirror is not implemented
+    _NO_REVERSE = ('SPHE', 'SCHE')
+
+    def _solve_no_exchange(self):
+        """Inlet temperatures equal within 1e-2 K: no heat exchanged (Q = 0), outlet states = inlet states
+        (no pressure drop computed), charge not computed."""
+        self.reversed = False
+        self.Q_dot = 0.0
+        self.Q.set_Q_dot(0.0)
+        self.Qmax = 0.0
+        self.epsilon_th = np.nan
+        self.DP_h = self.DP_c = 0.0
+        self.M_H = self.M_C = self.M_h = self.M_c = np.nan
+        self.correlations = {}
+        for su, ex in ((self.su_H, self.ex_H), (self.su_C, self.ex_C)):
+            ex.reset()
+            ex.set_fluid(su.fluid)
+            ex.set_p(su.p)
+            ex.set_h(su.h)
+            ex.set_m_dot(su.m_dot)
+        self.H_su, self.C_su, self.H_ex, self.C_ex = self.su_H, self.su_C, self.ex_H, self.ex_C
+        self.solved = True
+        return 0.0
+
+    def _mirror_parameters(self):
+        """Parameters of the mirror model: the stream called H here is the cold stream there."""
+        p = dict(self.params)
+        htx = self.HTX_Type
+        # inclinations: explicit values (the defaults depend on the role of the stream)
+        if htx in self._GAMMA_DEFAULT:
+            gamma_H_default, gamma_C_default = self._GAMMA_DEFAULT[htx]
+            p.setdefault('gamma_H', gamma_H_default)
+            p.setdefault('gamma_C', gamma_C_default)
+        # stream parameters exchanged
+        for key_H, key_C in self._SWAP_PAIRS:
+            value_H = p.pop(key_H, None)
+            value_C = p.pop(key_C, None)
+            if value_C is not None:
+                p[key_H] = value_C
+            if value_H is not None:
+                p[key_C] = value_H
+        # side of the stream: STHE shell side, TFHE fin side
+        for key in ('shell_side', 'fin_side'):
+            if p.get(key) == 'H':
+                p[key] = 'C'
+            elif p.get(key) == 'C':
+                p[key] = 'H'
+        # PCHE: R_p = number of hot channel rows / number of cold channel rows
+        if htx == 'PCHE' and p.get('R_p'):
+            p['R_p'] = 1.0 / p['R_p']
+        return p
+
+    @staticmethod
+    def _without_two_phase(table):
+        """Correlation table of a stream for the mirror model: the '2P' name is a condensation name for a hot
+        stream and an evaporation name for a cold one, so it is replaced by the automatic choice."""
+        new_table = {}
+        for key, name in table.items():
+            if key != '2P':
+                new_table[key] = name
+        return new_table
+
+    def _solve_reversed(self):
+        """Inlet temperature of the 'H' stream below that of the 'C' stream: the heat goes from C to H.
+        Solved with a mirror model (roles of the two streams exchanged, each stream keeps its geometry and
+        its correlations; two-phase correlations: automatic choice), then the results are written back:
+        Q_dot < 0 (heat from H to C), ex_H / ex_C on their own streams. The mirror model is kept in
+        self.mirror (cell vectors, plots)."""
+        htx = self.HTX_Type
+        if htx in self._NO_REVERSE:
+            raise ValueError(f"{htx}: hot and cold inlet temperatures are reversed (T_su_H = "
+                             f"{self.H.T_su:.2f} K < T_su_C = {self.C.T_su:.2f} K); the reversed spiral "
+                             "exchanger is not implemented.")
+        mirror = HexMB(htx)
+        mirror.print_flag = self.print_flag
+        mirror.set_parameters(**self._mirror_parameters())
+
+        # inlets exchanged
+        for su_mirror, su in ((mirror.su_H, self.su_C), (mirror.su_C, self.su_H)):
+            su_mirror.set_fluid(su.fluid)
+            su_mirror.set_m_dot(su.m_dot)
+            su_mirror.set_h(su.h)
+            su_mirror.set_p(su.p)
+
+        # heat transfer: user values per phase kept, correlations without the '2P' name
+        H, C = self.H, self.C
+        if self.params.get('htc_type') == 'User-Defined':
+            mirror.set_htc(htc_type='User-Defined', UD_H_HTC=C.htc_user, UD_C_HTC=H.htc_user)
+        else:
+            if '2P' in H.htc_corr or '2P' in C.htc_corr:
+                warnings.warn("hex_MB: reversed inlet temperatures: automatic choice of the two-phase "
+                              "heat transfer correlations.", stacklevel=3)
+            mirror.set_htc(htc_type=self.params.get('htc_type', 'Correlation'),
+                           Corr_H=self._without_two_phase(C.htc_corr),
+                           Corr_C=self._without_two_phase(H.htc_corr))
+        # pressure drops: same rule
+        DP_type = self.params.get('DP_type')
+        if DP_type in ('Correlation_Global', 'Correlation_Disc'):
+            mirror.set_DP(DP_type=DP_type, Corr_H=self._without_two_phase(C.dp_corr),
+                          Corr_C=self._without_two_phase(H.dp_corr))
+        elif DP_type == 'User-Defined':
+            mirror.set_DP(DP_type=DP_type, UD_H_DP=C.dp_user, UD_C_DP=H.dp_user)
+        else:
+            mirror.set_DP(DP_type=None)
+
+        Q_mirror = mirror.solve()
+
+        # results written back on the streams of this model
+        self.mirror = mirror
+        self.reversed = True
+        self.Q_dot = -Q_mirror
+        self.Q.set_Q_dot(-Q_mirror)
+        self.Qmax = mirror.Qmax
+        self.epsilon_th = mirror.epsilon_th
+        self.residual = mirror.residual
+        self.DP_h, self.DP_c = mirror.DP_c, mirror.DP_h
+        # charges (names set by _finalize / _compute_charge, depending on charge_compute)
+        for name_H, name_C in (('M_H', 'M_C'), ('M_h', 'M_c'), ('void_fraction_H', 'void_fraction_C')):
+            setattr(self, name_H, getattr(mirror, name_C, np.nan))
+            setattr(self, name_C, getattr(mirror, name_H, np.nan))
+        self.correlations = {}
+        for key, name in mirror.correlations.items():
+            if key.startswith('hot'):
+                new_key = 'cold' + key[len('hot'):]
+            elif key.startswith('cold'):
+                new_key = 'hot' + key[len('cold'):]
+            else:
+                new_key = key
+            self.correlations[new_key] = name
+        for ex, ex_mirror in ((self.ex_H, mirror.ex_C), (self.ex_C, mirror.ex_H)):
+            ex.reset()
+            ex.set_fluid(ex_mirror.fluid)
+            ex.set_p(ex_mirror.p)
+            ex.set_h(ex_mirror.h)
+            ex.set_m_dot(ex_mirror.m_dot)
+        self.H_su, self.C_su, self.H_ex, self.C_ex = self.su_H, self.su_C, self.ex_H, self.ex_C
+        self.solved = True
+        return self.Q_dot
 
     def _solve_heat_rate(self, Q_guess=None):
         """Find Q such that sum(w) = 1, within ]0, Qmax[."""

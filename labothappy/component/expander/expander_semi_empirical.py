@@ -182,7 +182,8 @@ class ExpanderSE(BaseComponent):
                     k = 0 # Index for the filling factor
                     while not stop and k < len(ff_guess):
                         # Loop to permit multiple attempts to solve the implicit calculation 
-                        self.AS.update(CoolProp.PT_INPUTS, self.inputs['P_su'], self.su.T)
+                        # (h, p): also defined for a saturated vapour inlet, where (p, T) fails (before 2026-12-09: PT_INPUTS)
+                        self.AS.update(CoolProp.HmassP_INPUTS, self.su.h, self.inputs['P_su'])
                         m_dot_guess = ff_guess[k] * self.params['V_s'] * self.inputs['N_rot'] / 60 * self.AS.rhomass() # Guess for the mass flow rate
                         T_w_guess = x_T_guess[j] * self.su.T + (1 - x_T_guess[j]) * self.inputs['T_amb'] # Guess for the wall temperature
                         #---------------------------------------------------------------------
@@ -231,7 +232,8 @@ class ExpanderSE(BaseComponent):
                     k = 0 # Index for the filling factor
                     while not stop and k < len(rp_guess):
                         # Loop to permit multiple attempts to solve the implicit calculation 
-                        self.AS.update(CoolProp.PT_INPUTS, self.inputs['P_su'], self.su.T)
+                        # (h, p): also defined for a saturated vapour inlet, where (p, T) fails (before 2026-12-09: PT_INPUTS)
+                        self.AS.update(CoolProp.HmassP_INPUTS, self.su.h, self.inputs['P_su'])
                         T_w_guess = x_T_guess[j] * self.su.T + (1 - x_T_guess[j]) * self.inputs['T_amb'] # Guess for the wall temperature
                         P_ex_guess = self.inputs['P_su']/rp_guess[k]
                         #---------------------------------------------------------------------

@@ -449,31 +449,41 @@ class TFHEGeometry(_TubeGeometry):
         else:
             raise ValueError("Fin geometry is not 'Annular' nor 'Square'")
         p['A_t'] = np.pi * D_t_i * p['L_t'] * p['n_t']
+        # volumes of ONE bank; n_t = all the tubes of the bank (all passes). Before 2026-12-09 V_T was also
+        # multiplied by n_passes (tube volume x n_passes)
         p['V_F'] = p['L_t'] * p['w'] * p['h']
-        p['V_T'] = np.pi * D_t_i ** 2 / 4 * p['n_t'] * p['n_passes'] * p['L_t']
+        p['V_T'] = np.pi * D_t_i ** 2 / 4 * p['n_t'] * p['L_t']
 
     def solve(self, p, m_h, m_c, n_s=1, n_p=1, K=0.0):
         D_t_i, A_one, L_flow, A_flow = self._tube_basics(p, n_s, n_p)
         self._fins(p, D_t_i)
+        # p['A_f'], p['A_t'], p['V_F'], p['V_T'] are those of ONE bank: the exchanger has n_s x n_p banks.
+        # Before 2026-12-09 the film areas, the fouling resistances and the volumes were those of ONE bank
+        # while the wall resistance already used n_s x n_p banks.
+        n_banks = n_s * n_p
+        A_f_tot = p['A_f'] * n_banks
+        A_t_tot = p['A_t'] * n_banks
+        V_F_tot = p['V_F'] * n_banks
+        V_T_tot = p['V_T'] * n_banks
         # tube conduction (k_wall is a required parameter of the finned tubes)
         R_cond = wall_resistance('TFHE', p, L=p['L_t'], n_tot=p['n_t'] * n_s * n_p)
-        # fouling, on the same areas as the films: tube side on A_t, fin side on A_f
+        # fouling, on the same areas as the films: tube side on A_t, fin side on A_f (all the banks)
         R_f_T = p.get('R_f_T')
         if R_f_T is None:
             R_f_T = p.get('R_f')                    # former single fouling value
-        R_ft = R_f_T / p['A_t'] if R_f_T else 0.0
-        R_ff = p['R_f_F'] / p['A_f'] if p.get('R_f_F') else 0.0
+        R_ft = R_f_T / A_t_tot if R_f_T else 0.0
+        R_ff = p['R_f_F'] / A_f_tot if p.get('R_f_F') else 0.0
         outer_is_hot = p['fin_side'] == 'H'
         A_min, A_face = self._bank_flow_areas(p)              # outer side, ONE bank
         sides = {}
         for pre, is_outer in (('H', outer_is_hot), ('C', not outer_is_hot)):
-            A = p['A_f'] if is_outer else p['A_t']
+            A = A_f_tot if is_outer else A_t_tot
             g = self._side_geom(p, {'Dh': D_t_i, 'L': L_flow, 'K': K, 'gamma': p.get('gamma_' + pre, 0.0), 'A': A,
                                     'L_z': p['n_rows'] * p['P_H'] if is_outer else p['L_t'],
                                     'side': 'fin' if is_outer else 'tube'}, 'TFHE')
             if is_outer:                                # crossflow bank: G on the minimum free flow area
                 g['A_min'], g['A_face'] = A_min, A_face
-            sides[pre] = SideGeometry(g, A, A_min * n_p if is_outer else A_flow, p['V_F'] if is_outer else p['V_T'])
+            sides[pre] = SideGeometry(g, A, A_min * n_p if is_outer else A_flow, V_F_tot if is_outer else V_T_tot)
         return GeometryResult(sides['H'], sides['C'], R_extra=R_cond + R_ft + R_ff)
 
 
