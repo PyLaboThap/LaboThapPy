@@ -25,3 +25,4 @@ c_*.py
 *.bak
 
 .spyproject/
+report.log
