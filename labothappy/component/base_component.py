@@ -162,6 +162,10 @@ class BaseComponent:
             'DNI':       lambda val:val,
             'Theta':     lambda val:val,
             'v_wind':    lambda val:val,
+
+            # Charge
+            'charge':     lambda val:val,
+            'level':     lambda val:val,
         }
 
         unknown_keys = []  # To collect any keys that do not match the input methods
