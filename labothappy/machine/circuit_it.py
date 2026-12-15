@@ -204,8 +204,8 @@ class IterativeCircuit(BaseCircuit):
 
         Target mode (target_value provided):
             F = calculated_value(target) - target_value
-            If variable is "SC" or "SH", residual is computed on enthalpy
-            internally via CoolProp.
+            If variable is "SC", "SH" or "Q" (vapour quality, "x" is also
+            accepted), residual is computed on enthalpy internally via CoolProp.
 
         Parameters
         ----------
@@ -214,7 +214,7 @@ class IterativeCircuit(BaseCircuit):
         tolerance : float
             [CHANGED] Now USED for the convergence check. It is expressed in the
             physical unit of the compared variable (Pa for p, J/kg for h, K for T,
-            kg/s for m_dot...). For SC/SH targets the comparison is made on
+            kg/s for m_dot...). For SC/SH/Q targets the comparison is made on
             enthalpy, so the tolerance is in J/kg.
         closes : str, optional
             "ComponentName:connector_name-variable" — PRE-sweep read location.
@@ -233,6 +233,14 @@ class IterativeCircuit(BaseCircuit):
             closes_component = component_name
             closes_connector = connector_name
             closes_variable = variable
+
+        # Vapour quality: "Q" (CoolProp name) and "x" (connector attribute) are equivalent
+        variable = "x" if variable == "Q" else variable
+        closes_variable = "x" if closes_variable == "Q" else closes_variable
+
+        if variable == "x" and target_value is not None and not 0 <= target_value <= 1:
+            raise ValueError(f"{target}: the target quality must be between 0 and 1, got {target_value}. "
+                             f"Use SC or SH for a subcooled or superheated state.")
 
         self.res_vars.append({
             "target":           target,
@@ -570,6 +578,12 @@ class IterativeCircuit(BaseCircuit):
                 sign = -1 if var == "SC" else 1
                 T_target = T_sat + sign * rv["target_value"]
                 target_val = PropsSI('H', 'P', p, 'T', T_target, self.fluid)
+                var = "h"
+            elif var == "x":
+                # Compared on enthalpy: the quality is not defined outside the two-phase
+                # region, whereas h is continuous through the saturation lines
+                p = self._read_variable(comp_key, "p")
+                target_val = PropsSI('H', 'P', p, 'Q', rv["target_value"], self.fluid)
                 var = "h"
             else:
                 target_val = rv["target_value"]
