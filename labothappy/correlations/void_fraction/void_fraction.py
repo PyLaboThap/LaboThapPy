@@ -48,7 +48,7 @@ import CoolProp.CoolProp as CP
 
 from labothappy.correlations.properties.dimensionless import compute_reynolds, compute_weber
 from labothappy.toolbox.solvers.zero_brent import zero_brent
-from labothappy.correlations.properties.two_phase import get_saturated_phase_properties
+from labothappy.correlations.properties.two_phase import get_saturated_phase_properties, compute_two_phase_density
 
 EPS = 1e-12
 G_GRAVITY = 9.81  # Gravitational acceleration [m/s^2]
@@ -932,3 +932,39 @@ def compute_void_fraction(AS, params, m_dot=None, void_fraction_model='Homogeneo
     alpha = max(EPS, min(1.0 - EPS, alpha))
 
     return alpha
+
+
+def compute_charge_density(connector, params, void_fraction_model='Zivi'):
+    """
+    Density to use for the refrigerant charge at the state (p, h) of a MassConnector.
+
+    Single phase : density at (p, h).
+    Two-phase    : void-fraction weighted density, rho = alpha * rho_v + (1 - alpha) * rho_l.
+
+    Parameters
+    ----------
+    connector : MassConnector
+        Fluid state (fluid, p and h known). It is not modified.
+    params : dict
+        Geometry, only needed for the models of NEEDS_FLOW (see compute_void_fraction).
+        These models also need the mass flow rate of the connector.
+    void_fraction_model : str
+        One of VOID_FRACTION_MODELS.
+
+    Returns
+    -------
+    float
+        Density [kg/m^3]
+    """
+    try:
+        AS = CP.AbstractState("HEOS", connector.fluid)
+    except ValueError:
+        return connector.D   # e.g. incompressible fluids: always single phase
+
+    AS.update(CP.HmassP_INPUTS, connector.h, connector.p)
+    if AS.p() >= AS.p_critical() or not 0.0 < AS.Q() < 1.0:
+        return AS.rhomass()
+
+    alpha = compute_void_fraction(AS, params, connector.m_dot, void_fraction_model=void_fraction_model)
+    props = get_saturated_phase_properties(AS)
+    return compute_two_phase_density(props["x"], props["rho_l"], props["rho_v"], alpha)

@@ -22,6 +22,7 @@ from scipy.optimize import brentq
 
 from labothappy.component.base_component import BaseComponent
 from labothappy.connector.mass_connector import MassConnector
+from labothappy.correlations.void_fraction.void_fraction import compute_charge_density
 
 "Constant for Kv to pressure drop conversion (SI units)"
 RHO0 = 1000.0          # reference density for Kv [kg/m3]
@@ -47,7 +48,12 @@ class KvComponent(BaseComponent):
     **Parameters**
     ----------
     Kv        : flow coefficient when open [m3/h]
-    V_int     : internal volume [m3]
+    V_int     : internal volume [m3] (optional, only needed to compute the charge)
+    void_fraction_model : void fraction model used for the charge in two-phase, one of
+                VOID_FRACTION_MODELS (optional, default 'Zivi'). The pressure drop
+                still uses the homogeneous density.
+    D         : inner diameter [m] (optional, only needed for the void fraction models
+                that depend on the mass flux, see NEEDS_FLOW)
     opening   : 0..1, scales Kv (1 = fully open, 0 = closed). Allows ramps during
                 mode transitions. Kv_eff = opening * Kv.          (default 1.0)
     x_T       : pressure-drop ratio factor (IEC 60534)            (default 0.63)
@@ -60,7 +66,7 @@ class KvComponent(BaseComponent):
 
     **Outputs**
     ----------
-    dp [Pa], P_ex [Pa], h_ex [J/kg] (isenthalpic), charge [kg], regime [str], flags [dict]
+    dp [Pa], P_ex [Pa], h_ex [J/kg] (isenthalpic), charge [kg] (None if V_int is not given), regime [str], flags [dict]
     solve() also returns these results as a dict.
 
     """
@@ -69,6 +75,7 @@ class KvComponent(BaseComponent):
         super().__init__()
         self.su = MassConnector()  # Inlet
         self.ex = MassConnector()  # Outlet
+        self.charge = None         # Refrigerant charge [kg], only computed if V_int is given
         # Default parameters (can be overridden with set_parameters)
         self.set_parameters(opening=1.0, x_T=0.63, F_L=0.9, x_lim=0.05)
 
@@ -76,7 +83,8 @@ class KvComponent(BaseComponent):
         return ['P_su', 'h_su', 'm_dot', 'fluid']
 
     def get_required_parameters(self):
-        return ['Kv', 'V_int', 'opening', 'x_T', 'F_L', 'x_lim']
+        # V_int is optional: it is only used to compute the refrigerant charge
+        return ['Kv', 'opening', 'x_T', 'F_L', 'x_lim']
     
     # ---------------------------------------------------------------- pure physics (no CoolProp: testable on their own)
     @staticmethod
@@ -130,6 +138,7 @@ class KvComponent(BaseComponent):
 
     # ---------------------------------------------------------------
     def solve(self):
+        self.charge = None
         self.check_calculable()
         self.check_parametrized()
         if not (self.calculable and self.parametrized):
@@ -163,6 +172,7 @@ class KvComponent(BaseComponent):
         fl, P_su, h_su = self.su.fluid, self.su.p, self.su.h
         x = dp / P_su
         P_ex, h_ex = P_su - dp, h_su
+        self.ex.reset()  # Otherwise ex.T, ex.D... are not updated when the component is solved again
         self.ex.set_p(P_ex)
         self.ex.set_h(h_ex)
         self.ex.set_fluid(fl)
@@ -188,11 +198,15 @@ class KvComponent(BaseComponent):
         self.dp, self.x, self.regime, self.flags, self.phase_su = dp, x, regime, flags, st["phase"]
 
     def _compute_charge(self):
-        rho_su = self._fluid_state(self.su.fluid, self.su.p, self.su.h)['rho']
-        rho_ex = self._fluid_state(self.ex.fluid, self.ex.p, self.ex.h)['rho']
+        V_int = self.params.get('V_int')
+        if V_int is None:
+            return
+
+        void_fraction_model = self.params.get('void_fraction_model') or 'Zivi'
+        rho_su = compute_charge_density(self.su, self.params, void_fraction_model)
+        rho_ex = compute_charge_density(self.ex, self.params, void_fraction_model)
 
         rho_mean = 0.5 * (rho_su + rho_ex)
-        V_int = float(self.params.get('V_int'))
         self.charge = rho_mean * V_int
 
 
