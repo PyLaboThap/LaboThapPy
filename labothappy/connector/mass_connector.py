@@ -146,6 +146,7 @@ class MassConnector:
         self.cp = None              # Specific heat capacity [J/kg/K]
         self.SC = None              # Subcooling [K]
         self.SH = None              # Superheating [K]
+        self._clear_SC_SH_input()
          
         self.CP_map = {
             # --- Mass-based inputs ---
@@ -180,12 +181,23 @@ class MassConnector:
         self.cp = None
         self.SC = None
         self.SH = None
-    
+        self._clear_SC_SH_input()
+
+    def _clear_SC_SH_input(self):
+        """
+        Forget the subcooling/superheating imposed by the user.
+
+        self.SC and self.SH are recomputed from every known state. Only the values imposed
+        with set_SC / set_SH are used to define the state, so they are stored separately.
+        """
+        self._SC_SH_input = None    # ('SC', value) or ('SH', value) if imposed by the user
+        self._SC_SH_anchor = None   # 'P' or 'T': the variable given together with SC/SH
+
     def check_completely_known(self):
         if self.fluid != None:
             if len(self.variables_input)>2:
                 warnings.warn("Error: Too many state variables")
-            elif (len(self.variables_input) == 2 or (len(self.variables_input) == 1 and (self.SC is not None or self.SH is not None))):
+            elif (len(self.variables_input) == 2 or (len(self.variables_input) == 1 and self._SC_SH_input is not None)):
                 self.calculate_properties()
             elif len(self.variables_input)<2:
                 pass
@@ -220,71 +232,51 @@ class MassConnector:
     
         return self.CP_map[pair_sorted], reversed_flag
     
-    def _replace_state_variable(self, key, value):
+    def _resolve_SC_SH_input(self):
         """
-        Replace or insert a state variable in variables_input.
-        Ensures only valid CoolProp inputs are used.
+        Turn the SC/SH imposed by the user into a (P, T) pair in variables_input.
+
+        The variable given together with SC/SH (P or T) is kept, the other one is computed.
+        Returns False if the state cannot be determined.
         """
-        for i, var in enumerate(self.variables_input):
-            if var[0] == key:
-                self.variables_input[i][1] = value
-                return
-        self.variables_input.append([key, value])
+        known = {var[0] for var in self.variables_input}
 
+        if len(known) >= 2 and not known <= {'P', 'T'}:
+            # The state has been redefined with other variables (h, s, D, x): SC/SH no longer applies
+            self._clear_SC_SH_input()
+            return True
 
-    def calculate_properties(self):
-        # 1) Resolve superheating/subcooling into T or P
+        if self._SC_SH_anchor is None:
+            if 'P' in known:
+                self._SC_SH_anchor = 'P'
+            elif 'T' in known:
+                self._SC_SH_anchor = 'T'
+            else:
+                return False  # Cannot resolve SC/SH without T or p
+
+        name, value = self._SC_SH_input
+        # Saturated liquid for the subcooling, saturated vapour for the superheating
+        Q, dT = (0, -value) if name == 'SC' else (1, value)
+
         try:
-            if self.SH is not None and self.SC is not None:
-                raise ValueError("Cannot specify both SH and SC simultaneously.")
-
-            # ---- SUPERHEATING ----
-            if self.SH is not None:
-                if self.p is not None:
-                    # p known -> compute T
-                    self.AS.update(CP.PQ_INPUTS, self.p, 1) # Saturation temp at given p
-                    T_sat = self.AS.T()
-                    self.T = T_sat + self.SH
-                elif self.T is not None:
-                    # T known -> compute p
-                    self.AS.update(CP.QT_INPUTS, 1, self.T - self.SH) # Saturation p at given T
-                    self.p = self.AS.p()
-                else:
-                    pass  # Cannot resolve SH without T or p
-            # ---- SUBCOOLING ----
-            elif self.SC is not None:
-                if self.p is not None:
-                    # p known -> compute T
-                    self.AS.update(CP.PQ_INPUTS, self.p, 0) # Saturation temp at given p
-                    T_sat = self.AS.T()
-                    self.T = T_sat - self.SC
-                elif self.T is not None:
-                    # T known -> compute p
-                    self.AS.update(CP.QT_INPUTS, 0, self.T + self.SC) # Saturation p at given T
-                    self.p = self.AS.p()
-                else:
-                    pass  # Cannot resolve SC without T or p
-
+            if self._SC_SH_anchor == 'P':
+                self.AS.update(CP.PQ_INPUTS, self.p, Q)
+                self.T = self.AS.T() + dT
+            else:
+                self.AS.update(CP.QT_INPUTS, Q, self.T - dT)
+                self.p = self.AS.p()
         except Exception as e:
             warnings.warn(f"SH/SC resolution failed: {e}")
+            return False
+
+        self.variables_input = [['P', self.p], ['T', self.T]]
+        return True
+
+    def calculate_properties(self):
+        # 1) Resolve the superheating/subcooling imposed by the user into T or P
+        if self._SC_SH_input is not None and not self._resolve_SC_SH_input():
             return
-        
-        # --- After resolving SH / SC ---
-        if self.SH is not None or self.SC is not None:
 
-            # Ensure variables_input contains T or P, not SC/SH
-            if self.T is not None:
-                self._replace_state_variable('T', self.T)
-
-            if self.p is not None:
-                self._replace_state_variable('P', self.p)
-
-            # Remove any illegal keys just in case
-            self.variables_input = [
-                v for v in self.variables_input if v[0] in ['T', 'P', 'H', 'S', 'D', 'Q']
-            ]
-
-        
         # 2) Calculate properties based on two known variables
         
         if len(self.variables_input) > 1:
@@ -308,6 +300,8 @@ class MassConnector:
             self.state_known = True
             
             # Compute SH et SC
+            self.SC = None
+            self.SH = None
             if hasattr(self, "AS_sat") and self.T < self.AS.T_critical() and self.p < self.AS.p_critical():
                 self.AS_sat.update(CP.PQ_INPUTS, self.p, 0.5)
                 T_sat = self.AS_sat.T()
@@ -391,6 +385,8 @@ class MassConnector:
         self.check_completely_known()
         
     def set_T(self, value):
+        if self._SC_SH_anchor == 'P': # The state was given by p and SC/SH: it is now given by p and T
+            self._clear_SC_SH_input()
         # print('set_T', value)
         if self.T != None: # If the temperature is already known, update the value and the corresponding variable in the list
             self.T = value
@@ -415,6 +411,8 @@ class MassConnector:
         self.check_completely_known()
         
     def set_p(self, value):
+        if self._SC_SH_anchor == 'T': # The state was given by T and SC/SH: it is now given by T and p
+            self._clear_SC_SH_input()
         # print('set_p', value)
         if self.p != None: # If the pressure is already known, update the value and the corresponding variable in the list
             self.p = value
@@ -539,72 +537,32 @@ class MassConnector:
             self.cp = value # We don't want to calculate in this case
 
     def set_SC(self, value):
-        self.SC = value
-        self.SH = None  # enforce exclusivity
-    
-        # If state was already fully defined, reset it and keep only p or T
-        # so we don't end up with 3 variables in variables_input
-        if len(self.variables_input) >= 2:
-            if self.p is not None:
-                # Keep p, drop everything else — SC will resolve T
-                self.variables_input = [['P', self.p]]
-                self.T = None; self.h = None; self.s = None
-                self.D = None; self.x = None; self.state_known = False
-            elif self.T is not None:
-                # Keep T, drop everything else — SC will resolve p
-                self.variables_input = [['T', self.T]]
-                self.p = None; self.h = None; self.s = None
-                self.D = None; self.x = None; self.state_known = False
-    
-        if self.p is not None:
-            try:
-                self.AS.update(CP.PQ_INPUTS, self.p, 0)
-                T_sat = self.AS.T()
-                self.set_T(T_sat - self.SC)
-            except Exception as e:
-                warnings.warn(f"set_SC: could not resolve T from p: {e}")
-        elif self.T is not None:
-            try:
-                self.AS.update(CP.QT_INPUTS, 0, self.T + self.SC)
-                self.set_p(self.AS.p())
-            except Exception as e:
-                warnings.warn(f"set_SC: could not resolve p from T: {e}")
-        else:
-            self.check_completely_known()
- 
+        self._set_SC_SH('SC', value)
+
     def set_SH(self, value):
-        self.SH = value
-        self.SC = None  # enforce exclusivity
-    
-        # If state was already fully defined, reset it and keep only p or T
-        # so we don't end up with 3 variables in variables_input
-        if len(self.variables_input) >= 2:
-            if self.p is not None:
-                # Keep p, drop everything else — SH will resolve T
-                self.variables_input = [['P', self.p]]
-                self.T = None; self.h = None; self.s = None
-                self.D = None; self.x = None; self.state_known = False
-            elif self.T is not None:
-                # Keep T, drop everything else — SH will resolve p
-                self.variables_input = [['T', self.T]]
-                self.p = None; self.h = None; self.s = None
-                self.D = None; self.x = None; self.state_known = False
-    
-        if self.p is not None:
-            try:
-                self.AS.update(CP.PQ_INPUTS, self.p, 1)
-                T_sat = self.AS.T()
-                self.set_T(T_sat + self.SH)
-            except Exception as e:
-                warnings.warn(f"set_SH: could not resolve T from p: {e}")
-        elif self.T is not None:
-            try:
-                self.AS.update(CP.QT_INPUTS, 1, self.T - self.SH)
-                self.set_p(self.AS.p())
-            except Exception as e:
-                warnings.warn(f"set_SH: could not resolve p from T: {e}")
-        else:
-            self.check_completely_known()
+        self._set_SC_SH('SH', value)
+
+    def _set_SC_SH(self, name, value):
+        """Impose the subcooling ('SC') or the superheating ('SH'): they are mutually exclusive."""
+        self.SC = value if name == 'SC' else None
+        self.SH = value if name == 'SH' else None
+        self._clear_SC_SH_input()
+        self._SC_SH_input = (name, value)
+
+        # If the state was already fully defined, keep only p (or T if p is not known):
+        # the other variable is computed from SC/SH
+        if len(self.variables_input) >= 2 and (self.p is not None or self.T is not None):
+            p, T = self.p, self.T
+            self.T = self.p = self.h = self.s = self.D = self.x = None
+            self.state_known = False
+            if p is not None:
+                self.p = p
+                self.variables_input = [['P', p]]
+            else:
+                self.T = T
+                self.variables_input = [['T', T]]
+
+        self.check_completely_known()
 
     def clear_state(self, keep_fluid=True):
         """
@@ -636,6 +594,7 @@ class MassConnector:
         # Reset saturation offsets
         self.SC = None
         self.SH = None
+        self._clear_SC_SH_input()
 
         # Reset flow rates
         self.m_dot = None

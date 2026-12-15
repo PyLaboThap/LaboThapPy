@@ -170,7 +170,9 @@ class BaseComponent:
 
         unknown_keys = []  # To collect any keys that do not match the input methods
 
-        for key, value in self.inputs.items():
+        # Only apply the inputs of this call: self.inputs also holds values read back from the
+        # connectors by sync_inputs, which would overwrite the new state with the previous one
+        for key, value in kwargs.items():
             method = input_methods.get(key)
             if method:
                 try:
