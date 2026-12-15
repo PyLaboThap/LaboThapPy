@@ -75,6 +75,10 @@ class LiquidReceiver(BaseComponent):
                mode with a saturated-liquid inlet (x_su = 0), where eq. (3.90)
                depends on the filling ratio.
 
+        If neither charge nor level is given and the inlet is a saturated liquid, the
+        charge cannot be determined: the receiver only passes the inlet state to the
+        outlet ("pass_through" mode) and the charge and level outputs are None.
+
     **Outputs**:
 
         h_ex: Exhaust specific enthalpy [J/kg] (also in self.ex)
@@ -91,9 +95,10 @@ class LiquidReceiver(BaseComponent):
 
         charge: Refrigerant charge in the receiver (imposed or computed) [kg]
 
-        mode: "level" (charge imposed) or "charge" (charge computed)
+        mode: "level" (charge imposed), "charge" (charge computed) or "pass_through"
+              (charge and level unknown)
 
-        level_status: "ok", "full" or "empty"
+        level_status: "ok", "full", "empty" or "unknown" (pass_through mode)
 
         inlet_state: "subcooled", "saturated_liquid", "two_phase" or "superheated"
     """
@@ -110,8 +115,9 @@ class LiquidReceiver(BaseComponent):
         self.V_LR = None     # total internal volume [m^3]
         self.H_LR = None     # total internal height [m]
 
-        self.level_status = None
         self.inlet_state = None
+        self.mode = None
+        self._reset_charge_results()
 
     def get_required_inputs(self):
         # "charge" (or "level" for a saturated-liquid inlet) are optional inputs
@@ -119,6 +125,16 @@ class LiquidReceiver(BaseComponent):
 
     def get_required_parameters(self):
         return ["D_in", "H_cyl", "R_crown", "r_knuckle"]
+
+    def _reset_charge_results(self):
+        """Charge and level outputs: None as long as they are not determined."""
+        self.charge = None
+        self.M_LR = None
+        self.L_LR = None
+        self.L_LR_raw = None
+        self.V_liq = None
+        self.level = None
+        self.level_status = None
 
     # ------------------------------------------------------------------
     # Geometry
@@ -242,7 +258,12 @@ class LiquidReceiver(BaseComponent):
                 self.inlet_state = "superheated"
             self.x_su = x_su
 
-            if M is None:
+            self._reset_charge_results()
+            if M is None and self.inputs.get("level") is None and self.inlet_state == "saturated_liquid":
+                # ------- Pass-through mode: charge and level cannot be determined ----------
+                self.mode = "pass_through"
+                self.level_status = "unknown"
+            elif M is None:
                 # ---------------- Charge mode: compute M_LR from eq. (3.90) ----------------
                 self.mode = "charge"
                 self._solve_charge_mode(V, rho_l, rho_v, rho_su)
@@ -272,17 +293,12 @@ class LiquidReceiver(BaseComponent):
     # ------------------------------------------------------------------
     def _solve_charge_mode(self, V, rho_l, rho_v, rho_su):
         """Charge computed from the inlet state with eq. (3.90).
-        For a saturated-liquid inlet (x_su = 0) the level must be provided."""
+        For a saturated-liquid inlet (x_su = 0) the level is given (see solve)."""
         if self.inlet_state == "subcooled":
             L = 1.0
             self.M_LR = V * rho_su
         elif self.inlet_state == "saturated_liquid":
-            level_in = self.inputs.get("level")
-            if level_in is None:
-                raise ValueError(
-                    "Saturated-liquid inlet (x_su = 0): the charge depends on the liquid level. "
-                    "Provide either 'charge' or 'level' [m]."
-                )
+            level_in = self.inputs["level"]
             if not 0.0 <= level_in <= self.H_LR:
                 warnings.warn(
                     f"Imposed level {level_in * 1e3:.1f} mm is outside [0, {self.H_LR * 1e3:.1f}] mm: clipped.",
@@ -369,10 +385,13 @@ class LiquidReceiver(BaseComponent):
         print(f"Internal height  : {self.H_LR * 1e3:.1f} mm")
         print(f"Mode             : {self.mode}")
         print(f"Inlet state      : {self.inlet_state} (x_su = {self.x_su:.4f})")
-        print(f"Filling ratio    : {self.L_LR:.3f} (raw {self.L_LR_raw:.3f}) -> {self.level_status}")
-        print(f"Liquid level     : {self.level * 1e3:.1f} mm")
-        print(f"Charge           : {self.charge:.4f} kg")
-        print(f"M_LR (eq. 3.90)  : {self.M_LR:.4f} kg")
+        if self.mode == "pass_through":
+            print("Charge and level : unknown (give 'charge' or 'level' to compute them)")
+        else:
+            print(f"Filling ratio    : {self.L_LR:.3f} (raw {self.L_LR_raw:.3f}) -> {self.level_status}")
+            print(f"Liquid level     : {self.level * 1e3:.1f} mm")
+            print(f"Charge           : {self.charge:.4f} kg")
+            print(f"M_LR (eq. 3.90)  : {self.M_LR:.4f} kg")
         print(f"h_ex = {self.ex.h:.1f} J/kg, T_ex = {self.ex.T - 273.15:.2f} °C")
 
 
