@@ -290,6 +290,7 @@ class HexMB(BaseComponent):
         self.correlations = {}              # correlations used, filled by solve()
         self._auto_choice = {}
         self._Qmax_for_choice = np.nan
+        self._warning_types_shown = set()   # (category, file, line) already shown by solve()
 
     # =========================================================================
     # INPUTS, PARAMETERS AND CORRELATION SETTINGS
@@ -1190,6 +1191,58 @@ class HexMB(BaseComponent):
     # =========================================================================
 
     def solve(self, only_external=False, and_solve=True):
+        """Solve the exchanger (see _solve_core).
+
+        Warning summary (2026-12-14): the warnings raised during the resolution (correlations
+        evaluated at every cell and every iteration, e.g. Pis'mennyi validity ranges) are
+        recorded and shown at the END of the solve, ONE per type: same category and same line
+        of code. The first message of each type is shown, with the number of messages of this
+        type. The warning still points to the line that raised it (correlation file).
+        A type is shown only once per exchanger: when the same exchanger is solved again (e.g.
+        in a cycle iteration), the types already shown are not repeated.
+        The warning filters are not changed: only the display function (warnings.showwarning)
+        is replaced during the solve, so 'ignore' / 'error' filters of the user still apply.
+        """
+        recorded = []                       # (category, file, line, message) of each warning
+        previous_showwarning = warnings.showwarning
+
+        def record(message, category, filename, lineno, file=None, line=None):
+            recorded.append((category, filename, lineno, str(message)))
+
+        warnings.showwarning = record
+        try:
+            result = self._solve_core(only_external, and_solve)
+        finally:
+            # summary shown also when the solve fails
+            warnings.showwarning = previous_showwarning
+            self._show_warning_summary(recorded)
+        return result
+
+    def _show_warning_summary(self, recorded):
+        """Show one warning per type (category, file, line), in the order of first occurrence,
+        except the types already shown at an earlier solve of this exchanger.
+
+        recorded : list of (category, file, line, message) recorded during the solve
+        """
+        first_message = {}      # (category, file, line) -> first message of this type
+        count = {}              # (category, file, line) -> number of messages of this type
+        for category, filename, lineno, message in recorded:
+            key = (category, filename, lineno)
+            if key not in first_message:
+                first_message[key] = message
+                count[key] = 0
+            count[key] = count[key] + 1
+        for key, message in first_message.items():
+            if key in self._warning_types_shown:
+                continue            # already shown at an earlier solve of this exchanger
+            self._warning_types_shown.add(key)
+            if count[key] > 1:
+                message = message + f" [{count[key]} warnings of this type during the hex_MB " \
+                                    "solve, first one shown]"
+            category, filename, lineno = key
+            warnings.warn_explicit(message, category, filename, lineno)
+
+    def _solve_core(self, only_external=False, and_solve=True):
         if not self.check_calculable():
             raise ValueError("Component not calculable: check the inputs.")
         self._setup_geometry()          # before the parameter check: it derives some parameters

@@ -3,8 +3,8 @@ import matplotlib.pyplot as plt
 from matplotlib import cm, colors
 from matplotlib.colors import LogNorm
 
-# determine_cell_overlap_SPHE doit être importable ici (même module ou import)
-# from cell_overlap_sphe import determine_cell_overlap_SPHE
+from labothappy.toolbox.heat_exchangers.hex_MB_charge_sensitive.cell_overlap_MBHX import (
+    determine_cell_overlap_SPHE)   # G43 (2026-12-13): was missing (NameError in plot_incidence)
 
 SPIRAL_TYPES = ('SPHE', 'SCHE')
 TWO_PI = 2 * np.pi

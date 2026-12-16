@@ -1,5 +1,4 @@
 
-import __init__
 import numpy as np
 from scipy.interpolate import interp1d
 from CoolProp.CoolProp import PropsSI
@@ -80,7 +79,7 @@ if __name__ == "__main__":
         Omega_s,D_s,D,geom = turbine_0D_design(Omega_pp_rads, Q, h_1, h_2, rho_1)
         
       
-print(f"Omega_s: {Omega_s}")
-print(f"D_s: {D_s}")
-print(f"D: {D}")
-print(f"geom: {geom}")
+    print(f"Omega_s: {Omega_s}")
+    print(f"D_s: {D_s}")
+    print(f"D: {D}")
+    print(f"geom: {geom}")

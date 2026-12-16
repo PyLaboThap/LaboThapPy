@@ -228,9 +228,9 @@ class RadialTurbineMeanLineDesign(object):
         self.total_states['D'][position] = self.AS.rhomass()            
 
         try:        
-            self.static_states['A'][position] = self.AS.speed_sound()            
-        except:
-            self.static_states['A'][position] = -1  
+            self.total_states['A'][position] = self.AS.speed_sound()   # T13 (2026-12-15): total state
+        except Exception:
+            self.total_states['A'][position] = -1  
             
         self.total_states['V'][position] = self.AS.viscosity()            
         
@@ -246,7 +246,7 @@ class RadialTurbineMeanLineDesign(object):
         
         try:        
             self.static_states['A'][position] = self.AS.speed_sound()            
-        except:
+        except Exception:
             self.static_states['A'][position] = -1            
             
         self.static_states['V'][position] = self.AS.viscosity()            
@@ -335,7 +335,8 @@ class RadialTurbineMeanLineDesign(object):
         self.Vel_Tri_R['beta5'] = np.arctan(self.Vel_Tri_R['wu5']/self.Vel_Tri_R['vm5'])
         
         # Euler Equation determines vt4
-        self.Vel_Tri_R['vu4'] = (self.Dh0 + self.Vel_Tri_R['u5']*self.Vel_Tri_R['vm5'])/self.Vel_Tri_R['u4']
+        # T12 (2026-12-15): Euler Dh0 = u4 vu4 - u5 vu5 -> vu4 = (Dh0 + u5 vu5) / u4 (was u5 vm5)
+        self.Vel_Tri_R['vu4'] = (self.Dh0 + self.Vel_Tri_R['u5']*self.Vel_Tri_R['vu5'])/self.Vel_Tri_R['u4']
         self.Vel_Tri_R['alpha4'] = np.arctan(self.Vel_Tri_R['vu4']/self.Vel_Tri_R['vm4'])
         self.Vel_Tri_R['v4'] = np.sqrt(self.Vel_Tri_R['vu4']**2 + self.Vel_Tri_R['vm4']**2)
 
@@ -463,7 +464,7 @@ class RadialTurbineMeanLineDesign(object):
         
         try:
             self.sol = minimize(find_eta_blade, [1,1], bounds=[(self.eta_is-0.1, 1), (self.eta_is-0.1, 1)], tol = 1e-4)
-        except:
+        except Exception:
             obj = 1000
             print(f"-------------------------")
             print(f"eta_is : {obj}")
@@ -478,7 +479,10 @@ class RadialTurbineMeanLineDesign(object):
         self.AS.update(CP.PSmass_INPUTS, self.inputs['p_ex'], self.static_states['S'][1])
         h5s = self.AS.hmass()
         
-        self.eta_is = (self.total_states['H'][1] - self.static_states['H'][5])/(self.total_states['H'][1] - h5s)
+        # T3 (2026-12-14): total-to-static efficiency with the TOTAL outlet enthalpy h05
+        # (the exit kinetic energy v5^2/2 is a loss). Was: static h5, which gave eta > the
+        # imposed efficiency (0.993 in the example) and rewarded a high exit velocity.
+        self.eta_is = (self.total_states['H'][1] - self.total_states['H'][5])/(self.total_states['H'][1] - h5s)
         
         if self.sol.success:
             obj = -self.eta_is
@@ -494,7 +498,25 @@ class RadialTurbineMeanLineDesign(object):
 
 #%%
 
-    def design(self):
+    def report_pso_iteration(self, costs):
+        """
+        Display of the PSO objective after each iteration (2026-12-15): best objective so far
+        (objective = -eta_is, 1000 = failed design), best objective of this iteration and number of
+        successful designs.
+        """
+        self.pso_iteration += 1
+        best_now = min(costs)
+        self.pso_best_obj = min(self.pso_best_obj, best_now)
+        n_valid = 0
+        for c in costs:
+            if c < 1000:
+                n_valid += 1
+        if self.pso_verbose:
+            print(f"Iteration {self.pso_iteration:3d} | best objective {self.pso_best_obj:.5f} | "
+                  f"best of this iteration {best_now:.5f} | successful designs {n_valid}/{len(costs)}",
+                  flush=True)
+
+    def design(self, verbose=True):
         bounds = (np.array([
             self.params['psi_bounds'][0],
             self.params['phi_bounds'][0],
@@ -514,66 +536,55 @@ class RadialTurbineMeanLineDesign(object):
             for xi in rounded_x:
                 c = self.design_system(xi)
                 costs.append(c)
+            self.report_pso_iteration(costs)
             return np.asarray(costs, dtype=float)
     
+        # Stop: the best cost changes by less than ftol (relative) during ftol_iter = 5 iterations
+        # (former patience), or 40 iterations.
         optimizer = ps.single.GlobalBestPSO(
             n_particles=10,
             dimensions=4,
             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-            bounds=bounds
+            bounds=bounds,
+            ftol=1e-3,
+            ftol_iter=5,
         )
-    
-        patience = 5
-        tol = 1e-3
-        max_iter = 40
-        no_improve_counter = 0
-        best_cost = np.inf
-    
-        for i in range(max_iter):
-            optimizer.optimize(objective_wrapper, iters=1, verbose=False)
-            current_best = optimizer.swarm.best_cost
-    
-            # between-iteration W_dot raise
-            batch_best = getattr(self, "_last_batch_max_wdot", self.inputs.get("W_dot", 0.0))
-            if batch_best > self.inputs.get("W_dot", 0.0):
-                self.inputs["W_dot"] = batch_best
-                # print(f"[iter {i+1}] raised target W_dot to {self.inputs['W_dot']:.3f} W")
-    
-            if current_best < best_cost - tol:
-                best_cost = current_best
-                no_improve_counter = 0
-            else:
-                no_improve_counter += 1
-            # print(f"[{i+1}] Best cost: {best_cost:.6f}")
-            if no_improve_counter >= patience:
-                print("Stopping early due to stagnation.")
-                break
-    
+
+        # Display of the objective at each iteration (report_pso_iteration)
+        self.pso_verbose = verbose
+        self.pso_iteration = 0
+        self.pso_best_obj = np.inf
+
+        # One optimize() call (T49, 2026-12-15): repeated optimize(iters=1) calls reset the personal
+        # bests. (The former W_dot raise was inactive here: the batch maximum was never computed.)
+        optimizer.optimize(objective_wrapper, iters=40, verbose=False)
+
         best_pos = optimizer.swarm.best_pos
         self.design_system(best_pos)
     
         print(f"Parameters : {self.inputs['psi'], self.inputs['phi'], self.inputs['xhi'], self.params['r5_r4_bounds']}")
         print(f"Turbine rotation speed: {self.Omega} [RPM]")
         print(f"Turbine total-to-static efficiency : {self.eta_is} [-]")
-        print(f"Turbine Generation : {self.W_dot} [W]")
+        print(f"Turbine Generation : {self.inputs['W_dot']} [W]")  # G51: W_dot is an input
         return best_pos
 
-Turb = RadialTurbineMeanLineDesign('CO2')
+if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when executed, not on import
+    Turb = RadialTurbineMeanLineDesign('CO2')
 
-Turb.set_inputs(
-    mdot = 100, # kg/s
-    W_dot = 4.69*1e6, # W
-    p0_su = 140*1e5, # Pa
-    T0_su = 273.15 + 121, # K
-    p_ex = 39.8*1e5, # Pa
-    )
+    Turb.set_inputs(
+        mdot = 100, # kg/s
+        W_dot = 4.69*1e6, # W
+        p0_su = 140*1e5, # Pa
+        T0_su = 273.15 + 121, # K
+        p_ex = 39.8*1e5, # Pa
+        )
 
-Turb.set_parameters(
-    r5_r4_bounds = [0.3,0.7], # [-] : r5/r4 ratio
-    psi_bounds = [0.5, 1.5],
-    phi_bounds = [0.3, 0.6],
-    xhi_bounds = [0.3, 0.6]
-    )
+    Turb.set_parameters(
+        r5_r4_bounds = [0.3,0.7], # [-] : r5/r4 ratio
+        psi_bounds = [0.5, 1.5],
+        phi_bounds = [0.3, 0.6],
+        xhi_bounds = [0.3, 0.6]
+        )
     
-Turb.design()
+    Turb.design()
 

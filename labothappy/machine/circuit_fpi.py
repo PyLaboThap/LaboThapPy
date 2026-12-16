@@ -701,7 +701,7 @@ class CircuitFPI(BaseCircuit):
         for it_var_name in self.it_vars:
             it_var = self.it_vars[it_var_name]
             
-            if it_var.obj_type is not "Link":
+            if it_var.obj_type != "Link":   # G45 (2026-12-13): was `is not`
                 obj_connector = getattr(self.components[it_var.obj_comp_name].model, it_var.obj_connector_name)
                 obj_current_value = getattr(obj_connector, it_var.obj_prop_name)
         

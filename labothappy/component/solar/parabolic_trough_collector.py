@@ -190,7 +190,12 @@ class PTCollector(BaseComponent):
         self.check_parametrized()
         
 
-        self.AS = CP.AbstractState('HEOS', self.su.fluid)
+        # CoolProp state: same backend as the inlet connector. Incompressible fluid
+        # ('INCOMP::Name', e.g. a thermal oil): INCOMP backend with the short name 'Name'; otherwise HEOS.
+        if self.su.AS.backend_name() == 'IncompressibleBackend':
+            self.AS = CP.AbstractState('INCOMP', self.su.fluid.split('::')[-1])
+        else:
+            self.AS = CP.AbstractState('HEOS', self.su.fluid)
         
         if self.calculable and self.parametrized:
             

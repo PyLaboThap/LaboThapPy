@@ -70,7 +70,7 @@ class RadialTurbineMeanLineDesign(object):
         try:
             self.AS_bicubic.update(CP_INPUTS, input_1, input_2)
             AS = self.AS_bicubic 
-        except:
+        except Exception:
             self.AS.update(CP_INPUTS, input_1, input_2)
             AS = self.AS
         
@@ -83,7 +83,7 @@ class RadialTurbineMeanLineDesign(object):
 
         try:        
             self.total_states['A'][position] = AS.speed_sound()            
-        except:
+        except Exception:
             self.total_states['A'][position] = -1  
             
         self.total_states['V'][position] = AS.viscosity()            
@@ -95,7 +95,7 @@ class RadialTurbineMeanLineDesign(object):
         try:
             self.AS_bicubic.update(CP_INPUTS, input_1, input_2)
             AS = self.AS_bicubic 
-        except:
+        except Exception:
             self.AS.update(CP_INPUTS, input_1, input_2)
             AS = self.AS 
                 
@@ -108,7 +108,7 @@ class RadialTurbineMeanLineDesign(object):
         
         try:        
             self.static_states['A'][position] = AS.speed_sound()            
-        except:
+        except Exception:
             self.static_states['A'][position] = -1            
             
         self.static_states['V'][position] = AS.viscosity()            
@@ -236,7 +236,8 @@ class RadialTurbineMeanLineDesign(object):
             self.AS.update(CP.PSmass_INPUTS, self.inputs['p_ex'], self.static_states['S'][3])         
             h5_is = self.AS.hmass()
             
-            h05 = h5 + self.Vel_Tri_R['w5']**2 / 2 
+            # T4 (2026-12-14): absolute total enthalpy with v5 (was w5: relative total)
+            h05 = h5 + self.Vel_Tri_R['v5']**2 / 2
                         
             self.AS.update(CP.HmassSmass_INPUTS, h5_is, self.static_states['S'][3])
             p5 = self.AS.p()
@@ -322,7 +323,11 @@ class RadialTurbineMeanLineDesign(object):
             self.Vel_Tri_S['alpha3'] = alpha3 = np.arctan(self.Vel_Tri_S['vu3']/self.Vel_Tri_S['vm3'])
     
             # Rodgers correlation for stator loss (1967)
-            self.Re_3 = Re_3 = v3*self.params['b3']/self.static_states['V'][2]
+            # Stator Reynolds number (T5, 2026-12-15): rho v b / mu, all at the static state 3
+            # (was v3*b3/mu2: no density, viscosity at state 2)
+            rho3 = self.static_states['D'][3]
+            mu3 = self.static_states['V'][3]
+            self.Re_3 = Re_3 = rho3*v3*self.params['b3']/mu3
             self.losses['Dh_S_nozzle'] = nozzle_losses(v3, Re_3, alpha3, S3, c, self.params['b3'])
             
             h03 = self.total_states['H'][1] - self.losses['Dh_S_nozzle']
@@ -417,7 +422,10 @@ class RadialTurbineMeanLineDesign(object):
 
         def stator_inlet_calc(x):
             rho2 = x[0]
-            self.Vel_Tri_S['v2'] = v2 = self.inputs['mdot']/(2*np.pi*self.params['r2']*self.params['b2']*rho2)
+            # T28 (2026-12-15): the mass flow gives the meridional (radial) component vm2; the
+            # absolute velocity includes the swirl of the inlet angle alpha2: v2 = vm2 / cos(alpha2)
+            vm2 = self.inputs['mdot']/(2*np.pi*self.params['r2']*self.params['b2']*rho2)
+            self.Vel_Tri_S['v2'] = v2 = vm2/np.cos(self.Vel_Tri_S['alpha2'])
             h2 = self.total_states['H'][0] - v2**2 / 2
             
             self.AS.update(CP.HmassSmass_INPUTS, h2, self.total_states['S'][0])
@@ -441,7 +449,43 @@ class RadialTurbineMeanLineDesign(object):
 
         return
      
-    def design(self):    
+    def design(self):
+        """Design the turbine for the imposed pressures (p0_su, T0_su -> p_ex).
+
+        T4 (2026-12-14): rotor energy balance. The velocity triangles are sized with the Euler
+        work Dh0 [J/kg]; the outlet state comes from the loss model at the imposed p_ex. Dh0 is
+        iterated until it equals the work of the solved design, h01 - h05 [J/kg]. First guess:
+        inputs['W_dot'] / inputs['mdot'] (as before). Optional parameters:
+        'Dh0_rel_tol' (relative tolerance, default 1e-3), 'Dh0_max_iter' (default 20).
+        Results: self.W_dot [W], self.eta_is (total-to-static) and self.Dh0_converged.
+        """
+        # First guess of the specific work [J/kg]: requested power / mass flow
+        self.Dh0 = self.inputs['W_dot']/self.inputs['mdot']
+        rel_tol = self.params.get('Dh0_rel_tol', 1e-3)
+        max_iter = self.params.get('Dh0_max_iter', 20)
+        self.Dh0_converged = False
+
+        for k in range(max_iter):
+            # Solve the stator / rotor with the current Euler work
+            self._design_one_pass()
+
+            # Work of the solved design: h01 - h05 = W_dot / mdot
+            Dh0_actual = self.W_dot/self.inputs['mdot']
+            change = abs(Dh0_actual - self.Dh0)/self.Dh0
+            print(f"Dh0 iteration {k+1}: Dh0 = {self.Dh0:.1f}, h01 - h05 = {Dh0_actual:.1f} J/kg")
+
+            if change < rel_tol:
+                self.Dh0_converged = True
+                return
+
+            # New Euler work for the next pass
+            self.Dh0 = Dh0_actual
+
+        print(f"WARNING: rotor energy balance not converged after {max_iter} iterations "
+              f"(last relative change {change:.2e})")
+        return
+
+    def _design_one_pass(self):    
         
         self.update_total_AS(CP.PT_INPUTS, self.inputs['p0_su'], self.inputs['T0_su'], 1)
         self.update_static_AS(CP.PT_INPUTS, self.inputs['p0_su'], self.inputs['T0_su'], 1)
@@ -453,7 +497,8 @@ class RadialTurbineMeanLineDesign(object):
         h_is_ex = self.AS.hmass()
         Dh0s = self.total_states['H'][0] - h_is_ex
                 
-        self.Dh0 = self.inputs['W_dot']/self.inputs['mdot']
+        # T4 (2026-12-14): self.Dh0 (Euler work of the velocity triangles) is set and
+        # iterated by the caller until it equals the work h01 - h05 of the solved design.
         self.eta_is = self.Dh0/Dh0s
         
         def determine_stator_inlet(x):
@@ -492,7 +537,8 @@ class RadialTurbineMeanLineDesign(object):
             print(f"iteration {c+1}")
             
             if c > 100:
-                exit()
+                # T27 (2026-12-15): raise instead of exit() (exit() closed Python / Spyder)
+                raise RuntimeError("stator / rotor loop not converged in 100 iterations")
             
             # print(f"x_in : {x_in}")
             
@@ -515,45 +561,51 @@ class RadialTurbineMeanLineDesign(object):
 
         hin = self.total_states['H'][0]
         hout = self.static_states['H'][4]
+        # T3 (2026-12-14): the work and the total-to-static efficiency use the TOTAL outlet
+        # enthalpy h05 = h5 + v5^2/2 (absolute velocity). The exit kinetic energy is lost:
+        # it is not work. Was: W_dot = mdot*(h01 - h5), eta = (h01 - h5)/(h01 - h5s).
+        hout_total = hout + self.Vel_Tri_R['v5']**2 / 2
         
         self.AS.update(CP.PSmass_INPUTS, self.static_states['P'][4], self.static_states['S'][0])
 
         self.hout_s = self.AS.hmass()
         
-        self.W_dot = self.inputs['mdot']*(hin-hout)
+        self.W_dot = self.inputs['mdot']*(hin-hout_total)   # T3: W = mdot (h01 - h05)
                 
-        self.eta_is = (hin - hout)/(hin - self.hout_s)
+        # T3: total-to-static efficiency eta_ts = (h01 - h05)/(h01 - h5s)
+        self.eta_is = (hin - hout_total)/(hin - self.hout_s)
 
         self.exit_loss = self.inputs['mdot']*(self.Vel_Tri_R['v5']**2)/2        
         
         return
 
-Turb = RadialTurbineMeanLineDesign('CO2')
+if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when executed, not on import
+    Turb = RadialTurbineMeanLineDesign('CO2')
 
-Turb.set_inputs(
-    mdot = 100, # kg/s
-    W_dot = 4.69*1e6, # W
-    p0_su = 140*1e5, # Pa
-    T0_su = 273.15 + 121, # K
-    p_ex = 39.8*1e5, # Pa
-    psi = 1, # [-] : Iterate
-    phi = 0.4, # [-] : Iterate
-    xhi = 0.4, # [-] : Iterate
-    )
+    Turb.set_inputs(
+        mdot = 100, # kg/s
+        W_dot = 4.69*1e6, # W
+        p0_su = 140*1e5, # Pa
+        T0_su = 273.15 + 121, # K
+        p_ex = 39.8*1e5, # Pa
+        psi = 1, # [-] : Iterate
+        phi = 0.4, # [-] : Iterate
+        xhi = 0.4, # [-] : Iterate
+        )
 
-Turb.set_parameters(
-    r5_r4_ratio = 0.5, # [-] : Iterate
-    r5h_r5t_ratio = 0.3, # [-] : Iterate
-    S_b4_ratio = 1.05, # flow path length to blade height ratio -> from 1 to 2 depending on the app, 1.05 max for CO2
-    Mth_target = 0.4, # [-]
-    t_TE_c_S_max = 0.02, # [-]
-    t_TE_S = 5*1e-4, # [m]
-    cl_a = 0.4*1e-3, # [m] : Axial clearance
-    cl_r = 0.4*1e-3, # [m] : Radial clearance
-    damping = 0.5, # [-]
-    r5t_guess = 0.15, # [m]
-    r4_guess = 0.22, # [m]
-    )
+    Turb.set_parameters(
+        r5_r4_ratio = 0.5, # [-] : Iterate
+        r5h_r5t_ratio = 0.3, # [-] : Iterate
+        S_b4_ratio = 1.05, # flow path length to blade height ratio -> from 1 to 2 depending on the app, 1.05 max for CO2
+        Mth_target = 0.4, # [-]
+        t_TE_c_S_max = 0.02, # [-]
+        t_TE_S = 5*1e-4, # [m]
+        cl_a = 0.4*1e-3, # [m] : Axial clearance
+        cl_r = 0.4*1e-3, # [m] : Radial clearance
+        damping = 0.5, # [-]
+        r5t_guess = 0.15, # [m]
+        r4_guess = 0.22, # [m]
+        )
     
-Turb.design()
+    Turb.design()
 

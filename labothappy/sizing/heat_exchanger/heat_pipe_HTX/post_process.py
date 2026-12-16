@@ -136,7 +136,7 @@ if opt == 1:
     rho_water = 1000
     
     # Example usage:
-    parent_directory = 'Results\Results_2'  # Adjust this to your actual parent directory
+    parent_directory = r'Results\Results_2'  # Adjust this to your actual parent directory
     search_strings = ['Q_dot', 'DP_air', 'DP_oil','coef','N_T','P_in_max','P_max_adm','R_c','R_e','R_tube','T_in_max']  # Adjust this to your specific search strings
     
     result_dict = collect_data(parent_directory, search_strings)
@@ -205,7 +205,7 @@ if opt == 1:
     # Create the scatter plot
     fig, ax1 = plt.subplots(figsize=(20, 10))
     ax1.grid()
-    ax1.set_ylabel('$Volume \, [m^3]$', fontsize=label_font_size)
+    ax1.set_ylabel(r'$Volume \, [m^3]$', fontsize=label_font_size)
     ax1.set_xlabel(r'$\dot{Q}_{tot} \, [MW]$', fontsize=label_font_size)
     
     # Scatter plot
@@ -224,7 +224,7 @@ if opt == 1:
     # Create the scatter plot
     fig, ax1 = plt.subplots(figsize=(20, 10))
     ax1.grid()
-    ax1.set_ylabel('$Total Tube Mass \, [t]$', fontsize=label_font_size)
+    ax1.set_ylabel(r'$Total Tube Mass \, [t]$', fontsize=label_font_size)
     ax1.set_xlabel(r'$\dot{Q}_{tot} \, [MW]$', fontsize=label_font_size)
     
     # Scatter plot
@@ -245,7 +245,7 @@ if opt == 1:
     # Create the scatter plot
     fig, ax1 = plt.subplots(figsize=(20, 10))
     ax1.grid()
-    ax1.set_ylabel('$Volume \, [m^3]$', fontsize=label_font_size)
+    ax1.set_ylabel(r'$Volume \, [m^3]$', fontsize=label_font_size)
     ax1.set_xlabel(r'$\dot{Q}_{tot} \, [MW]$', fontsize=label_font_size)
     
     # Scatter plot
@@ -264,7 +264,7 @@ if opt == 1:
     # Create the scatter plot
     fig, ax1 = plt.subplots(figsize=(20, 10))
     ax1.grid()
-    ax1.set_ylabel('$Total Tube Mass \, [t]$', fontsize=label_font_size)
+    ax1.set_ylabel(r'$Total Tube Mass \, [t]$', fontsize=label_font_size)
     ax1.set_xlabel(r'$\dot{Q}_{tot} \, [MW]$', fontsize=label_font_size)
     
     # Scatter plot
@@ -285,7 +285,7 @@ if opt == 1:
     # Create the scatter plot
     fig, ax1 = plt.subplots(figsize=(20, 10))
     ax1.grid()
-    ax1.set_ylabel('$Volume \, [m^3]$', fontsize=label_font_size)
+    ax1.set_ylabel(r'$Volume \, [m^3]$', fontsize=label_font_size)
     ax1.set_xlabel(r'$\dot{Q}_{tot} \, [MW]$', fontsize=label_font_size)
     
     # Scatter plot
@@ -304,7 +304,7 @@ if opt == 1:
     # Create the scatter plot
     fig, ax1 = plt.subplots(figsize=(20, 10))
     ax1.grid()
-    ax1.set_ylabel('$Total Tube Mass \, [t]$', fontsize=label_font_size)
+    ax1.set_ylabel(r'$Total Tube Mass \, [t]$', fontsize=label_font_size)
     ax1.set_xlabel(r'$\dot{Q}_{tot} \, [MW]$', fontsize=label_font_size)
     
     # Scatter plot

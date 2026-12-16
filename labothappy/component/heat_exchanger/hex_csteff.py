@@ -116,8 +116,18 @@ class HexCstEff(BaseComponent):
         
         try:
             "Define Abstract State for property calculations"
-            self.AS_C = CP.AbstractState('HEOS', self.su_C.fluid)
-            self.AS_H = CP.AbstractState('HEOS', self.su_H.fluid)
+            # Same backend as the inlet connector of each side. Incompressible fluid
+            # ('INCOMP::Name'): INCOMP backend with the short name 'Name'; otherwise HEOS.
+            # (An incompressible fluid outside its temperature range raises ValueError below:
+            # the C_dot branch is then used.)
+            if self.su_C.AS.backend_name() == 'IncompressibleBackend':
+                self.AS_C = CP.AbstractState('INCOMP', self.su_C.fluid.split('::')[-1])
+            else:
+                self.AS_C = CP.AbstractState('HEOS', self.su_C.fluid)
+            if self.su_H.AS.backend_name() == 'IncompressibleBackend':
+                self.AS_H = CP.AbstractState('INCOMP', self.su_H.fluid.split('::')[-1])
+            else:
+                self.AS_H = CP.AbstractState('HEOS', self.su_H.fluid)
     
             "Define Q_dot_max through enthalpies"
             self.AS_H.update(CP.PT_INPUTS, self.su_H.p, self.su_C.T) 

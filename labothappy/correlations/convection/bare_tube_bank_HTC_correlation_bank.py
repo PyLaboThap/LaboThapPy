@@ -15,6 +15,10 @@ cond : m_dot (flow rate of the WHOLE outer side) [kg/s], bulk properties rho, mu
 Functions (drafts written by gemini-flash-lite-latest, reviewed and corrected by Claude):
   tube_bank_zukauskas_SP_HTC        single phase, Zukauskas (Thermopedia / Incropera),
                                     registered as 'Zukauskas'
+  tube_bank_zukauskas_1972_SP_HTC   single phase, original Zukauskas (1972) paper (Eqs. 33,
+                                    38-43, row correction Fig. 65), registered as
+                                    'Zukauskas_1972' (2026-12-13, draft by gemini, reviewed by
+                                    Claude)
   tube_bank_esdu_73031_SP_HTC       single phase, ESDU 73031 (as in ht / Hewitt 1994),
                                     registered as 'ESDU_73031'
   tube_nusselt_film_condensing_HTC  film condensation on ONE horizontal tube (Nusselt),
@@ -241,6 +245,245 @@ def tube_bank_zukauskas_SP_HTC(AS, geom, cond):
         Nu = C_2 * C * term_re_zuk * term_pr_zuk * term_prop_zuk
 
     # 10. Heat transfer coefficient referred to the outer area of the bare tubes
+    h = Nu * k / D
+
+    return h
+
+
+def tube_bank_zukauskas_1972_SP_HTC(AS, geom, cond):
+    """
+    Single-phase heat transfer coefficient on the OUTER side of a bank of bare tubes in crossflow,
+    from the original paper of Zukauskas (1972).
+
+    Parameters
+    ----------
+    AS : CoolProp AbstractState
+        Used only to compute the wall Prandtl number from cond['T_w'] and cond['p'] when
+        cond['Pr_w'] is not given (AS is moved to (p, T_w)). May be None if Pr_w is given.
+    geom : dict
+        - 'D_t_o' : tube outer diameter [m]
+        - 'L_t' : tube length [m]
+        - 'n_t' : total number of tubes [-]
+        - 'n_rows' : rows per pass [-]
+        - 'n_passes' : number of passes [-]
+        - 'P_V' : transverse pitch S_T (normal to the flow) [m]
+        - 'P_H' : longitudinal pitch S_L (parallel to the flow) [m]
+        - 'theta' : tube layout angle [deg] (0 or 90 = inline; 30, 45 or 60 = staggered)
+        - 'n_parallel' : optional, number of identical banks in parallel [-] (default 1)
+    cond : dict
+        - 'm_dot' : flow rate of the whole outer side [kg/s]
+        - 'rho' : bulk density [kg/m3]
+        - 'mu' : bulk dynamic viscosity [Pa s]
+        - 'k' : bulk thermal conductivity [W/m/K]
+        - 'Pr' : bulk Prandtl number [-]
+        - 'Pr_w' : optional, Prandtl number at the wall temperature [-]
+        - 'T_w', 'p' : optional, wall temperature [K] and pressure [Pa] (used when Pr_w is missing)
+
+    Returns
+    -------
+    h : float
+        Heat transfer coefficient [W/m2/K], referred to the outer area of the bare tubes.
+
+    Reference
+    ---------
+    Zukauskas, A. (1972) Heat transfer from tubes in crossflow. Advances in Heat Transfer 8, 93-160,
+    doi:10.1016/S0065-2717(08)70038-8. Inner tubes of banks: Eqs. (38)-(43) (Section VI.B); single
+    tube: Eq. (33) and Table I; maximum velocity: Eq. (7); row correction: Eq. (49) and Fig. 65.
+    The c_z table was read from Fig. 65 by Claude (2026-12-13, about +-0.01; it agrees within
+    0.015 with the independent digitization of the ht library).
+    This function differs from 'Zukauskas' (tube_bank_zukauskas_SP_HTC: Thermopedia / Incropera
+    version) in: 100-1000 branch (Eq. 33 instead of Churchill-Bernstein), staggered critical
+    constant 0.022 (Eq. 43) instead of 0.021, Eq. (41) for a/b >= 2, separate low-Re row
+    correction, and Pr exponent 0.37 in Eq. (33).
+
+    Regimes (Re = Re_max)
+    ---------------------
+    Re < 100: Eq. (38). 1000 <= Re < 2e5: Eqs. (39) inline, (40) staggered a/b < 2, (41)
+    staggered a/b >= 2. Re >= 2e5: Eqs. (42) inline, (43) staggered (Eq. (44) for air is
+    Eq. (43) with Pr^0.36 = 0.88). 100 <= Re < 1000: the paper gives NO bank equation; it says
+    that inner tubes of in-line banks are close to a single tube (p. 141) and that inner tubes of
+    staggered banks are higher (p. 142, Fig. 49): the single-tube Eq. (33), Table I, is used
+    (Nu = 0.51 Re^0.5 Pr^0.37, Pr^0.36 for Pr > 10), with a warning for staggered banks.
+
+    Validity
+    --------
+    20 <= Re <= 2e6 and 0.7 <= Pr <= 500 (p. 147: Eqs. (38)-(44) describe 49 banks at Re from
+    20 to 2e6 and Pr from 0.7 to 500); inline banks with a/b < 0.7: measured h much lower than
+    Eq. (39) (p. 144); S_T/D < 1.25: closely spaced bank, the paper refers it to the average
+    velocity (Fig. 55, not implemented here); row correction (Fig. 65) given for Re > 100 only.
+    One ValidityRangeWarning outside, the value is computed anyway.
+
+    Definitions
+    -----------
+    Re = rho u_max D / mu with u_max the velocity in the minimum free cross section (Eq. 7:
+    u_max = u_0 a / (a - 1), or the diagonal section of staggered banks when it is smaller),
+    u_0 the frontal velocity, D the tube outer diameter, a = S_T / D, b = S_L / D; bulk
+    properties (paper subscript f), Pr_w at the wall temperature; N_L = n_rows * n_passes rows
+    crossed by the flow (z in Eq. 49), c_z = 1 for N_L >= 20. Returns h, not Nu.
+    Draft by gemini (ask_model.py, 1st attempt), reviewed and corrected by Claude (2026-12-13).
+    """
+    # 1. Read geometry and operating conditions
+    D = geom['D_t_o']
+    L_t = geom['L_t']
+    n_t = geom['n_t']
+    n_rows = geom['n_rows']
+    n_passes = geom['n_passes']
+    S_T = geom['P_V']
+    S_L = geom['P_H']
+    theta = geom['theta']
+    n_parallel = geom.get('n_parallel', 1)
+
+    m_dot_total = cond['m_dot']
+    rho = cond['rho']
+    mu = cond['mu']
+    k = cond['k']
+    Pr = cond['Pr']
+
+    # 2. Layout from theta
+    if theta == 0 or theta == 90:
+        layout = 'inline'
+    elif theta == 30 or theta == 45 or theta == 60:
+        layout = 'staggered'
+    else:
+        raise ValueError(f"tube_bank_zukauskas_1972_SP_HTC: theta = {theta} deg, expected 0 or 90 "
+                         "(inline), 30, 45 or 60 (staggered).")
+
+    # 3. N_L = n_rows * n_passes, tubes per row, relative pitches a = S_T/D, b = S_L/D
+    N_L = n_rows * n_passes
+    tubes_per_row = n_t / N_L
+    a = S_T / D
+    b = S_L / D
+    ratio_ab = a / b
+
+    # 4. Frontal velocity u_0
+    m_dot_path = m_dot_total / n_parallel
+    u_0 = m_dot_path / (rho * tubes_per_row * S_T * L_t)
+
+    # 5. Velocity in the minimum free cross section: Eq. (7), transverse gap; for staggered banks
+    #    the diagonal section when it is smaller (paper p. 144)
+    if layout == 'inline':
+        u_max = u_0 * a / (a - 1.0)
+    else:
+        S_D = np.sqrt(S_L**2 + (S_T / 2.0)**2)
+        if 2.0 * (S_D - D) < (S_T - D):
+            u_max = u_0 * S_T / (2.0 * (S_D - D))
+        else:
+            u_max = u_0 * a / (a - 1.0)
+
+    # 6. Reynolds number based on u_max and D (bulk properties)
+    Re = rho * u_max * D / mu
+
+    # 7. Wall Prandtl number
+    Pr_w = None
+    if 'Pr_w' in cond:
+        Pr_w = cond['Pr_w']
+    elif 'T_w' in cond and 'p' in cond:
+        try:
+            AS.update(CP.PT_INPUTS, cond['p'], cond['T_w'])
+            Pr_w = AS.Prandtl()
+        except Exception:
+            Pr_w = None
+    if Pr_w is None:
+        Pr_w = Pr
+        warnings.warn(
+            "tube_bank_zukauskas_1972_SP_HTC: wall Prandtl number unknown, (Pr/Pr_w)^0.25 = 1.",
+            AssumedParameterWarning
+        )
+
+    # Flags for the collected validity warning (set in steps 8 and 9)
+    staggered_re_warning_added = False
+    row_corr_re_warning_added = False
+
+    # 8. Nusselt number of an INNER tube
+    F_p = (Pr / Pr_w)**0.25
+
+    if Re < 100.0:
+        # Eq. (38)
+        if layout == 'inline':
+            c = 0.80
+        else:
+            c = 0.90
+        Nu = c * (Re**0.4) * (Pr**0.36) * F_p
+
+    elif 100.0 <= Re < 1000.0:
+        # Single-tube Eq. (33), Table I (no bank equation in the paper for this range)
+        n_pr = 0.37
+        if Pr > 10.0:
+            n_pr = 0.36
+        Nu = 0.51 * (Re**0.5) * (Pr**n_pr) * F_p
+        if layout == 'staggered':
+            staggered_re_warning_added = True
+
+    elif 1000.0 <= Re < 2e5:
+        # Eq. (39) inline, Eq. (40) staggered a/b < 2, Eq. (41) staggered a/b >= 2
+        if layout == 'inline':
+            Nu = 0.27 * (Re**0.63) * (Pr**0.36) * F_p
+        else:
+            if ratio_ab < 2.0:
+                Nu = 0.35 * (ratio_ab**0.2) * (Re**0.60) * (Pr**0.36) * F_p
+            else:
+                Nu = 0.40 * (Re**0.60) * (Pr**0.36) * F_p
+
+    else:
+        # Re >= 2e5: Eq. (42) inline, Eq. (43) staggered
+        if layout == 'inline':
+            Nu = 0.021 * (Re**0.84) * (Pr**0.36) * F_p
+        else:
+            Nu = 0.022 * (Re**0.84) * (Pr**0.36) * F_p
+
+    # 9. Row correction c_z (Eq. 49, values read from Fig. 65), 1 for 20 rows or more
+    z_values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0]
+
+    if N_L >= 20.0:
+        c_z = 1.0
+    else:
+        if Re >= 1000.0:
+            if layout == 'inline':
+                c_z_values = [0.68, 0.81, 0.87, 0.90, 0.93, 0.945, 0.96, 0.965, 0.975, 0.985,
+                              0.99, 0.995, 0.998, 1.0]
+            else:
+                c_z_values = [0.62, 0.77, 0.85, 0.89, 0.92, 0.945, 0.96, 0.965, 0.975, 0.985,
+                              0.99, 0.995, 0.998, 1.0]
+        else:
+            if layout == 'inline':
+                c_z_values = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+            else:
+                c_z_values = [0.83, 0.88, 0.915, 0.94, 0.957, 0.969, 0.975, 0.978, 0.982,
+                              0.985, 0.99, 0.995, 0.998, 1.0]
+            # Fig. 65 has no curve below Re = 100: the 1e2-1e3 curve is used
+            if Re < 100.0:
+                row_corr_re_warning_added = True
+
+        c_z = np.interp(N_L, z_values, c_z_values)
+
+    Nu = c_z * Nu
+
+    # 10. Validity range: one warning
+    out = []
+    if not (20.0 <= Re <= 2e6):
+        out.append(f"Re = {Re:.1f} (20-2e6)")
+    if not (0.7 <= Pr <= 500.0):
+        out.append(f"Pr = {Pr:.2f} (0.7-500)")
+    if layout == 'inline' and ratio_ab < 0.7:
+        out.append(f"a/b = {ratio_ab:.2f} < 0.7 inline: measured h much lower than Eq. (39) "
+                   "(p. 144)")
+    if a < 1.25:
+        out.append(f"S_T/D = {a:.2f} < 1.25: closely spaced bank, the paper refers such banks "
+                   "to the average velocity (Fig. 55, not implemented)")
+    if staggered_re_warning_added:
+        out.append("100 <= Re < 1000 staggered: single-tube Eq. (33) used, the paper says inner "
+                   "tubes of staggered banks are higher (Fig. 49): h probably underestimated")
+    if row_corr_re_warning_added:
+        out.append("row correction for Re < 100 not given in Fig. 65 (1e2-1e3 curve used)")
+
+    if out:
+        warnings.warn(
+            "tube_bank_zukauskas_1972_SP_HTC: outside the range of the correlation: "
+            + ", ".join(out) + ".",
+            ValidityRangeWarning
+        )
+
+    # 11. Heat transfer coefficient referred to the outer area of the bare tubes
     h = Nu * k / D
 
     return h

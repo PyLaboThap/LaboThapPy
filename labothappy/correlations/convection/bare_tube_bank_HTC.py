@@ -6,6 +6,8 @@ Created 2026-11-26 (replaces the old convection/tube_bank_htc.py).
 
   'SP'   : 'Zukauskas' (= None / 'auto')            tube_bank_zukauskas_SP_HTC
            'ESDU_73031'                             tube_bank_esdu_73031_SP_HTC
+           'Zukauskas_1972'                         tube_bank_zukauskas_1972_SP_HTC (original
+                                                    Zukauskas 1972 paper, explicit choice only)
   'EVAP' : 'Shah' (= None / 'auto')                 tube_bank_shah_boiling_HTC (Shah 2017, bundles)
            'Boiling_curve'                          tube_boiling_curve_HTC (pool boiling curve on ONE
                                                     tube, VDI H2: nucleate / transition / film; reads
@@ -25,10 +27,13 @@ from labothappy.correlations.convection.bare_tube_bank_HTC_correlation_bank impo
     tube_bank_shah_boiling_HTC, tube_bank_rose_kern_condensing_HTC)
 from labothappy.correlations.convection.bare_tube_bank_HTC_correlation_bank import (
     tube_boiling_curve_HTC)
+from labothappy.correlations.convection.bare_tube_bank_HTC_correlation_bank import (
+    tube_bank_zukauskas_1972_SP_HTC)
 
 _TUBE_BANK_SP_HTC = {
     'Zukauskas': tube_bank_zukauskas_SP_HTC,
     'ESDU_73031': tube_bank_esdu_73031_SP_HTC,
+    'Zukauskas_1972': tube_bank_zukauskas_1972_SP_HTC,     # original paper, explicit choice only
 }
 _TUBE_BANK_EVAP_HTC = {
     'Shah': tube_bank_shah_boiling_HTC,
@@ -73,6 +78,7 @@ def bare_tube_bank_HTC(AS, geom, cond, flow_state, choices=None):
 _REQUIRED_PARAMETERS = {
     'Zukauskas': (),
     'ESDU_73031': (),
+    'Zukauskas_1972': (),
     'Shah': (),
     'Boiling_curve': (),
     'Rose_Kern': (),

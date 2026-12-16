@@ -100,6 +100,14 @@ class KvComponent(BaseComponent):
 
     # ---------------------------------------------------------------- state
     def _fluid_state(self, fluid, pressure, enthalpy):
+        # Incompressible fluid ('INCOMP::Name', CoolProp INCOMP backend with the short name 'Name'):
+        # always liquid; INCOMP has no saturation pressure and no critical point, so the
+        # flashing (choked liquid) check cannot be made (p_sat = p_crit = None).
+        if fluid.startswith('INCOMP::'):
+            AS = CP.AbstractState("INCOMP", fluid.split('::')[-1])
+            AS.update(CP.HmassP_INPUTS, enthalpy, pressure)
+            return dict(rho=AS.rhomass(), phase="liquid", p_sat=None, p_crit=None, F_gamma=1.0)
+
         AS = CP.AbstractState("HEOS", fluid)
         AS.update(CP.HmassP_INPUTS, enthalpy, pressure)
         p_crit = AS.p_critical()
@@ -149,7 +157,7 @@ class KvComponent(BaseComponent):
             dp, flags["choked"] = self.dp_vapour(Av, st["rho"], P_su, m_dot, Fxt)
         else:
             dp = m_dot**2 / (st["rho"] * Av**2)
-            if st["phase"] == "liquid":
+            if st["phase"] == "liquid" and st["p_sat"] is not None:
                 flags["choked"] = dp >= self.liquid_choked_dp(P_su, st["p_sat"], st["p_crit"], self.params["F_L"])
 
         self._finish(st, dp, m_dot, flags)

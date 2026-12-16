@@ -5,6 +5,8 @@ Created on Wed May  8 09:38:42 2024
 @author: Basile & Sam
 """
 # External Toolbox
+import warnings
+
 import numpy as np
 from scipy.optimize import fsolve
 import CoolProp.CoolProp as CP
@@ -267,6 +269,7 @@ class hexFVTFHE(BaseComponent):
 
         self.Q = HeatConnector()
         self.debug = 0
+        self._warning_types_shown = set()   # (category, file, line) already shown by solve()
 
     #%%
 
@@ -449,6 +452,9 @@ class hexFVTFHE(BaseComponent):
     def _phase(AS):
         """Phase of a cell for the dispatchers: 'liquid', 'vapor', 'two-phase' or 'transcritical'
         (AS set at the state of the cell)."""
+        # Incompressible fluid (CoolProp INCOMP backend, no phase() function): always liquid
+        if AS.backend_name() == 'IncompressibleBackend':
+            return 'liquid'
         index = AS.phase()
         if index == CP.iphase_twophase:
             return 'two-phase'
@@ -484,8 +490,18 @@ class hexFVTFHE(BaseComponent):
         else:
             x = np.nan
 
+        # Fluid name: the INCOMP backend has no fluid_names() function; for an incompressible
+        # fluid, the name of the inlet connector of the side is used ('INCOMP::Name')
+        if AS.backend_name() == 'IncompressibleBackend':
+            if side == 'fin':
+                fluid_name = self.B_su.fluid
+            else:
+                fluid_name = self.T_su.fluid
+        else:
+            fluid_name = AS.fluid_names()[0]
+
         d = {'side': side, 'phase': phase, 'flow_state': flow_state,
-             'fluid': AS.fluid_names()[0], 'm_dot': m_dot_side, 'G': G,
+             'fluid': fluid_name,'m_dot': m_dot_side, 'G': G,
              'p': p, 'h': h, 'T': AS.T(), 'x': x, 'q': q,
              'T_wall': T_wall, 'T_w': T_wall, 'heating': side_name == 'C',
              'h_in': h, 'h_out': h}
@@ -567,11 +583,18 @@ class hexFVTFHE(BaseComponent):
 
         T_wall = (T_b_in + T_t_in)/2
 
-        # Initialize AbstractStates
-        AS_b = CP.AbstractState("HEOS", self.B_su.fluid)
+        # Initialize AbstractStates: same backend as the inlet connector of each side.
+        # Incompressible fluid ('INCOMP::Name'): INCOMP backend with the short name 'Name'.
+        if self.B_su.AS.backend_name() == 'IncompressibleBackend':
+            AS_b = CP.AbstractState("INCOMP", self.B_su.fluid.split('::')[-1])
+        else:
+            AS_b = CP.AbstractState("HEOS", self.B_su.fluid)
         AS_b.update(CP.HmassP_INPUTS, h_b_in, p_b_in)
 
-        AS_t = CP.AbstractState("HEOS", self.T_su.fluid)
+        if self.T_su.AS.backend_name() == 'IncompressibleBackend':
+            AS_t = CP.AbstractState("INCOMP", self.T_su.fluid.split('::')[-1])
+        else:
+            AS_t = CP.AbstractState("HEOS", self.T_su.fluid)
         AS_t.update(CP.HmassP_INPUTS, h_t_in, p_t_in)
 
         # Areas and flow rates of ONE tube in ONE cell
@@ -592,7 +615,12 @@ class hexFVTFHE(BaseComponent):
         # Largest heat rate the tube fluid of the cell can take or give (second law): from its inlet
         # state to the bank inlet temperature at the same pressure [W]. Limits Q when the tube fluid
         # is two-phase (infinite capacity rate), e.g. when the evaporation ends inside the cell.
-        AS_limit = CP.AbstractState("HEOS", self.T_su.fluid)
+        # (same backend as AS_t; an incompressible fluid outside its temperature range raises
+        #  ValueError: no limit then)
+        if self.T_su.AS.backend_name() == 'IncompressibleBackend':
+            AS_limit = CP.AbstractState("INCOMP", self.T_su.fluid.split('::')[-1])
+        else:
+            AS_limit = CP.AbstractState("HEOS", self.T_su.fluid)
         try:
             AS_limit.update(CP.PT_INPUTS, p_t_in, T_b_in)
             Q_dot_max_tube = m_dot_t_in*abs(AS_limit.hmass() - h_t_in)
@@ -792,8 +820,12 @@ class hexFVTFHE(BaseComponent):
         else:
             Volume = self.params['T_V_tot'] / (self.params['n_rows'] * (self.params['n_disc'] + 1))
 
-        # Initialize AbstractState
-        AS = CP.AbstractState("HEOS", fluid)
+        # Initialize AbstractState. Incompressible fluid ('INCOMP::Name'): INCOMP backend with the
+        # short name 'Name' (always single phase: Q() = -inf).
+        if fluid.startswith('INCOMP::'):
+            AS = CP.AbstractState("INCOMP", fluid.split('::')[-1])
+        else:
+            AS = CP.AbstractState("HEOS", fluid)
 
         for j in range(len(H_vec)):
             try:
@@ -824,7 +856,11 @@ class hexFVTFHE(BaseComponent):
         """Inlet + outlet nozzle terms of the fin side for the whole bank [Pa]
         (port_pressure_drop -> TFHE_air_nozzle_DP; geom A_duct, otherwise 0 with a warning).
         Inlet state = bank supply, outlet state = mean bank outlet (h_out, p_out)."""
-        AS = CP.AbstractState("HEOS", self.B_su.fluid)
+        # Same backend as the bank inlet connector ('INCOMP::Name': INCOMP backend, short name)
+        if self.B_su.AS.backend_name() == 'IncompressibleBackend':
+            AS = CP.AbstractState("INCOMP", self.B_su.fluid.split('::')[-1])
+        else:
+            AS = CP.AbstractState("HEOS", self.B_su.fluid)
         AS.update(CP.HmassP_INPUTS, self.B_su.h, self.B_su.p)
         cond = {'m_dot': self.B_su.m_dot, 'G': self.B_su.m_dot/self.geom_fin['A_min'],
                 'p': self.B_su.p, 'D': AS.rhomass(), 'T': AS.T()}
@@ -848,6 +884,58 @@ class hexFVTFHE(BaseComponent):
 #%%
 
     def solve(self):
+        """Solve the exchanger (see _solve_core).
+
+        Warning summary (2026-12-14, same as hex_MB): the warnings raised during the resolution
+        (correlations evaluated at every cell, e.g. Pis'mennyi validity ranges) are recorded and
+        shown at the END of the solve, ONE per type: same category and same line of code. The
+        first message of each type is shown, with the number of messages of this type. The
+        warning still points to the line that raised it (correlation file).
+        A type is shown only once per exchanger: when the same exchanger is solved again (e.g.
+        in a cycle iteration), the types already shown are not repeated.
+        The warning filters are not changed: only the display function (warnings.showwarning)
+        is replaced during the solve, so 'ignore' / 'error' filters of the user still apply.
+        """
+        recorded = []                       # (category, file, line, message) of each warning
+        previous_showwarning = warnings.showwarning
+
+        def record(message, category, filename, lineno, file=None, line=None):
+            recorded.append((category, filename, lineno, str(message)))
+
+        warnings.showwarning = record
+        try:
+            result = self._solve_core()
+        finally:
+            # summary shown also when the solve fails
+            warnings.showwarning = previous_showwarning
+            self._show_warning_summary(recorded)
+        return result
+
+    def _show_warning_summary(self, recorded):
+        """Show one warning per type (category, file, line), in the order of first occurrence,
+        except the types already shown at an earlier solve of this exchanger.
+
+        recorded : list of (category, file, line, message) recorded during the solve
+        """
+        first_message = {}      # (category, file, line) -> first message of this type
+        count = {}              # (category, file, line) -> number of messages of this type
+        for category, filename, lineno, message in recorded:
+            key = (category, filename, lineno)
+            if key not in first_message:
+                first_message[key] = message
+                count[key] = 0
+            count[key] = count[key] + 1
+        for key, message in first_message.items():
+            if key in self._warning_types_shown:
+                continue            # already shown at an earlier solve of this exchanger
+            self._warning_types_shown.add(key)
+            if count[key] > 1:
+                message = message + f" [{count[key]} warnings of this type during the FV TFHE " \
+                                    "solve, first one shown]"
+            category, filename, lineno = key
+            warnings.warn_explicit(message, category, filename, lineno)
+
+    def _solve_core(self):
         self.check_calculable()
         self.check_parametrized()
         self.compute_detailed_geom()

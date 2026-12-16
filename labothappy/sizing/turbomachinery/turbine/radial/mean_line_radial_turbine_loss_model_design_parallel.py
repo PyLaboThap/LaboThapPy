@@ -7,6 +7,10 @@ Created on Thu Aug 21 13:31:47 2025
 
 from labothappy.connector.mass_connector import MassConnector
 from labothappy.correlations.turbomachinery.radial_turbine_losses import nozzle_losses, rotor_losses
+# T42 (2026-12-14): Anderson acceleration of the stator / rotor fixed point (axial Aungier model)
+from labothappy.sizing.turbomachinery.turbine.axial.sizing_1D import (
+    mean_line_axial_turbine_loss_model_design_aungier as aungier_axial)
+AndersonMixer = aungier_axial.AxialTurbineMeanLineDesign.AndersonMixer
 
 from CoolProp.CoolProp import PropsSI
 from scipy.optimize import fsolve, minimize, root, least_squares
@@ -129,7 +133,7 @@ class RadialTurbineMeanLineDesign(object):
         try:
             self.AS_bicubic.update(CP_INPUTS, input_1, input_2)
             AS = self.AS_bicubic 
-        except:
+        except Exception:
             self.AS.update(CP_INPUTS, input_1, input_2)
             AS = self.AS
         
@@ -142,7 +146,7 @@ class RadialTurbineMeanLineDesign(object):
 
         try:        
             self.total_states['A'][position] = AS.speed_sound()            
-        except:
+        except Exception:
             self.total_states['A'][position] = -1  
             
         self.total_states['V'][position] = AS.viscosity()            
@@ -154,7 +158,7 @@ class RadialTurbineMeanLineDesign(object):
         try:
             self.AS_bicubic.update(CP_INPUTS, input_1, input_2)
             AS = self.AS_bicubic 
-        except:
+        except Exception:
             self.AS.update(CP_INPUTS, input_1, input_2)
             AS = self.AS 
                 
@@ -167,7 +171,7 @@ class RadialTurbineMeanLineDesign(object):
         
         try:        
             self.static_states['A'][position] = AS.speed_sound()            
-        except:
+        except Exception:
             self.static_states['A'][position] = -1            
             
         self.static_states['V'][position] = AS.viscosity()            
@@ -254,6 +258,12 @@ class RadialTurbineMeanLineDesign(object):
                 
     # ---------------- Blade row ----------------------------------------------------------------------
      
+    # T43 (2026-12-14): designRotor and designStator copied from
+    # mean_line_radial_turbine_loss_model_design.py (adiabatic stator h03 = h02). Solver
+    # tolerance self.solver_tol (params 'solver_tol', default 1e-10 as in that file: with
+    # 1e-6 the L-BFGS-B solves stop early and the work jumps between Dh0 passes).
+    # The previous stator of this file had no energy
+    # equation h03 = h02 and its solve did not converge: the stator/rotor coupling diverged.
     def designRotor(self):
 
         "1) -------- Velocity Triangle ------------------------"
@@ -363,16 +373,18 @@ class RadialTurbineMeanLineDesign(object):
             self.AS.update(CP.PSmass_INPUTS, self.inputs['p_ex'], self.static_states['S'][3])         
             h5_is = self.AS.hmass()
             
-            h5_new = h5_is + self.rotor_losses['Dh_tot']
-            
-            h05 = h5_new + self.Vel_Tri_R['w5']**2 / 2 
+            # T4 (2026-12-14): absolute total enthalpy with v5 (was w5: relative total)
+            h05 = h5 + self.Vel_Tri_R['v5']**2 / 2
                         
+            self.AS.update(CP.HmassSmass_INPUTS, h5_is, self.static_states['S'][3])
+            p5 = self.AS.p()
+
             # Reconciliate with enthalpy guess
-            self.update_static_AS(CP.HmassP_INPUTS, h5_new, self.inputs['p_ex'], 5)
+            self.update_static_AS(CP.HmassP_INPUTS, h5, self.inputs['p_ex'], 5)
                         
             self.update_total_AS(CP.HmassSmass_INPUTS, h05, self.static_states['S'][4], 5)  
 
-            f1 = (h5_new - h5)/h5
+            f1 = ((h5 - self.rotor_losses['Dh_tot']) - h5_is)/h5_is
             f2 = (self.A5 - np.pi*(r5t**2 - r5h**2)*(1.0 - BK5))/self.A5
             f3 = ((r5**2) - 0.5*(r5t**2 + r5h**2))/r5**2
             
@@ -391,7 +403,7 @@ class RadialTurbineMeanLineDesign(object):
         ]
 
         self.sol_rotor = minimize(system_rotor, x0, method='L-BFGS-B', bounds=bounds,
-                        options={'ftol': 1e-6, 'gtol': 1e-6})
+                        options={'ftol': self.solver_tol, 'gtol': self.solver_tol})
         
         self.losses['Dh_R_incidence'] = self.rotor_losses['Dh_inc']
         self.losses['Dh_R_passage'] = self.rotor_losses['Dh_p']
@@ -440,27 +452,31 @@ class RadialTurbineMeanLineDesign(object):
             
             self.update_static_AS(CP.HmassSmass_INPUTS, h3, s3, 3)
 
-            p3 = self.static_states['P'][2]
+            p3 = self.static_states['P'][3]
             
             self.Vel_Tri_S['vu3'] = self.Vel_Tri_R['vu4']*self.params['r4']/self.params['r3']
-            self.Vel_Tri_S['vm3'] = self.inputs['mdot']/(2*np.pi*self.params['r3']*self.params['b3']*self.static_states['D'][2])
+            self.Vel_Tri_S['vm3'] = self.inputs['mdot']/(2*np.pi*self.params['r3']*self.params['b3']*self.static_states['D'][3])
             self.Vel_Tri_S['v3'] = v3 = np.sqrt(self.Vel_Tri_S['vm3']**2 + self.Vel_Tri_S['vu3']**2)
             self.Vel_Tri_S['alpha3'] = alpha3 = np.arctan(self.Vel_Tri_S['vu3']/self.Vel_Tri_S['vm3'])
     
             # Rodgers correlation for stator loss (1967)
-            self.Re_3 = Re_3 = v3*self.params['b3']/self.static_states['V'][2]
+            # Stator Reynolds number (T5, 2026-12-15): rho v b / mu, all at the static state 3
+            # (was v3*b3/mu2: no density, viscosity at state 2)
+            rho3 = self.static_states['D'][3]
+            mu3 = self.static_states['V'][3]
+            self.Re_3 = Re_3 = rho3*v3*self.params['b3']/mu3
             self.losses['Dh_S_nozzle'] = nozzle_losses(v3, Re_3, alpha3, S3, c, self.params['b3'])
             
-            self.AS.update(CP.PSmass_INPUTS, p3, self.total_states['S'][1])
-
-            h3_new = self.AS.hmass() + self.losses['Dh_S_nozzle']
-
-            self.update_static_AS(CP.HmassP_INPUTS, h3_new, p3, 3)
+            h03 = self.total_states['H'][1] - self.losses['Dh_S_nozzle']
             
-            h03 = h3_new + (self.Vel_Tri_S['v3']**2)/2 
+            self.AS.update(CP.HmassSmass_INPUTS, h03, self.total_states['S'][1])
+            p03 = self.AS.p()
             
-            self.update_total_AS(CP.HmassSmass_INPUTS, h03, self.static_states['S'][2], 3)
+            self.update_total_AS(CP.HmassP_INPUTS, self.total_states['H'][1], p03, 3)
+            h3_new = self.total_states['H'][3] - (self.Vel_Tri_S['v3']**2)/2 
                 
+            self.update_static_AS(CP.HmassSmass_INPUTS, h3_new, self.total_states['S'][2], 3)
+        
             "3) -------- (2-3) Stator Throat ------------------------"
 
             r_th = self.params['r3'] + c/2*np.sin(self.Vel_Tri_S['alpha3']-theta_n/2)          
@@ -482,7 +498,7 @@ class RadialTurbineMeanLineDesign(object):
             self.M_th = v_th/a_th
             
             f1 = ((h3 - h3_new)/h3_new)**2
-            f2 = ((s3 - self.static_states['S'][2])/self.static_states['S'][2])**2
+            f2 = ((p3 - self.static_states['P'][2])/self.static_states['P'][2])**2
             f3 = ((rho_th - self.AS.rhomass())/self.AS.rhomass())**2
             f4 = ((self.M_th - self.params['Mth_target'])/self.params['Mth_target'])**2   # Mach at throat = target
             
@@ -502,13 +518,8 @@ class RadialTurbineMeanLineDesign(object):
                 (self.n_blades_R, self.n_blades_R * 2)
             ]
         else:
-            # print(f"P4 : {self.static_states['P'][4]}")
-            
-            self.AS.update(CP.PQ_INPUTS, self.static_states['P'][3], 1)
-            h_sat = self.AS.hmass() + 100
-            
             bounds = [
-                (h_sat*1e-5, self.total_states['H'][1] * 1e-5),
+                (self.static_states['H'][3] * 1e-5, self.total_states['H'][1] * 1e-5),
                 (self.total_states['S'][1] * 1e-3, self.total_states['S'][3] * 1e-3),
                 (self.static_states['D'][3] * 1e-2 * 0.5, self.static_states['D'][0] * 1e-2 * 2),
                 (self.n_blades_R, self.n_blades_R * 2)
@@ -516,7 +527,16 @@ class RadialTurbineMeanLineDesign(object):
             
         # Call minimize (trust-constr works well with bounds, but L-BFGS-B is simpler)
         self.sol_stator1 = minimize(system_MB_stator, x0, method='L-BFGS-B', bounds=bounds,
-                       options={'ftol': 1e-6, 'gtol': 1e-6})
+                       options={'ftol': self.solver_tol, 'gtol': self.solver_tol})
+        
+        # # Check result
+        # if sol.success:
+        #     print("Solver succeeded!")
+        # else:
+        #     print("Solver failed.")
+        
+        # print("Message:", sol.message)
+        # print("Solution:", sol.x)
         
         "4) -------- (2) Stator Inlet ------------------------"
         
@@ -539,7 +559,10 @@ class RadialTurbineMeanLineDesign(object):
 
         def stator_inlet_calc(x):
             rho2 = x[0]
-            self.Vel_Tri_S['v2'] = v2 = self.inputs['mdot']/(2*np.pi*self.params['r2']*self.params['b2']*rho2)
+            # T28 (2026-12-15): the mass flow gives the meridional (radial) component vm2; the
+            # absolute velocity includes the swirl of the inlet angle alpha2: v2 = vm2 / cos(alpha2)
+            vm2 = self.inputs['mdot']/(2*np.pi*self.params['r2']*self.params['b2']*rho2)
+            self.Vel_Tri_S['v2'] = v2 = vm2/np.cos(self.Vel_Tri_S['alpha2'])
             h2 = self.total_states['H'][0] - v2**2 / 2
             
             self.AS.update(CP.HmassSmass_INPUTS, h2, self.total_states['S'][0])
@@ -554,7 +577,7 @@ class RadialTurbineMeanLineDesign(object):
         
         self.sol_stator2 = least_squares(stator_inlet_calc, x0,
                     bounds=([rho_lo],[rho_hi]),
-                    method='trf', xtol=1e-6, ftol=1e-6, gtol=1e-6)
+                    method='trf', xtol=self.solver_tol, ftol=self.solver_tol, gtol=self.solver_tol)
 
         h2 = self.total_states['H'][0] - self.Vel_Tri_S['v2']**2 / 2
         s2 = PropsSI('S', 'D', self.sol_stator2.x[0], 'H', h2, self.fluid)
@@ -563,7 +586,49 @@ class RadialTurbineMeanLineDesign(object):
 
         return
      
-    def design_system(self, x):    
+    def design_system(self, x):
+        """Objective of the optimizer for the design variables x (imposed pressures).
+
+        T4 (2026-12-14): rotor energy balance. The velocity triangles are sized with the Euler
+        work Dh0 [J/kg]; the outlet state comes from the loss model at the imposed p_ex. Dh0 is
+        iterated until it equals the work of the solved design, h01 - h05 [J/kg]. First guess:
+        inputs['W_dot'] / inputs['mdot'] (kept fixed during the PSO since 2026-12-15). A design
+        whose balance does not converge is rejected (obj = 1000).
+        Optional parameters: 'Dh0_rel_tol' (default 5e-4), 'Dh0_max_iter' (default 20),
+        'solver_tol' (tolerance of the rotor / stator solvers, default 1e-10).
+        Results: self.W_dot [W], self.eta_is (total-to-static), self.Dh0_converged.
+        """
+        # First guess of the specific work [J/kg]: current power guess / mass flow
+        self.Dh0 = self.inputs['W_dot']/self.inputs['mdot']
+        rel_tol = self.params.get('Dh0_rel_tol', 5e-4)
+        max_iter = self.params.get('Dh0_max_iter', 20)
+        self.Dh0_converged = False
+        # Tolerance of the rotor / stator solvers (ftol, gtol, xtol) [-]
+        self.solver_tol = self.params.get('solver_tol', 1e-10)
+
+        for k in range(max_iter):
+            # Solve the stator / rotor with the current Euler work
+            obj = self._design_system_one_pass(x)
+            if obj >= 1000:
+                self.W_dot = 0   # failed design: no power reported to the W_dot guess update
+                return obj
+
+            # Work of the solved design: h01 - h05 = W_dot / mdot
+            Dh0_actual = self.W_dot/self.inputs['mdot']
+            change = abs(Dh0_actual - self.Dh0)/self.Dh0
+
+            if change < rel_tol:
+                self.Dh0_converged = True
+                return obj
+
+            # New Euler work for the next pass
+            self.Dh0 = Dh0_actual
+
+        # Energy balance not converged: design rejected
+        self.W_dot = 0
+        return 1000
+
+    def _design_system_one_pass(self, x):    
         
         self.inputs['psi'] = x[0]
         self.inputs['phi'] = x[1]
@@ -581,7 +646,8 @@ class RadialTurbineMeanLineDesign(object):
         h_is_ex = self.AS.hmass()
         Dh0s = self.total_states['H'][0] - h_is_ex
                 
-        self.Dh0 = self.inputs['W_dot']/self.inputs['mdot']
+        # T4 (2026-12-14): self.Dh0 (Euler work of the velocity triangles) is set and
+        # iterated by design_system until it equals the work h01 - h05 of the solved design.
         self.eta_is = self.Dh0/Dh0s
         
         def determine_stator_inlet(x):
@@ -604,11 +670,8 @@ class RadialTurbineMeanLineDesign(object):
             p03_new = self.total_states['P'][2]
             h03_new = self.total_states['H'][2]
             
-            f1 = ((h03 - h03_new)/h03)**2
-            f2 = ((p03 - p03_new)/p03)**2
-
-            return f1 +  f2
-            # return np.array([h03_new, p03_new])*1e-5    
+            # T42 (2026-12-14): fixed-point form x = g(x): return the new stator outlet state
+            return np.array([h03_new, p03_new])*1e-5
 
         # res = 1
         # x_in = x0_disc
@@ -618,21 +681,40 @@ class RadialTurbineMeanLineDesign(object):
         try:
             
             start_time = time.time()
-            max_seconds = 20  # limit
-            
-            def time_limited_callback(xk, *args):
+            max_seconds = 20  # limit [s] for one Dh0 pass
+
+            # T42 (2026-12-14): stator / rotor coupling solved as a fixed point x = g(x) on the
+            # stator outlet total state x = [h03, p03]*1e-5, with Anderson acceleration (mixer
+            # of the axial Aungier model). Was: minimize from the bound corner (h01, p01), which
+            # stopped at once (nit = 0, ~12 % residual) and was accepted without check.
+            tol = self.params.get('FP_tol', 5e-5)   # sum of the relative changes of h03, p03 [-]
+            max_iter = self.params.get('FP_max_iter', 100)
+            mixer = AndersonMixer(m=2, beta=0.5, damping=self.params['damping'])
+
+            # Initial guess: inlet total state (as before)
+            x_in = np.array([self.total_states['H'][0], self.total_states['P'][0]])*1e-5
+            converged = False
+
+            for it in range(max_iter):
                 if time.time() - start_time > max_seconds:
                     raise TimeoutError("Optimization exceeded time limit")
-            
-            # Initial guess vector
-            x0_disc = np.concatenate(([self.total_states['H'][0]], [self.total_states['P'][0]]))*1e-5
-            bounds_arr= np.array([(self.total_states['H'][0]-self.Dh0, 
-                         self.total_states['H'][0]), 
-                        (self.inputs['p_ex'], 
-                         self.total_states['P'][0])])*1e-5
 
+                # One rotor + stator evaluation: new stator outlet total state
+                x_out = determine_stator_inlet(x_in)
 
-            sol = minimize(determine_stator_inlet, x0=x0_disc, bounds = bounds_arr, callback=time_limited_callback)     
+                # Residual: sum of the relative changes of h03 and p03 (as in the E model)
+                res = np.sum(np.abs((x_in - x_out)/x_out))
+                if res <= tol:
+                    converged = True
+                    break
+
+                # Next guess (Anderson-accelerated)
+                x_in = mixer.step(x_in, x_out)
+
+            self.FP_iterations = it + 1
+            self.FP_residual = res
+            if not converged:
+                return 1000   # coupling not converged: design rejected
             
             self.designRotor()
         
@@ -641,22 +723,27 @@ class RadialTurbineMeanLineDesign(object):
             # print(f"Fail time: {obj}")
             return obj
     
-        except:
+        except Exception:
             obj = 1000
             # print(f"Fail err: {obj}")
             return obj
 
         hin = self.total_states['H'][0]
         hout = self.static_states['H'][4]
+        # T3 (2026-12-14): the work and the total-to-static efficiency use the TOTAL outlet
+        # enthalpy h05 = h5 + v5^2/2 (absolute velocity). The exit kinetic energy is lost:
+        # it is not work. Was: W_dot = mdot*(h01 - h5), eta = (h01 - h5)/(h01 - h5s).
+        hout_total = hout + self.Vel_Tri_R['v5']**2 / 2
         
         self.AS.update(CP.PSmass_INPUTS, self.static_states['P'][4], self.static_states['S'][0])
 
         self.hout_s = self.AS.hmass()
         
         self.Omega = self.Vel_Tri_R['u4']/self.params['r4']
-        self.W_dot = self.inputs['mdot']*(hin-hout)
+        self.W_dot = self.inputs['mdot']*(hin-hout_total)   # T3: W = mdot (h01 - h05)
                 
-        self.eta_is = (hin - hout)/(hin - self.hout_s)
+        # T3: total-to-static efficiency eta_ts = (h01 - h05)/(h01 - h5s)
+        self.eta_is = (hin - hout_total)/(hin - self.hout_s)
 
         self.exit_loss = self.inputs['mdot']*(self.Vel_Tri_R['v5']**2)/2        
         
@@ -756,7 +843,24 @@ class RadialTurbineMeanLineDesign(object):
         
 #%%
 
-    def design(self):
+    def report_pso_iteration(self, costs):
+        """
+        Display of the PSO objective after each iteration (2026-12-15): best objective so far
+        (objective = -eta_is, 1000 = rejected design), best objective of this iteration and number of
+        successful designs.
+        """
+        self.pso_iteration += 1
+        best_now = min(costs)
+        self.pso_best_obj = min(self.pso_best_obj, best_now)
+        n_valid = 0
+        for c in costs:
+            if c < 1000:
+                n_valid += 1
+        if self.pso_verbose:
+            tqdm.write(f"Iteration {self.pso_iteration:3d} | best objective {self.pso_best_obj:.5f} | "
+                       f"best of this iteration {best_now:.5f} | successful designs {n_valid}/{len(costs)}")
+
+    def design(self, verbose=True):
         bounds = (np.array([
             self.params['psi_bounds'][0],
             self.params['phi_bounds'][0],
@@ -778,46 +882,30 @@ class RadialTurbineMeanLineDesign(object):
             for xi in rounded_x:
                 c = self.design_system(xi)
                 costs.append(c)
+            self.report_pso_iteration(costs)
             return np.asarray(costs, dtype=float)
     
+        # Stop: the best cost changes by less than ftol (relative) during ftol_iter = 3 iterations
+        # (former patience), or max_iter iterations.
         optimizer = ps.single.GlobalBestPSO(
             n_particles=10,
             dimensions=5,
             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-            bounds=bounds
+            bounds=bounds,
+            ftol=1e-3,
+            ftol_iter=3,
         )
-    
-        patience = 3
-        tol = 1e-3
         max_iter = 2
-        no_improve_counter = 0
-        best_cost = np.inf
-    
-        for i in range(max_iter):
-            optimizer.optimize(objective_wrapper, iters=1, verbose=False)
-            current_best = optimizer.swarm.best_cost
-    
-            print(f"--------------------------")
-            print(f"Iteration: {i+1}/{max_iter}")
-            print(f"Current best: {current_best}")
-            print(f"--------------------------")
 
-            # between-iteration W_dot raise
-            batch_best = getattr(self, "_last_batch_max_wdot", self.inputs.get("W_dot", 0.0))
-            if batch_best > self.inputs.get("W_dot", 0.0):
-                self.inputs["W_dot"] = batch_best
-                # print(f"[iter {i+1}] raised target W_dot to {self.inputs['W_dot']:.3f} W")
-    
-            if current_best < best_cost - tol:
-                best_cost = current_best
-                no_improve_counter = 0
-            else:
-                no_improve_counter += 1
-            # print(f"[{i+1}] Best cost: {best_cost:.6f}")
-            if no_improve_counter >= patience:
-                print("Stopping early due to stagnation.")
-                break
-    
+        # Display of the objective at each iteration (report_pso_iteration)
+        self.pso_verbose = verbose
+        self.pso_iteration = 0
+        self.pso_best_obj = np.inf
+
+        # One optimize() call (T49, 2026-12-15): repeated optimize(iters=1) calls reset the personal
+        # bests; no W_dot raise (Dh0 is converged per particle in design_system).
+        optimizer.optimize(objective_wrapper, iters=max_iter, verbose=False)
+
         best_pos = optimizer.swarm.best_pos
         self.design_system(best_pos)
     
@@ -841,7 +929,8 @@ class RadialTurbineMeanLineDesign(object):
             
         return best_pos
 
-    def design_parallel(self, n_jobs=-1, backend="loky", chunksize="auto", n_particles = 20, max_iter=50):
+    def design_parallel(self, n_jobs=-1, backend="loky", chunksize="auto", n_particles = 20, max_iter=50,
+                        verbose=True):
         os.environ["PYTHONWARNINGS"] = "ignore" 
         
         bounds = (np.array([
@@ -897,44 +986,29 @@ class RadialTurbineMeanLineDesign(object):
                 )
             # results: list of (cost, W_dot)
             costs = [r[0] for r in results]
-            wdots = [r[1] for r in results]
-            self._last_batch_max_wdot = max(wdots) if wdots else self.inputs.get("W_dot", 0.0)
+            self.report_pso_iteration(costs)
             return np.asarray(costs, dtype=float)
     
     
-        # --- PSO optimizer ---
+        # --- PSO optimizer --- Stop: the best cost changes by less than ftol (relative) during
+        # ftol_iter = 3 iterations (former patience), or max_iter iterations.
         optimizer = ps.single.GlobalBestPSO(
             n_particles=n_particles, dimensions=dimensions,
             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-            bounds=bounds
+            bounds=bounds,
+            ftol=1e-3, ftol_iter=3,
         )
-    
-        patience, tol, max_iter = 3, 1e-3, max_iter
-        no_improve, best_cost = 0, float("inf")
-    
-        for i in range(max_iter):
-            # ensure workers see the current target THIS iteration
-            snapshot["inputs"]["W_dot"] = self.inputs.get("W_dot", snapshot["inputs"]["W_dot"])
-    
-            optimizer.optimize(objective_wrapper, iters=1, verbose=False)
-            cur = optimizer.swarm.best_cost
-    
-            # --- between-iteration W_dot raise ---
-            batch_best = getattr(self, "_last_batch_max_wdot", self.inputs.get("W_dot", 0.0))
-            if batch_best > self.inputs.get("W_dot", 0.0):
-                self.inputs["W_dot"] = batch_best
-                # optional trace:
-                # print(f"[iter {i+1}] raised target W_dot to {self.inputs['W_dot']:.3f} W")
-    
-            if cur < best_cost - tol:
-                best_cost, no_improve = cur, 0
-            else:
-                no_improve += 1
-            print(f"[{i+1}] Best cost: {best_cost:.6f}")
-            if no_improve >= patience:
-                print("Stopping early due to stagnation.")
-                break
-    
+
+        # Display of the objective at each iteration (report_pso_iteration)
+        self.pso_verbose = verbose
+        self.pso_iteration = 0
+        self.pso_best_obj = np.inf
+
+        # One optimize() call (T49, 2026-12-15): repeated optimize(iters=1) calls reset the personal
+        # bests; no W_dot raise (T48: Dh0 is converged per particle in design_system, the guess
+        # inputs['W_dot'] stays fixed so that the objective does not change between iterations).
+        optimizer.optimize(objective_wrapper, iters=max_iter, verbose=False)
+
         best_pos = optimizer.swarm.best_pos
     
         # Finalize

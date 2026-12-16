@@ -165,7 +165,12 @@ class PumpCurveSimilarity(BaseComponent):
         self.solved = True
             
     def solve_PN(self):
-        self.AS = CP.AbstractState("HEOS", self.su.fluid)
+        # CoolProp state: same backend as the inlet connector. Incompressible fluid
+        # ('INCOMP::Name'): INCOMP backend with the short name 'Name'; otherwise HEOS.
+        if self.su.AS.backend_name() == 'IncompressibleBackend':
+            self.AS = CP.AbstractState('INCOMP', self.su.fluid.split('::')[-1])
+        else:
+            self.AS = CP.AbstractState("HEOS", self.su.fluid)
 
         g = 9.81  # Gravity [m/s²]
 
@@ -230,7 +235,12 @@ class PumpCurveSimilarity(BaseComponent):
             return
 
     def solve_PM(self):
-        self.AS = CP.AbstractState("HEOS", self.su.fluid)
+        # CoolProp state: same backend as the inlet connector. Incompressible fluid
+        # ('INCOMP::Name'): INCOMP backend with the short name 'Name'; otherwise HEOS.
+        if self.su.AS.backend_name() == 'IncompressibleBackend':
+            self.AS = CP.AbstractState('INCOMP', self.su.fluid.split('::')[-1])
+        else:
+            self.AS = CP.AbstractState("HEOS", self.su.fluid)
         g = 9.81 # Gravity [m/s²]
 
         # Known inputs
@@ -315,7 +325,12 @@ class PumpCurveSimilarity(BaseComponent):
         self.W.set_W_dot(self.W_dot_shaft)
 
     def solve_MN(self):
-        self.AS = CP.AbstractState("HEOS", self.su.fluid)
+        # CoolProp state: same backend as the inlet connector. Incompressible fluid
+        # ('INCOMP::Name'): INCOMP backend with the short name 'Name'; otherwise HEOS.
+        if self.su.AS.backend_name() == 'IncompressibleBackend':
+            self.AS = CP.AbstractState('INCOMP', self.su.fluid.split('::')[-1])
+        else:
+            self.AS = CP.AbstractState("HEOS", self.su.fluid)
         g = 9.81  # Gravity [m/s²]
         self.V_dot_flag = 0  # Flag if flow is outside curve range
 

@@ -5,7 +5,6 @@ Created on Fri Sep 15 13:54:18 2023
 @author: Basile
 """
 
-import __init__
 
 import numpy as np
 import CoolProp
@@ -13,8 +12,8 @@ import math
 from CoolProp.CoolProp import PropsSI
 from scipy.optimize import fsolve, minimize
 from scipy.interpolate import interp2d, interp1d
-from sizing.heat_exchanger.heat_pipe_HTX.modules.HP_internal import Delta_P_v, thermal_res_esdu
-from sizing.heat_exchanger.heat_pipe_HTX.modules.HP_h_coeffs import radiative_coeff, external_flow_inline_bank, pool_boiling, external_flow_staggered_bank, ext_conv_boil #, h_cond_Th66, external_flow_finnedtubebank
+from labothappy.sizing.heat_exchanger.heat_pipe_HTX.modules.HP_internal import Delta_P_v, thermal_res_esdu
+from labothappy.sizing.heat_exchanger.heat_pipe_HTX.modules.HP_h_coeffs import radiative_coeff, external_flow_inline_bank, pool_boiling, external_flow_staggered_bank, ext_conv_boil #, h_cond_Th66, external_flow_finnedtubebank
 
 """
 Functions in this library are used for computations related to a single heat pipe tube.  

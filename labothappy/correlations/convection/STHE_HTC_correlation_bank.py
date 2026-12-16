@@ -17,6 +17,7 @@ from labothappy.correlations.convection.pipe_HTC_correlation_bank import _sat_pr
 from labothappy.correlations.convection.BPHE_HTC_correlation_bank import BPHE_cooper_boiling_HTC
 from labothappy.correlations.convection.correlation_warnings import ValidityRangeWarning
 from labothappy.correlations.convection.correlation_warnings import AssumedParameterWarning
+from labothappy.correlations.convection.correlation_warnings import FluidWarning
 
 #%% GEOMETRY HELPERS
 
@@ -706,6 +707,337 @@ def STHE_gorenflo_boiling_HTC(AS, geom, cond):
         warnings.warn("Gorenflo validity range exceeded: " + " ".join(out), ValidityRangeWarning)
 
     return h
+
+
+# Stephan & Abdelsalam (1980), fluids of Figs. 6-8
+_SA_HYDROCARBONS = (
+    'n-pentane', 'n-heptane', 'n-hexane', 'ethanol', 'methanol',
+    'benzene', 'acetone'
+)
+_SA_CRYOGENIC = (
+    'helium', 'hydrogen', 'neon', 'nitrogen', 'argon', 'oxygen', 'methane',
+    'ethane', 'ethylene'
+)
+_SA_REFRIGERANTS = (
+    'ammonia', 'r40', 'r21', 'r113', 'r114', 'r13', 'carbondioxide',
+    'rc318', 'isobutane', 'r11', 'r12', 'r22', 'n-propane', 'n-butane'
+)
+
+
+def STHE_stephan_abdelsalam_boiling_HTC(AS, geom, cond):
+    """
+    Nucleate POOL boiling heat transfer coefficient on the outer surface of a tube
+    (shell side of a shell & tube evaporator, single tube, NO tube-bundle factor),
+    correlations of Stephan & Abdelsalam (1980).
+
+    Parameters
+    ----------
+    AS : CoolProp AbstractState
+        CoolProp abstract state object for property evaluation. Pure fluids only.
+    geom : dict
+        Geometry dictionary containing:
+        - fluid_group : str, optional
+            One of 'water', 'hydrocarbon', 'cryogenic', 'refrigerant', 'general'.
+            If absent: automatic choice from the fluid name (see Fluid groups below).
+        - R_p : float, optional
+            Mean roughness of the heating surface according to DIN 4762 (NOT Ra) [m].
+            If absent: R_p = 1e-6 m (the value of the paper's data base) and an
+            AssumedParameterWarning is emitted.
+        - b_wall : float, optional
+            Thermal effusivity (k rho c)^0.5 of the heater surface material
+            [W s^0.5/(m^2 K)]. Same key and default as Gorenflo. Used ONLY by the
+            cryogenic equation. If absent (and group is 'cryogenic'):
+            b_wall = 35350 (copper at room temperature) and an AssumedParameterWarning
+            is emitted.
+    cond : dict
+        Condition dictionary containing:
+        - p : saturation pressure [Pa]
+        - q : local heat flux on the outer tube surface [W/m^2]
+        Optional overrides passed to `_sat_props(AS, p, cond)`:
+        - mu_l : liquid dynamic viscosity [Pa s]
+        - k_l : liquid thermal conductivity [W/(m K)]
+        - sigma : surface tension [N/m]
+
+    Returns
+    -------
+    h : float
+        Nucleate pool boiling heat transfer coefficient on the outer tube surface
+        [W/(m^2 K)], defined as alpha = q / (T_w - T_sat) (paper nomenclature).
+        Heat-flux form (q given). Fully developed nucleate pool boiling on horizontal
+        surfaces, saturated liquid, single tube / pool: NO tube-bundle factor, no
+        subcooling, q must stay below the critical heat flux (not checked).
+
+    Reference
+    ---------
+    Stephan, K., Abdelsalam, M. (1980) Heat-transfer correlations for natural
+    convection boiling. Int. J. Heat Mass Transfer 23(1), 73-87,
+    doi:10.1016/0017-9310(80)90140-4.
+    Eqs. (6) water, (7) hydrocarbons, (8) cryogenic fluids, (9) refrigerants,
+    (10) all substances; dimensionless numbers p. 82; break-off diameter in the
+    nomenclature; roughness factor p. 84.
+    ht.boiling_nucleic.Stephan_Abdelsalam (C. Bell) was used as an independent
+    check for Eqs. (7), (9), (10) only: its code computes X3 with the enthalpy
+    of evaporation instead of c_p T_sat (paper p. 82), which changes Eqs. (6)
+    and (8).
+
+    Properties
+    ----------
+    Saturated liquid and vapour at p (bulk saturation state, not wall temperature),
+    obtained from `_sat_props(AS, p, cond)`. Thermal diffusivity of the liquid:
+    a_l = k_l / (rho_l * cp_l) [m^2/s]. ALL quantities in SI units (J, not kJ:
+    the nomenclature of the paper says kJ, but the J values reproduce the
+    constants c1 and c4 of the paper's Figs. 5 and 8).
+
+    Fluid groups (automatic choice, lower-case CoolProp name)
+    ---------------------------------------------------------
+    Rules, in this order:
+    1. if len(AS.fluid_names()) > 1: ValueError "Stephan_Abdelsalam: pure fluids only".
+    2. if geom has 'fluid_group': use it (ValueError if not one of the five names).
+    3. 'water' -> 'water'; name in a tuple -> that group.
+    4. otherwise, name starting with 'r' followed by a digit (e.g. 'r134a',
+       'r245fa', 'r1234yf') -> 'refrigerant' AND a FluidWarning
+       "Stephan_Abdelsalam: <name> is not in the data base of the paper,
+       refrigerant equation (9) used".
+    5. otherwise -> 'general' AND a FluidWarning
+       "Stephan_Abdelsalam: <name> not classified, general equation (10) used".
+
+    Contact angle beta [deg] (paper p. 78: values assumed by the authors)
+    ---------------------------------------------------------
+    water 45; hydrocarbons 35; refrigerants 35; cryogenic fluids 1.
+    For the group 'general': the angle of the fluid's own group if the fluid
+    is water or is in one of the three tuples; otherwise 35 (no extra warning:
+    the FluidWarning of rule 5 is enough).
+
+    Equations (paper)
+    -----------------
+    1. Laplace constant: b = (2 sigma / (g (rho_l - rho_v)))^0.5 [m], g = 9.81 m/s^2.
+    2. Bubble break-off diameter: d = 0.0146 * beta * b [m], beta in DEGREES.
+       (The nomenclature prints 0.146: misprint; 0.0146 = Fritz, and 0.0146
+       reproduces Figs. 5 and 8.)
+    3. Dimensionless numbers (paper p. 82):
+       X1 = q d / (k_l T_sat)
+       X2 = a_l^2 rho_l / (sigma d)
+       X3 = cp_l T_sat d^2 / a_l^2
+       X4 = h_lv d^2 / a_l^2
+       X5 = rho_v / rho_l
+       X6 = (mu_l / rho_l) / a_l          (= nu'/a' = liquid Prandtl number)
+       X9 = (rho c lambda)_wall / (rho_l cp_l k_l) = b_wall^2 / (rho_l cp_l k_l)
+            (cryogenic only)
+       X13 = (rho_l - rho_v) / rho_l
+    4. Nusselt number Nu = alpha d / k_l, by group:
+       water       Eq. (6):  Nu = 0.246e7 X1^0.673 X4^-1.58 X3^1.26 X13^5.22
+       hydrocarbon Eq. (7):  Nu = 0.0546 (X5^0.5 X1)^0.67 X13^-4.33 X4^0.248
+       cryogenic   Eq. (8):  Nu = 4.82 X1^0.624 X9^0.117 X5^0.257 X3^0.374 X4^-0.329
+       refrigerant Eq. (9):  Nu = 207 X1^0.745 X5^0.581 X6^0.533
+       general     Eq. (10): Nu = 0.23 X1^0.674 X5^0.297 X4^0.371 X13^-1.73 X2^0.35
+       (Eq. 10 uses X4 = h_lv d^2/a^2, NOT X3, as printed in the paper.)
+    5. alpha = Nu k_l / d.
+    6. Roughness (p. 84): alpha is multiplied by (R_p / 1e-6)^0.133 (R_p in um in
+       the paper, valid 0.1 <= R_p <= 10 um; the equations correspond to R_p = 1 um).
+    7. Return h = alpha [W/(m^2 K)].
+
+    Accuracy (mean absolute error given by the paper)
+    -------------------------------------------------
+    water 11.3 %, hydrocarbons 12.2 %, cryogenic 14.3 %, refrigerants 10.57 %,
+    general 22.3 %. The paper recommends the individual equations rather than
+    Eq. (10).
+
+    Data base
+    ---------
+    2806 data points of 72 papers (Table 1), 0.0001 <= p/p_c <= 0.97.
+
+    Validity checks
+    ---------------
+    - ValueError: p_red = p / AS.p_critical() not in ]0, 1[; q not finite or <= 0.
+    - One ValidityRangeWarning collecting all problems (message prefix
+      "Stephan_Abdelsalam validity range exceeded: "):
+      * p_red outside the range of the group (paper, below each equation):
+        water 1e-4 .. 0.886; hydrocarbon 5.7e-3 .. 0.9; cryogenic 4e-3 .. 0.97;
+        refrigerant 3e-3 .. 0.78; general 1e-4 .. 0.97.
+      * R_p outside [0.1e-6, 10e-6] m.
+    """
+    # 1) Read saturation pressure and local heat flux, obtain critical pressure and fluid name
+    p = cond['p']
+    q = cond['q']
+    p_crit = AS.p_critical()
+    p_red = p / p_crit
+    fluid_names = AS.fluid_names()
+    if len(fluid_names) > 1:
+        raise ValueError("Stephan_Abdelsalam: pure fluids only")
+    fluid = fluid_names[0].lower()
+
+    # Check reduced pressure range and heat flux finiteness/positivity
+    if not 0.0 < p_red < 1.0:
+        raise ValueError(f"Stephan_Abdelsalam: reduced pressure p_red = {p_red:.3f} "
+                         f"outside ]0, 1[.")
+    if not (np.isfinite(q) and q > 0.0):
+        raise ValueError(f"Stephan_Abdelsalam: heat flux q = {q} must be finite and > 0.")
+
+    # 2) Determine fluid group
+    valid_groups = ('water', 'hydrocarbon', 'cryogenic', 'refrigerant', 'general')
+    if 'fluid_group' in geom:
+        fluid_group = geom['fluid_group']
+        if fluid_group not in valid_groups:
+            raise ValueError(f"Stephan_Abdelsalam: geom['fluid_group'] = {fluid_group!r} "
+                             f"not one of {valid_groups}")
+    else:
+        # Automatic choice
+        if fluid == 'water':
+            fluid_group = 'water'
+        elif fluid in _SA_HYDROCARBONS:
+            fluid_group = 'hydrocarbon'
+        elif fluid in _SA_CRYOGENIC:
+            fluid_group = 'cryogenic'
+        elif fluid in _SA_REFRIGERANTS:
+            fluid_group = 'refrigerant'
+        elif fluid[0] == 'r' and len(fluid) > 1 and fluid[1].isdigit():
+            fluid_group = 'refrigerant'
+            warnings.warn(
+                f"Stephan_Abdelsalam: {fluid} is not in the data base of the paper, "
+                f"refrigerant equation (9) used",
+                FluidWarning
+            )
+        else:
+            fluid_group = 'general'
+            warnings.warn(
+                f"Stephan_Abdelsalam: {fluid} not classified, general equation (10) used",
+                FluidWarning
+            )
+
+    # 3) Contact angle beta [deg] (paper p. 78)
+    if fluid_group == 'water':
+        beta = 45.0
+    elif fluid_group == 'hydrocarbon':
+        beta = 35.0
+    elif fluid_group == 'refrigerant':
+        beta = 35.0
+    elif fluid_group == 'cryogenic':
+        beta = 1.0
+    else:  # general
+        if fluid == 'water':
+            beta = 45.0
+        elif fluid in _SA_HYDROCARBONS:
+            beta = 35.0
+        elif fluid in _SA_CRYOGENIC:
+            beta = 1.0
+        elif fluid in _SA_REFRIGERANTS:
+            beta = 35.0
+        else:
+            beta = 35.0
+
+    # 4) Obtain saturation properties at pressure p
+    sat_props = _sat_props(AS, p, cond)
+    rho_l = sat_props['rho_l']
+    rho_v = sat_props['rho_v']
+    cp_l = sat_props['cp_l']
+    k_l = sat_props['k_l']
+    mu_l = sat_props['mu_l']
+    h_lv = sat_props['h_lv']
+    T_sat = sat_props['T_sat']
+    sigma = sat_props['sigma']
+    if sigma is None:
+        raise ValueError(f"Stephan_Abdelsalam: no surface tension for fluid '{fluid}'.")
+
+    # Thermal diffusivity of the liquid
+    a_l = k_l / (rho_l * cp_l)
+
+    # 5) Laplace constant b [m] (paper nomenclature)
+    g = 9.81
+    b = (2.0 * sigma / (g * (rho_l - rho_v))) ** 0.5
+
+    # 6) Bubble break-off diameter d [m] (paper nomenclature, Fritz form)
+    # Nomenclature prints 0.146: misprint; 0.0146 = Fritz, reproduces Figs. 5 and 8
+    d = 0.0146 * beta * b
+
+    # 7) Dimensionless numbers (paper p. 82)
+    X1 = q * d / (k_l * T_sat)
+    X2 = (a_l ** 2) * rho_l / (sigma * d)
+    X3 = cp_l * T_sat * (d ** 2) / (a_l ** 2)
+    X4 = h_lv * (d ** 2) / (a_l ** 2)
+    X5 = rho_v / rho_l
+    X6 = (mu_l / rho_l) / a_l  # = liquid Prandtl number
+    X13 = (rho_l - rho_v) / rho_l
+
+    # X9 only for cryogenic group (needs b_wall)
+    if fluid_group == 'cryogenic':
+        if 'b_wall' in geom:
+            b_wall = geom['b_wall']
+        else:
+            b_wall = 35350.0  # copper at room temperature
+            warnings.warn(
+                "Stephan_Abdelsalam: geom['b_wall'] not given, copper (room temperature) "
+                "assumed; the paper uses the wall properties at the saturation temperature",
+                AssumedParameterWarning
+            )
+        X9 = (b_wall ** 2) / (rho_l * cp_l * k_l)
+    else:
+        X9 = None  # not used
+
+    # 8) Nusselt number by group
+    if fluid_group == 'water':
+        # Eq. (6)
+        Nu = 0.246e7 * (X1 ** 0.673) * (X4 ** -1.58) * (X3 ** 1.26) * (X13 ** 5.22)
+    elif fluid_group == 'hydrocarbon':
+        # Eq. (7)
+        Nu = 0.0546 * ((X5 ** 0.5) * X1) ** 0.67 * (X13 ** -4.33) * (X4 ** 0.248)
+    elif fluid_group == 'cryogenic':
+        # Eq. (8)
+        Nu = (4.82 * (X1 ** 0.624) * (X9 ** 0.117) * (X5 ** 0.257) *
+              (X3 ** 0.374) * (X4 ** -0.329))
+    elif fluid_group == 'refrigerant':
+        # Eq. (9)
+        Nu = 207.0 * (X1 ** 0.745) * (X5 ** 0.581) * (X6 ** 0.533)
+    else:  # general
+        # Eq. (10) - uses X4 = h_lv d^2/a^2, NOT X3
+        Nu = (0.23 * (X1 ** 0.674) * (X5 ** 0.297) * (X4 ** 0.371) *
+              (X13 ** -1.73) * (X2 ** 0.35))
+
+    # 9) Heat transfer coefficient alpha = Nu * k_l / d
+    alpha = Nu * k_l / d
+
+    # 10) Roughness correction (paper p. 84)
+    # R_p in um in the paper, valid 0.1 <= R_p <= 10 um; equations correspond to R_p = 1 um
+    if 'R_p' in geom:
+        R_p = geom['R_p']
+    else:
+        R_p = 1.0e-6  # 1 um, the value of the paper's data base
+        warnings.warn(
+            "Stephan_Abdelsalam: geom['R_p'] not given, R_p = 1 um (data base of the paper) "
+            "assumed",
+            AssumedParameterWarning
+        )
+    roughness_factor = (R_p / 1.0e-6) ** 0.133
+    alpha = alpha * roughness_factor
+
+    # 11) Validity checks (single ValidityRangeWarning collecting problems)
+    out = []
+
+    # Reduced pressure ranges per group (paper, below each equation)
+    if fluid_group == 'water':
+        p_red_min, p_red_max = 1e-4, 0.886
+    elif fluid_group == 'hydrocarbon':
+        p_red_min, p_red_max = 5.7e-3, 0.9
+    elif fluid_group == 'cryogenic':
+        p_red_min, p_red_max = 4e-3, 0.97
+    elif fluid_group == 'refrigerant':
+        p_red_min, p_red_max = 3e-3, 0.78
+    else:  # general
+        p_red_min, p_red_max = 1e-4, 0.97
+
+    if not (p_red_min <= p_red <= p_red_max):
+        out.append(f"Reduced pressure p_red = {p_red:.4f} outside group range "
+                   f"[{p_red_min:.4f}, {p_red_max:.4f}].")
+
+    # Roughness range
+    if not (0.1e-6 <= R_p <= 10e-6):
+        out.append(f"Roughness R_p = {R_p:.2e} m outside valid range [0.1e-6, 10e-6] m.")
+
+    if out:
+        warnings.warn("Stephan_Abdelsalam validity range exceeded: " + " ".join(out),
+                      ValidityRangeWarning)
+
+    # 12) Return h = alpha [W/(m^2 K)]
+    return alpha
 
 
 #%% TWO-PHASE : SHELL-SIDE CONDENSATION AND BUNDLE BOILING

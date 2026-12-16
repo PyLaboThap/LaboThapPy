@@ -17,6 +17,9 @@ import pandas as pd
 import warnings
 warnings.filterwarnings("ignore")
 
+# AbstractStates shared by all stage objects, one pair per fluid (speed-up 2026-12-15)
+shared_AS_C = {}
+
 class AxialTurbineMeanLineDesign(object):
 
     def __init__(self, fluid):
@@ -83,7 +86,16 @@ class AxialTurbineMeanLineDesign(object):
                         self.total_states_disc.at[row, col] = np.zeros(n_disc) 
                         self.static_states_disc.at[row, col] = np.zeros(n_disc)  
             
-            self.AS = CP.AbstractState('HEOS', fluid)
+            # Fluid states (speed-up 2026-12-15): tables BICUBIC&HEOS shared by all stage objects
+            # for (h, p) and (p, s) inputs (~3 us instead of ~160 us with HEOS); HEOS for the other
+            # inputs, the first (h, s) state and as fallback. See update_state.
+            if fluid not in shared_AS_C:
+                shared_AS_C[fluid] = (CP.AbstractState('HEOS', fluid),
+                                      CP.AbstractState('BICUBIC&HEOS', fluid))
+            self.AS_heos = shared_AS_C[fluid][0]
+            self.AS_tab = shared_AS_C[fluid][1]
+            self.AS = self.AS_heos
+            self.p_last = None   # pressure of the last computed state [Pa] (Newton first guess)
             
             self.eta_is_R = None
             self.eta_is_S = None
@@ -111,8 +123,42 @@ class AxialTurbineMeanLineDesign(object):
                 self.disc_Vel_Tri_S[arg] = np.zeros(n_disc)
                 self.disc_Vel_Tri_R[arg] = np.zeros(n_disc)
 
+        def update_state(self, CP_INPUTS, a, b):
+            """
+            Compute the fluid state from the inputs (a, b) and leave it in self.AS (2026-12-15).
+            (h, s) inputs: Newton on the pressure with (p, s) table inputs, since dh = dp / rho at
+            constant entropy; (h, p), (p, s): tables; other inputs or any error: HEOS (exact).
+            """
+            try:
+                if CP_INPUTS == CP.HmassSmass_INPUTS and self.p_last is not None:
+                    h_target = a
+                    s = b
+                    p = self.p_last
+                    converged = False
+                    for k in range(20):
+                        self.AS_tab.update(CP.PSmass_INPUTS, p, s)
+                        dh = h_target - self.AS_tab.hmass()
+                        if abs(dh) < 1e-3:   # [J/kg]
+                            converged = True
+                            break
+                        p = p + self.AS_tab.rhomass()*dh
+                    if not converged:
+                        raise ValueError("Newton on (p, s) not converged")
+                    self.AS = self.AS_tab
+                elif CP_INPUTS == CP.HmassP_INPUTS or CP_INPUTS == CP.PSmass_INPUTS:
+                    self.AS_tab.update(CP_INPUTS, a, b)
+                    self.AS = self.AS_tab
+                else:
+                    self.AS_heos.update(CP_INPUTS, a, b)
+                    self.AS = self.AS_heos
+            except Exception:
+                self.AS_heos.update(CP_INPUTS, a, b)
+                self.AS = self.AS_heos
+            self.p_last = self.AS.p()
+            return
+
         def update_total_AS(self, CP_INPUTS, input_1, input_2, position):
-            self.AS.update(CP_INPUTS, input_1, input_2)
+            self.update_state(CP_INPUTS, input_1, input_2)
             
             self.total_states['H'][position] = self.AS.hmass()            
             self.total_states['S'][position] = self.AS.smass()            
@@ -121,7 +167,7 @@ class AxialTurbineMeanLineDesign(object):
             
             try:
                 self.total_states['A'][position] = self.AS.speed_sound()            
-            except:
+            except Exception:
                 self.total_states['A'][position] = -1            
                 
             self.total_states['V'][position] = self.AS.viscosity()            
@@ -129,7 +175,7 @@ class AxialTurbineMeanLineDesign(object):
             return
         
         def update_static_AS(self, CP_INPUTS, input_1, input_2, position):
-            self.AS.update(CP_INPUTS, input_1, input_2)
+            self.update_state(CP_INPUTS, input_1, input_2)
             
             self.static_states['H'][position] = self.AS.hmass()            
             self.static_states['S'][position] = self.AS.smass()            
@@ -138,7 +184,7 @@ class AxialTurbineMeanLineDesign(object):
 
             try:
                 self.static_states['A'][position] = self.AS.speed_sound()            
-            except:
+            except Exception:
                 self.static_states['A'][position] = -1
     
             self.static_states['V'][position] = self.AS.viscosity()            
@@ -146,7 +192,7 @@ class AxialTurbineMeanLineDesign(object):
             return
 
         def update_total_AS_disc(self, CP_INPUTS, input_1, input_2, position, i):
-            self.AS.update(CP_INPUTS, input_1, input_2)
+            self.update_state(CP_INPUTS, input_1, input_2)
             
             self.total_states_disc['H'][position][i] = self.AS.hmass()            
             self.total_states_disc['S'][position][i] = self.AS.smass()            
@@ -155,7 +201,7 @@ class AxialTurbineMeanLineDesign(object):
             
             try:
                 self.total_states_disc['A'][position][i] = self.AS.speed_sound()            
-            except:
+            except Exception:
                 self.total_states_disc['A'][position][i] = -1            
                 
             self.total_states_disc['V'][position][i] = self.AS.viscosity()            
@@ -163,7 +209,7 @@ class AxialTurbineMeanLineDesign(object):
             return
         
         def update_static_AS_disc(self, CP_INPUTS, input_1, input_2, position, i):
-            self.AS.update(CP_INPUTS, input_1, input_2)
+            self.update_state(CP_INPUTS, input_1, input_2)
                         
             self.static_states_disc['H'][position][i] = self.AS.hmass()    
             self.static_states_disc['S'][position][i] = self.AS.smass()    
@@ -172,7 +218,7 @@ class AxialTurbineMeanLineDesign(object):
 
             try:
                 self.static_states_disc['A'][position][i] = self.AS.speed_sound()            
-            except:
+            except Exception:
                 self.static_states_disc['A'][position][i] = -1
     
             self.static_states_disc['V'][position][i] = self.AS.viscosity()            
@@ -345,7 +391,13 @@ class AxialTurbineMeanLineDesign(object):
                     stage.disc_Vel_Tri_R['phi'][i] = np.sqrt((self.phi*self.r_m/r_h)**2 + fact_1)
                 else:
                     fact_1 = 2*(1-stage.disc_Vel_Tri_R['R'][0])**2 * (np.log(r/r_h) + stage.disc_Vel_Tri_R['psi'][i]/(2*(1-stage.disc_Vel_Tri_R['R'][0]))*(r/r_h)*(r/r_h - 1))
-                    stage.disc_Vel_Tri_R['phi'][i] = (r_h/r)*np.sqrt(stage.disc_Vel_Tri_R['phi'][0]**2 - fact_1)
+                    # T53 (2026-12-15): (vm/u_h)^2 at this disc; <= 0 means the vortex law gives no
+                    # meridional flow there (was: sqrt of a negative number -> NaN sent to CoolProp)
+                    phi_h_squared = stage.disc_Vel_Tri_R['phi'][0]**2 - fact_1
+                    if phi_h_squared <= 0:
+                        raise ValueError("ISRE: meridional velocity <= 0 on disc " + str(i)
+                                         + " (R row): vortex law infeasible for this design")
+                    stage.disc_Vel_Tri_R['phi'][i] = (r_h/r)*np.sqrt(phi_h_squared)
         else:
             
             for i in range(self.params['n_disc']):
@@ -362,7 +414,13 @@ class AxialTurbineMeanLineDesign(object):
                     stage.disc_Vel_Tri_S['phi'][i] = np.sqrt((self.phi*self.r_m/r_h)**2 + fact_1)
                 else:
                     fact_1 = 2*(1-stage.disc_Vel_Tri_S['R'][0])**2 * (np.log(r/r_h) + stage.disc_Vel_Tri_S['psi'][i]/(2*(1-stage.disc_Vel_Tri_S['R'][0]))*(r/r_h)*(r/r_h - 1))
-                    stage.disc_Vel_Tri_S['phi'][i] = (r_h/r)*np.sqrt(stage.disc_Vel_Tri_S['phi'][0]**2 - fact_1)
+                    # T53 (2026-12-15): (vm/u_h)^2 at this disc; <= 0 means the vortex law gives no
+                    # meridional flow there (was: sqrt of a negative number -> NaN sent to CoolProp)
+                    phi_h_squared = stage.disc_Vel_Tri_S['phi'][0]**2 - fact_1
+                    if phi_h_squared <= 0:
+                        raise ValueError("ISRE: meridional velocity <= 0 on disc " + str(i)
+                                         + " (S row): vortex law infeasible for this design")
+                    stage.disc_Vel_Tri_S['phi'][i] = (r_h/r)*np.sqrt(phi_h_squared)
                     
         return
 
@@ -464,117 +522,162 @@ class AxialTurbineMeanLineDesign(object):
 #%% Mechanical Design
 
     def compute_stator_t_max(self, stage):
-        # --- constants from stage / design ---
-        c   = stage.chord_S
-        h   = stage.h_blade_S
-        vm  = self.Vel_Tri['vm']
-        a1  = self.Vel_Tri['alpha1']     # radians
-        a2  = self.Vel_Tri['alpha2']     # radians
+        """
+        Stator blade thickness from the steady gas-bending stress at the blade root.
+
+        T19 + T54 (2026-12-15). Method (Saravanamuttoo z-correlation, as before):
+          - tangential force per blade:  F_u = mdot * |vu2 - vu1| / N_blade              [N]
+            (T54: signed velocities -> difference; was vm * (tan a1 + tan a2) = vu1 + vu2)
+          - bending moment at the root, force applied at mid-height:  M = F_u * h / 2   [N.m]
+          - section modulus of the profile:  z = c^3 * (10 t / c)^n / B                [m^3]
+            (B, n: existing table versus camber angle, source of the fit unknown)
+          - allowable stress:  sigma_allow = sigma_yield / safety_factor                [Pa]
+            (T19: the safety factor now DIVIDES the yield stress)
+          - thickness t such that M / z = sigma_allow.
+        Only the steady stress is checked (no vibration / fatigue).
+
+        Parameters read in self.params (default value if not given):
+            sigma_yield   : 0.2 % yield stress of the blade material [Pa] (450e6)
+            safety_factor : safety factor on the yield stress [-] (2.0)
+        Default material: martensitic stainless steel X20Cr13 (1.4021) +QT700, minimum Rp0.2
+        460 MPa at 100 C and 445 MPa at 150 C (EN 10088-3:2014): 450 MPa ~ 120 C.
+        Lower sigma_yield for hotter turbines (330 MPa at 400 C for the same steel).
+        """
+        # --- geometry and flow of the blade row ---
+        c = stage.chord_S
+        h = stage.h_blade_S
+        Nbl = stage.n_blade_S
         mdot = self.inputs['mdot']
-        Nbl  = stage.n_blade_S
-    
-        # allowable stress (what you had: 2 * 130 MPa)
-        sigma_allow = 130e6
-    
-        # camber (deg) for B,n interpolation (same as your code)
+        vu1 = self.Vel_Tri['vu1']
+        vu2 = self.Vel_Tri['vu2']
+
+        # --- allowable stress [Pa] ---
+        sigma_yield = self.params.get('sigma_yield', 450e6)
+        safety_factor = self.params.get('safety_factor', 2.0)
+        sigma_allow = sigma_yield / safety_factor
+
+        # --- camber angle [deg] for the B, n interpolation ---
         xhi = abs(180.0 * (self.Vel_Tri["alpha1"] - self.Vel_Tri["alpha2"]) / np.pi)
-    
+
         # ----- interpolate B and n ONCE -----
         B_values  = np.array([951.083, 904.889, 829.035, 753.251, 665.223, 568.022, 461.654, 359.362, 273.379])
         n_values  = np.array([1.694,   1.605,   1.520,   1.436,   1.347,   1.268,   1.179,   1.094,   1.000])
         xhi_grid  = np.array([40, 50, 60, 70, 80, 90, 100, 110, 120])
-    
+
         # clamp to table range to avoid extrapolation surprises
         xhi_clamped = np.clip(xhi, xhi_grid.min(), xhi_grid.max())
         B = np.interp(xhi_clamped, xhi_grid, B_values)
         n = np.interp(xhi_clamped, xhi_grid, n_values)
-    
-        # ----- closed-form thickness -----
-        K = (h/2.0) * mdot * vm * (np.tan(a1) + np.tan(a2)) / Nbl
-    
-        # t = ((K*B*c^(n-3)) / (10^n * sigma_allow))^(1/n)
-        t = ((K * B * (c**(n - 3.0))) / ( (10.0**n) * sigma_allow ))**(1.0/n)
-    
-        # optional: sanity bounds
-        t_min = 0.1*c   # 0.3 mm
-        t_max = 0.35*c   # e.g. 5% chord
-        
+
+        # --- bending moment at the blade root [N.m] ---
+        F_u = mdot * abs(vu2 - vu1) / Nbl
+        M_bending = F_u * h / 2.0
+
+        # --- thickness giving M / z = sigma_allow, with z = c^3 (10 t / c)^n / B ---
+        # t = ((M * B * c^(n-3)) / (10^n * sigma_allow))^(1/n)
+        t = ((M_bending * B * (c**(n - 3.0))) / ((10.0**n) * sigma_allow))**(1.0/n)
+
+        # bounds on the thickness to chord ratio
+        t_min = 0.1*c
+        t_max = 0.35*c
         if t > t_max:
             raise ValueError("t_req is too high")
-        
+
         t = float(np.clip(t, t_min, t_max))
-    
-        # populate stage + return
-        stage.t_blade_S    = t
-        # compute resulting sigma for reporting
-        z = (1.0 / B) * (10.0 * t / c)**n
-        stage.sigma_bmax_S = (1.0 / (z * c**3)) * (h/2.0) * mdot * vm * (np.tan(a1) + np.tan(a2)) / Nbl
+
+        # populate stage + bending stress obtained with the final thickness [Pa]
+        stage.t_blade_S = t
+        z = (c**3) * (10.0 * t / c)**n / B
+        stage.sigma_bmax_S = M_bending / z
         return
 
     def compute_rotor_t_max(self, stage):
         """
-        Fast, closed-form rotor thickness from Saravanamuttoo z-correlation.
-        Uses rotor metal angles for camber and rotor (relative) angles in load term.
+        Rotor blade thickness from the steady gas-bending stress at the blade root, with the
+        centrifugal stress taken into account.
+
+        T19 + T54 (2026-12-15). Method (Saravanamuttoo z-correlation for bending, as before):
+          - tangential force per blade:  F_u = mdot * |wu2 - wu3| / N_blade              [N]
+            (T54: signed velocities -> difference; was vm * (tan b2 + tan b3) = wu2 + wu3)
+          - bending moment at the root, force applied at mid-height:  M = F_u * h / 2   [N.m]
+          - section modulus of the profile:  z = c^3 * (10 t / c)^n / B                [m^3]
+            (B, n: existing table versus camber angle, source of the fit unknown)
+          - centrifugal stress at the root of a blade of constant section, times a taper factor:
+                sigma_ct = K_taper * rho_blade * omega^2 * (r_tip^2 - r_hub^2) / 2
+                         = K_taper * rho_blade * omega^2 * r_m * h                      [Pa]
+            (r_tip = r_m + h/2, r_hub = r_m - h/2; K_taper = 1: constant section, conservative)
+          - allowable stress:  sigma_allow = sigma_yield / safety_factor                [Pa]
+            (T19: the safety factor now DIVIDES the yield stress)
+          - thickness t such that sigma_ct + M / z = sigma_allow.
+        Only the steady stresses are checked (no vibration / fatigue).
+
+        Parameters read in self.params (default value if not given):
+            sigma_yield   : 0.2 % yield stress of the blade material [Pa] (450e6)
+            safety_factor : safety factor on the yield stress [-] (2.0)
+            rho_blade     : density of the blade material [kg/m^3] (7700)
+            K_taper       : taper factor of the centrifugal stress [-] (1.0)
+        Default material: martensitic stainless steel X20Cr13 (1.4021) +QT700, minimum Rp0.2
+        460 MPa at 100 C and 445 MPa at 150 C (EN 10088-3:2014): 450 MPa ~ 120 C; density
+        7700 kg/m^3. Lower sigma_yield for hotter turbines (330 MPa at 400 C for the same steel).
         """
-    
-        # --- inputs/geometry ---
-        c   = stage.chord_R
-        h   = stage.h_blade_R
+        # --- geometry and flow of the blade row ---
+        c = stage.chord_R
+        h = stage.h_blade_R
         Nbl = stage.n_blade_R
         mdot = self.inputs['mdot']
-        vm   = self.Vel_Tri['vm']
-    
-        # ***** IMPORTANT *****
-        # Use rotor METAL angles for camber (replace with your stored metal angles if named differently)
-        # If you only have them in radians:
-        beta2_metal = self.Vel_Tri['beta2']   # radians
-        beta3_metal = self.Vel_Tri['beta3']   # radians
-        xhi_deg = abs(np.degrees(beta2_metal - beta3_metal))  # rotor blade camber in degrees
-    
-        # use RELATIVE flow angles in the load term. If your stored ones are the same, reuse:
-        # guard against tan() singularities at ±90°
-        eps = 1e-6  # rad
-        def safe_tan(theta):
-            # wrap to (-pi/2, pi/2) and clip
-            th = ((theta + np.pi/2) % np.pi) - np.pi/2
-            th = np.clip(th, -np.pi/2 + eps, np.pi/2 - eps)
-            return np.tan(th)
-    
-        tan_sum = safe_tan(beta2_metal) + safe_tan(beta3_metal)
-    
-        # Allowable stress (your previous 130 MPa with SF=2)
-        sigma_allow = 130e6 
-    
+        wu2 = self.Vel_Tri['wu2']
+        wu3 = self.Vel_Tri['wu3']
+
+        # --- allowable stress [Pa] ---
+        sigma_yield = self.params.get('sigma_yield', 450e6)
+        safety_factor = self.params.get('safety_factor', 2.0)
+        sigma_allow = sigma_yield / safety_factor
+
+        # --- centrifugal stress at the blade root [Pa] ---
+        rho_blade = self.params.get('rho_blade', 7700.0)
+        K_taper = self.params.get('K_taper', 1.0)
+        sigma_ct = K_taper * rho_blade * self.omega_rads**2 * self.r_m * h
+
+        # stress left for the gas bending [Pa]
+        sigma_bending_allow = sigma_allow - sigma_ct
+        if sigma_bending_allow <= 0:
+            raise ValueError("centrifugal stress higher than the allowable stress (rotor blade)")
+
+        # --- camber angle [deg] for the B, n interpolation ---
+        beta2 = self.Vel_Tri['beta2']   # radians
+        beta3 = self.Vel_Tri['beta3']   # radians
+        xhi_deg = abs(np.degrees(beta2 - beta3))
+
         # --- interpolate B, n once (clamped to table) ---
         B_values = np.array([951.083, 904.889, 829.035, 753.251, 665.223, 568.022, 461.654, 359.362, 273.379])
         n_values = np.array([  1.694,   1.605,   1.520,   1.436,   1.347,   1.268,   1.179,   1.094,   1.000])
         xhi_grid = np.array([40, 50, 60, 70, 80, 90, 100, 110, 120], dtype=float)
-    
+
         xhi_clamped = float(np.clip(xhi_deg, xhi_grid[0], xhi_grid[-1]))
         B = np.interp(xhi_clamped, xhi_grid, B_values)
         n = np.interp(xhi_clamped, xhi_grid, n_values)
-    
-        # --- closed-form thickness from sigma(t) = K*B*c^(n-3) / (10^n * t^n) ---
-        # K = (h/2) * mdot * vm * (tan(beta2) + tan(beta3)) / Nbl
-        K = abs((h * 0.5) * mdot * vm * tan_sum / Nbl)
-    
-        # t = ((K * B * c^(n-3)) / (10^n * sigma_allow))^(1/n)
-        t = ((K * B * (c**(n - 3.0))) / ((10.0**n) * sigma_allow))**(1.0 / n)
-    
-        # optional: sanity bounds
-        t_min = 0.1*c   # 0.3 mm
-        t_max = 0.35*c   # e.g. 5% chord
-        
+
+        # --- bending moment at the blade root [N.m] ---
+        F_u = mdot * abs(wu2 - wu3) / Nbl
+        M_bending = F_u * h / 2.0
+
+        # --- thickness giving M / z = sigma_bending_allow, with z = c^3 (10 t / c)^n / B ---
+        # t = ((M * B * c^(n-3)) / (10^n * sigma_bending_allow))^(1/n)
+        t = ((M_bending * B * (c**(n - 3.0))) / ((10.0**n) * sigma_bending_allow))**(1.0 / n)
+
+        # bounds on the thickness to chord ratio
+        t_min = 0.1*c
+        t_max = 0.35*c
         if t > t_max:
             raise ValueError("t_req is too high")
-        
+
         t = float(np.clip(t, t_min, t_max))
-    
-        # write back + compute resulting sigma for reporting
+
+        # write back + stresses obtained with the final thickness [Pa]
         stage.t_blade_R = t
-                
-        z = (10.0 * t / c)**n / B
-        stage.sigma_bmax_R = (1.0 / (z * c**3)) * (h * 0.5) * mdot * vm * tan_sum / Nbl
+        z = (c**3) * (10.0 * t / c)**n / B
+        stage.sigma_bmax_R = M_bending / z
+        stage.sigma_ct_R = sigma_ct
         return
 
 #%% Blade Row solving
@@ -612,7 +715,9 @@ class AxialTurbineMeanLineDesign(object):
         stage.update_static_AS(CP.HmassP_INPUTS, h_static_out_mean, p_static_out_mean, 2)
 
         stage.A_flow_S = self.inputs['mdot']/(stage.static_states['D'][2]*self.Vel_Tri['vm'])
-        stage.h_blade_S = stage.A_flow_S/(4*np.pi*self.r_m)
+        # T50 (2026-12-15): annulus area A = 2 pi r_m h (was 4 pi r_m: half the height,
+        # the discs carried only ~50 % of mdot)
+        stage.h_blade_S = stage.A_flow_S/(2*np.pi*self.r_m)
 
         # 2.3) Compute cord, aspect ratio, blade pitch and blade number
             
@@ -831,7 +936,9 @@ class AxialTurbineMeanLineDesign(object):
         # 2.2) Compute A_flow and h_blade based on r_m 
                 
         stage.A_flow_R = self.inputs['mdot']/(stage.static_states['D'][3]*self.Vel_Tri['vm'])
-        stage.h_blade_R = stage.A_flow_R/(4*np.pi*self.r_m)
+        # T50 (2026-12-15): annulus area A = 2 pi r_m h (was 4 pi r_m: half the height,
+        # the discs carried only ~50 % of mdot)
+        stage.h_blade_R = stage.A_flow_R/(2*np.pi*self.r_m)
         
         # 2.3) Compute cord and aspect ratio
 
@@ -845,16 +952,19 @@ class AxialTurbineMeanLineDesign(object):
         
         # 5) Loss model
         
-        camber = self.Vel_Tri['alpha3'] - self.Vel_Tri['alpha2']
+        # T15 (2026-12-15): rotor camber from the RELATIVE flow angles (was alpha3 - alpha2)
+        camber = self.Vel_Tri['beta3'] - self.Vel_Tri['beta2']
         
         R_c = 2*np.sin(abs(camber)/2)*stage.chord_R # Geometrical estimation of blade curvature radius
                 
         stage.M2_R = self.Vel_Tri['w2']/stage.static_states['A'][2]
         stage.M3_R = self.Vel_Tri['w3']/stage.static_states['A'][3]
         
-        beta_g = 0.5*(self.Vel_Tri['beta2'] + self.Vel_Tri['beta3'])*180/np.pi   # mid-passage metal angle
+        # abs(): throat o = s*sin(beta_g) > 0, as o_R in the 1D model (T7, 2026-12-15)
+        beta_g = abs(0.5*(self.Vel_Tri['beta2'] + self.Vel_Tri['beta3']))*180/np.pi   # mid-passage metal angle
         
-        stage.t_TE_R = self.params['t_TE_o']*stage.pitch_R * np.cos(self.Vel_Tri['alpha2'])/(1+self.params['t_TE_o'])  
+        # T16 (2026-12-15): rotor outlet angle beta3 (was the stator outlet angle alpha2)
+        stage.t_TE_R = self.params['t_TE_o']*stage.pitch_R * np.cos(self.Vel_Tri['beta3'])/(1+self.params['t_TE_o'])  
         
         stage.Y_vec_R = aungier_loss_model(-self.Vel_Tri['beta2'], -self.Vel_Tri['beta3'], beta_g, -self.Vel_Tri['beta2'], stage.chord_R, 
                                self.params['delta_tip'], self.params['D_lw'], self.params['e_blade'], stage.h_blade_R, stage.static_states['V'][3], 
@@ -938,16 +1048,19 @@ class AxialTurbineMeanLineDesign(object):
             stage.disc_chord_R[i] = (self.params['Re_min']*stage.static_states_disc['V'][3][i])/(stage.static_states_disc['D'][3][i]*stage.disc_Vel_Tri_R['vm'][i])    
                      
             # 3.3) Loss model            
-            camber = stage.disc_Vel_Tri_R['alpha2'][i] - stage.disc_Vel_Tri_R['alpha1'][i]
+            # T15 (2026-12-15): rotor camber from the RELATIVE flow angles of the disc
+            camber = stage.disc_Vel_Tri_R['beta2'][i] - stage.disc_Vel_Tri_R['beta1'][i]
             
             R_c = 2*np.sin(abs(camber)/2)*stage.disc_chord_R[i] # Geometrical estimation of blade curvature radius
                     
             M2_R = stage.disc_Vel_Tri_R['w1'][i]/stage.static_states_disc['A'][2][i]
             M3_R = stage.disc_Vel_Tri_R['w2'][i]/stage.static_states_disc['A'][3][i]
             
-            beta_g = 0.5*(stage.disc_Vel_Tri_R['beta1'][i] + stage.disc_Vel_Tri_R['beta2'][i])*180/np.pi   # mid-passage metal angle
+            # abs(): throat o = s*sin(beta_g) > 0, as o_R in the 1D model (T7, 2026-12-15)
+            beta_g = abs(0.5*(stage.disc_Vel_Tri_R['beta1'][i] + stage.disc_Vel_Tri_R['beta2'][i]))*180/np.pi   # mid-passage metal angle
             
-            stage.t_TE_R = self.params['t_TE_o']*stage.pitch_R * np.cos(stage.disc_Vel_Tri_R['alpha2'][i])/(1+self.params['t_TE_o'])  
+            # T16 (2026-12-15): rotor outlet relative angle of the disc (was the absolute alpha2)
+            stage.t_TE_R = self.params['t_TE_o']*stage.pitch_R * np.cos(stage.disc_Vel_Tri_R['beta2'][i])/(1+self.params['t_TE_o'])  
             
             if i == self.params['n_disc'] -1:    
                 stage.Y_vec_R_disc[i] = aungier_loss_model(-stage.disc_Vel_Tri_R['beta1'][i], -stage.disc_Vel_Tri_R['beta2'][i], beta_g, -stage.disc_Vel_Tri_R['beta1'][i], stage.disc_chord_R[i], 
@@ -1025,7 +1138,9 @@ class AxialTurbineMeanLineDesign(object):
         stage.update_static_AS(CP.HmassP_INPUTS, h_static_out_mean, p_static_out_mean, 2)
 
         stage.A_flow_S = self.inputs['mdot']/(stage.static_states['D'][2]*self.Vel_Tri['vm'])
-        stage.h_blade_S = stage.A_flow_S/(4*np.pi*self.r_m)       
+        # T50 (2026-12-15): annulus area A = 2 pi r_m h (was 4 pi r_m: half the height,
+        # the discs carried only ~50 % of mdot)
+        stage.h_blade_S = stage.A_flow_S/(2*np.pi*self.r_m)       
         
         # 2.2) Compute cord and aspect ratio
             
@@ -1232,7 +1347,9 @@ class AxialTurbineMeanLineDesign(object):
             while res > 1e-6:
 
                 if c > 100:
-                    exit()  
+                    # 2026-12-15: raise instead of exit() (SystemExit is not caught by
+                    # 'except Exception' and exit() closed Python / Spyder)
+                    raise RuntimeError("blade row fixed point not converged in 100 iterations")
                     
                 x_out = self.stator_blade_row_system(x_in)
                 
@@ -1247,7 +1364,9 @@ class AxialTurbineMeanLineDesign(object):
             
             if stage.total_states['S'][2] < stage.total_states['S'][1]:
                 print("Entropy decrease")
-                exit()
+                # 2026-12-15: raise instead of exit() (SystemExit is not caught by
+                # 'except Exception' and exit() closed Python / Spyder)
+                raise RuntimeError("entropy decrease in the blade row")
             
         else: # Rotor 
                     
@@ -1269,7 +1388,9 @@ class AxialTurbineMeanLineDesign(object):
             while res > 1e-6:
 
                 if c > 100:
-                    exit()                  
+                    # 2026-12-15: raise instead of exit() (SystemExit is not caught by
+                    # 'except Exception' and exit() closed Python / Spyder)
+                    raise RuntimeError("blade row fixed point not converged in 100 iterations")
 
                 x_out = self.rotor_blade_row_system(x_in) 
 
@@ -1284,7 +1405,9 @@ class AxialTurbineMeanLineDesign(object):
             
             if stage.total_states['S'][3] < stage.total_states['S'][2]:
                 print("Entropy decrease")
-                exit()
+                # 2026-12-15: raise instead of exit() (SystemExit is not caught by
+                # 'except Exception' and exit() closed Python / Spyder)
+                raise RuntimeError("entropy decrease in the blade row")
             
         return
             
@@ -1337,7 +1460,9 @@ class AxialTurbineMeanLineDesign(object):
         while res > 1e-6:
 
             if c > 100:
-                exit()        
+                # 2026-12-15: raise instead of exit() (SystemExit is not caught by
+                # 'except Exception' and exit() closed Python / Spyder)
+                raise RuntimeError("blade row fixed point not converged in 100 iterations")
 
             x_out = self.last_blade_row_system(x_in) 
             
@@ -1353,8 +1478,74 @@ class AxialTurbineMeanLineDesign(object):
         return
     
     def design_system(self, x):
+        """
+        Design for the particle x with a work consistent with the imposed pressures (T48 option b,
+        2026-12-15, as the 1D model). inputs['W_dot'] [W] is only the FIRST GUESS: the work per unit
+        mass Dh0 [J/kg] is iterated until the mean outlet static pressure equals p_ex within
+        params['p_match_tol'] (default 1e-3): pass 2 adds (p_out - p_ex) / rho_out (v dp), then secant
+        steps. The number of stages of pass 1 is kept. Returns the objective of the last pass.
+        """
+        tol = self.params.get('p_match_tol', 1e-3)
+        max_passes = 10
+        p_ex = self.inputs['p_ex']
+
+        # Pass 1: first guess of the work, number of stages free
+        self.Dh0_pass = self.inputs['W_dot']/self.inputs['mdot']
+        self.nStages_frozen = None
+        obj = self.design_system_one_pass(x)
+        self.n_Dh0_passes = 1
+
+        if obj < 10000:
+            self.nStages_frozen = self.nStages
+            Dh0_old = self.Dh0_pass
+            p_out_old = self.stages[-1].static_states['P'][2]
+
+            # Pass 2: add the work of the missing expansion (v dp at the outlet)
+            rho_out = self.stages[-1].static_states['D'][2]
+            self.Dh0_pass = Dh0_old + (p_out_old - p_ex)/rho_out
+            converged = abs(p_out_old - p_ex)/p_ex < tol
+
+            while not converged and self.n_Dh0_passes < max_passes:
+                if self.Dh0_pass <= 0:
+                    obj = 10000
+                    break
+                obj = self.design_system_one_pass(x)
+                self.n_Dh0_passes += 1
+                if obj >= 10000:
+                    break
+                p_out = self.stages[-1].static_states['P'][2]
+                converged = abs(p_out - p_ex)/p_ex < tol
+                if converged:
+                    break
+
+                # Secant step on p_out(Dh0)
+                slope = (p_out - p_out_old)/(self.Dh0_pass - Dh0_old)
+                if slope == 0:
+                    break
+                Dh0_old = self.Dh0_pass
+                p_out_old = p_out
+                self.Dh0_pass = self.Dh0_pass - (p_out - p_ex)/slope
+
+        self.Dh0 = self.Dh0_pass
+
+        # Allowable designs (moved here from the pass, so that each particle is recorded once)
+        if obj < 10000:
+            self.allowable_positions.append(
+                {
+                    'position' :  [self.psi, self.phi, self.R, self.M_1st, self.params['Re_min']],
+                    'Omega' : self.params['Omega'],
+                    'eta_is' : self.eta_is,
+                    'nStages' : self.nStages,
+                    'W_dot' : self.W_dot,
+                    'p0_out' : self.stages[-1].static_states['P'][2],
+                })
+
+        return obj
+
+    def design_system_one_pass(self, x):
         # try:
-            print(x)
+            """One design pass with the work per unit mass self.Dh0_pass [J/kg] (set by design_system)."""
+            # print(x)   (2026-12-15: silenced, one line per PSO iteration instead)
             
             self.reset()
             
@@ -1383,7 +1574,8 @@ class AxialTurbineMeanLineDesign(object):
             h_is_ex = self.AS.hmass()
             Dh0s = self.stages[0].total_states['H'][1] - h_is_ex
             
-            Dh0 = self.inputs['W_dot']/self.inputs['mdot']
+            # Work per unit mass of this pass, set by design_system (T48, 2026-12-15)
+            Dh0 = self.Dh0_pass
             
             self.eta_is = Dh0/Dh0s
             
@@ -1404,7 +1596,12 @@ class AxialTurbineMeanLineDesign(object):
             
             # Compute required number of stages based on assumed u
             Dh0Stage = self.psi * self.Vel_Tri['u']**2
-            self.nStages = int(round(Dh0/Dh0Stage))
+            # Number of stages: from the first pass, then kept (T48, 2026-12-15)
+            if self.nStages_frozen is None:
+                # T23 (2026-12-15): at least one stage (round() could give 0 -> division by zero)
+                self.nStages = max(1, int(round(Dh0/Dh0Stage)))
+            else:
+                self.nStages = self.nStages_frozen
             
             for i in range(self.nStages-1):
                 self.stages.append(self.stage(self.fluid, self.params['n_disc']))
@@ -1455,7 +1652,10 @@ class AxialTurbineMeanLineDesign(object):
     
             "------------- 6) Compute repeating stages ------------------------" 
     
-            h_in = self.stages[0].total_states['H'][1] - (self.Vel_Tri['vm']**2)/2
+            # T11 (2026-12-15): the first stator receives the swirl vu1 = vu3 (repeating stage), as
+            # assumed in the stator (h0in = h_in + (vu1^2 + vm^2)/2): h_in = h0 - v1^2/2 (mean-line
+            # value, also used for every disc; was h0 - vm^2/2)
+            h_in = self.stages[0].total_states['H'][1] - (self.Vel_Tri['vu1']**2 + self.Vel_Tri['vm']**2)/2
             self.stages[0].update_static_AS(CP.HmassSmass_INPUTS, h_in, s_in, 1)
     
             for i in range(self.params['n_disc']):
@@ -1463,7 +1663,7 @@ class AxialTurbineMeanLineDesign(object):
     
             try:
                 self.computeRepeatingStages()        
-            except:
+            except Exception:   # T26 (2026-12-15)
                 print("Error in stages")
                 obj = 10000
                 return obj
@@ -1488,7 +1688,7 @@ class AxialTurbineMeanLineDesign(object):
             
             try:
                 self.computeLastStage()
-            except:
+            except Exception:   # T26 (2026-12-15)
                 print("Error in last stage")
                 obj = 10000
                 return obj 
@@ -1525,32 +1725,48 @@ class AxialTurbineMeanLineDesign(object):
             self.penalty = self.penalty_1 + self.penalty_2 + self.penalty_3
     
             if self.eta_is > 0 and self.eta_is <= 1:
-                if self.penalty == 0:
-                    if self.W_dot > self.inputs['W_dot']:
-                        self.inputs['W_dot'] = self.W_dot
-                        
+                # T48 (2026-12-15): inputs['W_dot'] is no longer raised here (it is only the first
+                # guess of design_system; the work is converged per particle)
                 obj = -self.eta_is + self.penalty
-                print(f"opt 'success' : {obj}")
             else:
                 print("Bad eta_is")
                 obj = 10000
     
-            if obj < 10000:
-                self.allowable_positions.append(
-                    {
-                        'position' :  [self.psi, self.phi, self.R, self.M_1st, self.params['Re_min']],
-                        'Omega' : self.params['Omega'],
-                        'eta_is' : self.eta_is,
-                        'nStages' : self.nStages,
-                        'W_dot' : self.W_dot,
-                        'p0_out' : self.stages[-1].static_states['P'][2],
-                        # 'bending_stress_0' : self.stages[0].sigma_bmax,
-                        # 'bending_stress_n' : self.stages[-2].sigma_bmax
-                    })
+            # Allowable designs are recorded in design_system, after the last pass (2026-12-15)
     
             return obj
 
-    def design(self):
+    def report_pso_iteration(self, costs, etas, penalties):
+        """
+        Display of the PSO objective after each iteration (2026-12-15).
+        costs: objective of each particle [-]; etas, penalties: eta_is and penalty of each particle
+        (None when the design failed). Prints the best objective so far (with its eta_is and penalty),
+        the best objective of this iteration and the number of valid designs (penalty 0).
+        """
+        self.pso_iteration += 1
+        i_best = int(np.argmin(costs))
+        best_now = costs[i_best]
+        if best_now < self.pso_best_obj:
+            self.pso_best_obj = best_now
+            self.pso_best_eta = etas[i_best]
+            self.pso_best_penalty = penalties[i_best]
+
+        n_valid = 0
+        for penalty in penalties:
+            if penalty is not None and penalty < 1e-12:
+                n_valid += 1
+
+        if not self.pso_verbose:
+            return
+        if self.pso_best_eta is None:
+            best_text = f"{self.pso_best_obj:.5f} (no successful design yet)"
+        else:
+            best_text = (f"{self.pso_best_obj:.5f} (eta_is {self.pso_best_eta:.4f}, "
+                         f"penalty {self.pso_best_penalty:.3f})")
+        print(f"Iteration {self.pso_iteration:3d} | best objective {best_text} | "
+              f"best of this iteration {best_now:.5f} | valid designs {n_valid}/{len(costs)}", flush=True)
+
+    def design(self, verbose=True):
         bounds = (np.array([
             self.params['psi_bounds'][0],
             self.params['phi_bounds'][0],
@@ -1567,50 +1783,45 @@ class AxialTurbineMeanLineDesign(object):
         ]))
     
         def objective_wrapper(x):
-            # Round inputs if needed for discrete steps
-            rounded_x = np.copy(x)
-            # (Optional rounding logic goes here)
-            return np.array([self.design_system(xi) for xi in rounded_x])
-    
-        # Initialize the optimizer
+            costs, etas, penalties = [], [], []
+            for xi in x:
+                c = self.design_system(xi)
+                costs.append(c)
+                # eta_is and penalty of this particle, for the display
+                if c < 10000:
+                    etas.append(self.eta_is)
+                    penalties.append(self.penalty)
+                else:
+                    etas.append(None)
+                    penalties.append(None)
+            self.report_pso_iteration(costs, etas, penalties)
+            return np.asarray(costs, dtype=float)
+
+        # Initialize the optimizer. Stop: the best cost changes by less than ftol (relative) during
+        # ftol_iter = 5 iterations (former patience), or 20 iterations.
         optimizer = ps.single.GlobalBestPSO(
             n_particles=10,
             dimensions=5,
             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-            bounds=bounds
+            bounds=bounds,
+            ftol=1e-3,
+            ftol_iter=5,
         )
-    
+
         self.allowable_positions = []
 
-        # Custom stopping logic
-        patience = 5
-        tol = 1e-3
-        max_iter = 20
-        no_improve_counter = 0
-        best_cost = np.inf
-    
-        for i in range(max_iter):
-            # One iteration step
-            optimizer.optimize(objective_wrapper, iters=1, verbose=False)
-    
-            current_best = optimizer.swarm.best_cost
-    
-            if current_best < best_cost - tol:
-                best_cost = current_best
-                # best_penalties = [self.penalty_1, self.penalty_2, self.penalty_3]
-                self.best_pos = optimizer.swarm.best_pos
-                no_improve_counter = 0
-            else:
-                no_improve_counter += 1
+        # Display of the objective at each iteration (report_pso_iteration)
+        self.pso_verbose = verbose
+        self.pso_iteration = 0
+        self.pso_best_obj = np.inf
+        self.pso_best_eta = None
+        self.pso_best_penalty = None
 
-            print(f"---------------------------")    
-            print(f"[{i+1}] Best cost: {best_cost:.6f}")
-            print(f"---------------------------")    
-    
-            if no_improve_counter >= patience:
-                print("Stopping early due to stagnation.")
-                break
-                          
+        # One optimize() call (T49, 2026-12-15): repeated optimize(iters=1) calls reset the
+        # personal bests of the particles.
+        optimizer.optimize(objective_wrapper, iters=20, verbose=False)
+        self.best_pos = optimizer.swarm.best_pos
+
         self.design_system(self.best_pos)
         
         "------------- Print Main Results -------------------------------------------------------------" 
@@ -1626,135 +1837,138 @@ class AxialTurbineMeanLineDesign(object):
         
         return 
 
-case_study = "TCO2_ORC"
+if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when executed, not on import
+    case_study = "TCO2_ORC"
 
-if case_study == 'Cuerva':
+    if case_study == 'Cuerva':
 
-    Turb = AxialTurbineMeanLineDesign('Cyclopentane')
+        Turb = AxialTurbineMeanLineDesign('Cyclopentane')
     
-    Turb.set_inputs(
-        mdot = 46.18, # kg/s
-        W_dot = 4500*1e3, # W
-        p0_su = 1230*1e3, # Pa
-        T0_su = 273.15 + 158, # K
-        p_ex = 78300, # Pa
-        Mmax = 0.8 # [-]
-        )
+        Turb.set_inputs(
+            mdot = 46.18, # kg/s
+            W_dot = 4500*1e3, # W
+            p0_su = 1230*1e3, # Pa
+            T0_su = 273.15 + 158, # K
+            p_ex = 78300, # Pa
+            Mmax = 0.8 # [-]
+            )
     
-    Turb.set_parameters(
-        Zweifel = 0.8, # [-]
-        Re_min = 5e5, # [-]
-        AR_min = 1, # [-]
-        r_hub_tip_max = 0.95, # [-]
-        r_hub_tip_min = 0.6, # [-]
-        r_m_bounds = [0.4,0.5], # [m]
-        psi_bounds = [0.9,1.4], # [-]
-        phi_bounds = [0.4,0.6], # [-] 
-        R_bounds = [0.49,0.51], # [-]
-        n_disc = 10, # [-]
-        damping = 0.5 # [-] 
-        )
+        Turb.set_parameters(
+            Zweifel = 0.8, # [-]
+            Re_min = 5e5, # [-]
+            AR_min = 1, # [-]
+            r_hub_tip_max = 0.95, # [-]
+            r_hub_tip_min = 0.6, # [-]
+            r_m_bounds = [0.4,0.5], # [m]
+            psi_bounds = [0.9,1.4], # [-]
+            phi_bounds = [0.4,0.6], # [-] 
+            R_bounds = [0.49,0.51], # [-]
+            n_disc = 10, # [-]
+            damping = 0.5 # [-] 
+            )
 
-elif case_study == 'Zorlu':
+    elif case_study == 'Zorlu':
     
-    Turb = AxialTurbineMeanLineDesign('Cyclopentane')
+        Turb = AxialTurbineMeanLineDesign('Cyclopentane')
 
-    Turb.set_inputs(
-        mdot = 34.51, # kg/s
-        W_dot = 2506000, # W
-        p0_su = 767800, # Pa
-        T0_su = 273.15 + 131, # K
-        p_ex = 82000, # Pa
-        Mmax = 0.8 # [-]
-        )
+        Turb.set_inputs(
+            mdot = 34.51, # kg/s
+            W_dot = 2506000, # W
+            p0_su = 767800, # Pa
+            T0_su = 273.15 + 131, # K
+            p_ex = 82000, # Pa
+            Mmax = 0.8 # [-]
+            )
     
-    Turb.set_parameters(
-        Zweifel = 0.8, # [-]
-        Re_min = 1e6, # [-] # 5e5, # [-]
-        AR_min = 1, # [-]
-        r_hub_tip_max = 0.95, # [-]
-        r_hub_tip_min = 0.6, # [-]
-        r_m_bounds = [0.16,0.4], # [m]
-        psi_bounds = [0.8,1.4], # [-]
-        phi_bounds = [0.5,0.7], # [-] 
-        R_bounds = [0.49,0.51], # [-]
-        n_disc = 10, # [-]
-        damping = 0.5 # [-]
-        )
+        Turb.set_parameters(
+            Zweifel = 0.8, # [-]
+            Re_min = 1e6, # [-] # 5e5, # [-]
+            AR_min = 1, # [-]
+            r_hub_tip_max = 0.95, # [-]
+            r_hub_tip_min = 0.6, # [-]
+            r_m_bounds = [0.16,0.4], # [m]
+            psi_bounds = [0.8,1.4], # [-]
+            phi_bounds = [0.5,0.7], # [-] 
+            R_bounds = [0.49,0.51], # [-]
+            n_disc = 10, # [-]
+            damping = 0.5 # [-]
+            )
     
-elif case_study == 'TCO2_ORC':
+    elif case_study == 'TCO2_ORC':
 
-    Turb = AxialTurbineMeanLineDesign('CO2')
+        Turb = AxialTurbineMeanLineDesign('CO2')
 
-    Turb.set_inputs(
-        mdot = 5*100, # kg/s
-        W_dot = 5*4.69*1e6, # W
-        p0_su = 140*1e5, # Pa
-        T0_su = 273.15 + 121, # K
-        p_ex = 39.8*1e5, # Pa
-        )
+        Turb.set_inputs(
+            mdot = 5*100, # kg/s
+            W_dot = 5*4.69*1e6, # W
+            p0_su = 140*1e5, # Pa
+            T0_su = 273.15 + 121, # K
+            p_ex = 39.8*1e5, # Pa
+            )
     
-    Turb.set_parameters(
-        Omega = 3000, # [RPM]
-        Zweifel = 0.8, # [-]
-        AR_min = 0.8, # [-]
-        r_hub_tip_max = 0.95, # [-]
-        r_hub_tip_min = 0.6, # [-]
-        Re_bounds = [3*1e6,9*1e6], # [-]
-        psi_bounds = [1.5,2.5], # [-]
-        phi_bounds = [0.4,0.6], # [-] 
-        R_bounds = [0.45,0.55], # [-]
-        M_1_st_bounds = [0.3, 0.5], # [-]
-        damping = 0.2, # [-]
-        delta_tip = 0.4*1e-3, # [m] : tip clearance
-        N_lw = 0, # [-] : Number of lashing wires
-        D_lw = 0, # [m] : Diameter of lashing wires
-        e_blade = 0.002*1e-3, # [m] : blade roughness
-        n_disc = 5, # [-]
-        t_TE_o = 0.05, # [-] : trailing edge to throat opening ratio
-        )
+        Turb.set_parameters(
+            Omega = 3000, # [RPM]
+            Zweifel = 0.8, # [-]
+            AR_min = 0.8, # [-]
+            r_hub_tip_max = 0.95, # [-]
+            r_hub_tip_min = 0.6, # [-]
+            # 2026-12-15 'o': was [3e6, 9e6]; after T50 + T19 + T54 the chords set by Re were too short
+            # for the gas-bending check (0 valid design in 40 random ones; 13 with [9e6, 3e7])
+            Re_bounds = [9*1e6,3*1e7], # [-]
+            psi_bounds = [1.5,2.5], # [-]
+            phi_bounds = [0.4,0.6], # [-] 
+            R_bounds = [0.45,0.55], # [-]
+            M_1_st_bounds = [0.3, 0.5], # [-]
+            damping = 0.2, # [-]
+            delta_tip = 0.4*1e-3, # [m] : tip clearance
+            N_lw = 0, # [-] : Number of lashing wires
+            D_lw = 0, # [m] : Diameter of lashing wires
+            e_blade = 0.002*1e-3, # [m] : blade roughness
+            n_disc = 5, # [-]
+            t_TE_o = 0.05, # [-] : trailing edge to throat opening ratio
+            )
 
-elif case_study == 'Salah_Case':
+    elif case_study == 'Salah_Case':
 
-    Turb = AxialTurbineMeanLineDesign('CO2')
+        Turb = AxialTurbineMeanLineDesign('CO2')
 
-    Turb.set_inputs(
-        mdot = 655.18, # kg/s
-        W_dot = 100*1e6, # W
-        p0_su = 250*1e5, # Pa
-        T0_su = 923, # K
-        p_ex = 100*1e5, # Pa
-        )
+        Turb.set_inputs(
+            mdot = 655.18, # kg/s
+            W_dot = 100*1e6, # W
+            p0_su = 250*1e5, # Pa
+            T0_su = 923, # K
+            p_ex = 100*1e5, # Pa
+            )
     
-    Turb.set_parameters(
-        Omega = 3000, # [RPM]
-        Zweifel = 0.8, # [-]
-        AR_min = 0.8, # [-]
-        r_hub_tip_max = 0.95, # [-]
-        r_hub_tip_min = 0.6, # [-]
-        Re_bounds = [3*1e6,9*1e6], # [-]
-        psi_bounds = [1.5,2.5], # [-]
-        phi_bounds = [0.4,0.6], # [-] 
-        R_bounds = [0.45,0.55], # [-]
-        M_1_st_bounds = [0.3, 0.5], # [-]
-        damping = 0.2, # [-]
-        delta_tip = 0.4*1e-3, # [m] : tip clearance
-        N_lw = 0, # [-] : Number of lashing wires
-        D_lw = 0, # [m] : Diameter of lashing wires
-        e_blade = 0.002*1e-3, # [m] : blade roughness
-        n_disc = 5, # [-]
-        t_TE_o = 0.05, # [-] : trailing edge to throat opening ratio
-        )
+        Turb.set_parameters(
+            Omega = 3000, # [RPM]
+            Zweifel = 0.8, # [-]
+            AR_min = 0.8, # [-]
+            r_hub_tip_max = 0.95, # [-]
+            r_hub_tip_min = 0.6, # [-]
+            Re_bounds = [3*1e6,9*1e6], # [-]
+            psi_bounds = [1.5,2.5], # [-]
+            phi_bounds = [0.4,0.6], # [-] 
+            R_bounds = [0.45,0.55], # [-]
+            M_1_st_bounds = [0.3, 0.5], # [-]
+            damping = 0.2, # [-]
+            delta_tip = 0.4*1e-3, # [m] : tip clearance
+            N_lw = 0, # [-] : Number of lashing wires
+            D_lw = 0, # [m] : Diameter of lashing wires
+            e_blade = 0.002*1e-3, # [m] : blade roughness
+            n_disc = 5, # [-]
+            t_TE_o = 0.05, # [-] : trailing edge to throat opening ratio
+            )
 
-Turb.design()
+    Turb.design()
 
-try:
-    Turb.plot_geometry()
-    Turb.plot_n_blade()
-    Turb.plot_radius_verif()
-    Turb.plot_Mollier()
-except:
-    print("Problem in the optimal design")
+    try:
+        Turb.plot_geometry()
+        Turb.plot_n_blade()
+        Turb.plot_radius_verif()
+        Turb.plot_Mollier()
+    except Exception:
+        print("Problem in the optimal design")
     
 def scatter_r_m_Omega(Turb):
     
@@ -1856,8 +2070,9 @@ def scatter_psi_phi(Turb):
 
     return
 
-scatter_r_m_psi(Turb)
+if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when executed, not on import
+    scatter_r_m_psi(Turb)
 
-scatter_r_m_phi(Turb)
+    scatter_r_m_phi(Turb)
 
-scatter_psi_phi(Turb)
+    scatter_psi_phi(Turb)

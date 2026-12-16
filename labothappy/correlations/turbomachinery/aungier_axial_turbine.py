@@ -23,6 +23,8 @@ def profile_losses(alpha1_pr, alpha2_pr, beta_g, beta1, c, e, mu2, M1_pr, M2_pr,
     """
     alpha_1_pr : inlet flow angle with respect to tangent in the rotating coordinate system [°] 
     alpha_2_pr : outlet flow angle with respect to tangent in the rotating coordinate system [°] 
+    beta_g     : gauging (throat) angle [deg], ALWAYS in degrees (not converted by rad_flag,
+                 no '90 - angle'): the throat opening is o = s*sin(beta_g) (T7, 2026-12-15)
     beta_1     : inlet blade angle with respect to tangent [°] 
     c          : blade cord [m]
     e          : blade roughness [m]
@@ -39,7 +41,7 @@ def profile_losses(alpha1_pr, alpha2_pr, beta_g, beta1, c, e, mu2, M1_pr, M2_pr,
     xi = (90-beta1)/(90-alpha2_pr) # (beta1)/(alpha2_pr)
         
     if abs(xi) > 1.3:
-        raise ValueError("abs(xhi) value above 1.2")
+        raise ValueError("abs(xhi) value above 1.3")   # T38 (2026-12-15): was "1.2"
 
     "1 Experience factor (Kacker-Okapuu)"
     Kmod = 0.67 # For modern optimized design (2006) - =1 for old designs
@@ -116,7 +118,12 @@ def profile_losses(alpha1_pr, alpha2_pr, beta_g, beta1, c, e, mu2, M1_pr, M2_pr,
     else:
         Re_r = 100*c/e
 
-    coef_r = (np.log10(5*1e5)/np.log10(Re_r))**2.58
+    # T38 (2026-12-15): log10 only for a rough blade (e > 0); with e = 0, Re_r = -1 and coef_r
+    # is not used (log10(-1) gave NaN and a RuntimeWarning)
+    if Re_r > 0:
+        coef_r = (np.log10(5*1e5)/np.log10(Re_r))**2.58
+    else:
+        coef_r = np.nan
 
     if Re_c < 1e5: # laminar regime
         Kre = np.sqrt(1e5/Re_c)
@@ -261,7 +268,12 @@ def secondary_losses(alpha1_pr, alpha2_pr, beta1, b_z, c, e, h, mu2, M1_pr, M2_p
     else:
         Re_r = 100*c/e
 
-    coef_r = (np.log10(5*1e5)/np.log10(Re_r))**2.58
+    # T38 (2026-12-15): log10 only for a rough blade (e > 0); with e = 0, Re_r = -1 and coef_r
+    # is not used (log10(-1) gave NaN and a RuntimeWarning)
+    if Re_r > 0:
+        coef_r = (np.log10(5*1e5)/np.log10(Re_r))**2.58
+    else:
+        coef_r = np.nan
 
     if Re_c < 1e5: # laminar regime
         Kre = np.sqrt(1e5/Re_c)
@@ -309,6 +321,8 @@ def aungier_loss_model(alpha1_pr, alpha2_pr, beta_g, beta1, c, delta, D_lw, e, h
     alpha_1_pr : inlet flow angle with respect to tangent in the rotating coordinate system [rad] = beta_1 ? 
     alpha_2_pr : outlet flow angle with respect to tangent in the rotating coordinate system [rad] = beta_2 ? 
     beta_1     : inlet blade angle with respect to tangent [rad] = khi 2 ? 
+    beta_g     : gauging (throat) angle [deg], ALWAYS in degrees (not converted by rad_flag,
+                 no '90 - angle'): the throat opening is o = s*sin(beta_g) (T7, 2026-12-15)
     c          : blade cord [m]
     delta      : blade tip clearance [m]
     delta_seal : seal clearance [m]
@@ -390,7 +404,8 @@ def aungier_loss_model(alpha1_pr, alpha2_pr, beta_g, beta1, c, delta, D_lw, e, h
     #     print(f"---------------------")
     
     "1.4 Trailing Edge Losses"
-    DPt = 1/2 * rho2 * w2**2 * (s*np.sin(beta_g)/(s*np.sin(beta_g)-t_TE)-1)**2
+    # beta_g in degrees, as in the profile loss (T7, 2026-12-15: was np.sin, i.e. radians)
+    DPt = 1/2 * rho2 * w2**2 * (s*sind(beta_g)/(s*sind(beta_g)-t_TE)-1)**2
     
     Yte = 2*DPt/(rho2*w2**2)    
     
@@ -523,7 +538,7 @@ if __name__ == "__main__":
         e = 0.002*1e-3 # m : roughness
         delta_tip_rot = 0*1e-3 # m : rotor tip clearance 
             
-        beta_g = 0.5*(alpha1 + alpha2)   # mid-passage metal angle
+        beta_g = 0.5*(alpha1 + alpha2)*180/np.pi   # mid-passage metal angle [deg] (T7)
         beta_gr = 0.5*(beta2 + beta3)   # mid-passage metal angle
         
         # results_stator
@@ -623,7 +638,7 @@ if __name__ == "__main__":
         
         "Assumptions"
         
-        R_c = cs/(2*abs(np.sin((alpha1 - alpha2))))
+        R_c = cs/(2*abs(sind(alpha1 - alpha2)))   # T46 (2026-12-15): angles in degrees here
         
         o_s = ss*sind(alpha2)
         o_r = ss*sind(beta3)
@@ -754,14 +769,15 @@ if __name__ == "__main__":
         
         ZW = 0.8
                 
-        solidityStator = 2*cosd(alpha2)/cosd(alpha1) * sind(alpha2-alpha1)/ZW
+        # T46 (2026-12-15): angles of this case are in radians -> np.cos / np.sin (were cosd / sind)
+        solidityStator = 2*np.cos(alpha2)/np.cos(alpha1) * np.sin(alpha2-alpha1)/ZW
         
         ss = (cs/solidityStator)/2
         
         hs = 0.019044317415287667
         hr = 0.017786116071656515
         
-        solidityRotor = 2*cosd(beta3)/cosd(beta2) * sind(beta3-beta2)/ZW
+        solidityRotor = 2*np.cos(beta3)/np.cos(beta2) * np.sin(beta3-beta2)/ZW
         sr = (cr/solidityRotor)/2
         
         tip_cl = 0.4*1e-3
@@ -770,8 +786,8 @@ if __name__ == "__main__":
         
         R_c = cs/(2*abs(np.sin((alpha1 - alpha2))))
         
-        o_s = ss*sind(alpha2)
-        o_r = ss*sind(beta3)
+        o_s = ss*np.sin(alpha2)
+        o_r = ss*np.sin(beta3)
         
         t_TE_s = 0.0005
         t_TE_r = 0.0005
@@ -782,7 +798,7 @@ if __name__ == "__main__":
         beta_g = alpha2 #0.5*(alpha1 + alpha2)   
         beta_gr = beta3 # 0.5*(beta2 + beta3)   
                 
-        YdictS = aungier_loss_model(alpha1, alpha2, beta_g, khi1, cs, 0, 0, e, hs, mu_out_stat, M1, M2, 0, R_c, rho_out_stat, ss, t_max, t_TE_s, vm, v2, 1)
+        YdictS = aungier_loss_model(alpha1, alpha2, beta_g*180/np.pi, khi1, cs, 0, 0, e, hs, mu_out_stat, M1, M2, 0, R_c, rho_out_stat, ss, t_max, t_TE_s, vm, v2, 1)
     
-        YdictR = aungier_loss_model(-beta2, -beta3, beta_gr, -beta2, cr, tip_cl, 0, e, hr, mu_out_rot, M2r, M3, 0, R_c, rho_out_rot, sr, t_maxr, t_TE_r, vm, w3, 1)
+        YdictR = aungier_loss_model(-beta2, -beta3, abs(beta_gr)*180/np.pi, -beta2, cr, tip_cl, 0, e, hr, mu_out_rot, M2r, M3, 0, R_c, rho_out_rot, sr, t_maxr, t_TE_r, vm, w3, 1)
         

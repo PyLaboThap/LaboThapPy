@@ -12,70 +12,44 @@ from component.base_component import BaseComponent
 import CoolProp.CoolProp as CP
 import numpy as np
 import math
+import warnings
 
 class TankIsothermal(BaseComponent):
     """
-    Component: Heat Exchanger with constant pinch point.
+    Component: storage tank, one time step DT (fully mixed tank: one temperature).
+    (Docstring rewritten 2026-12-10: it described a constant-pinch heat exchanger.)
 
     **Description**:
     
-        Simulates a Heat Exchanger with a constant pinch point.
-        The Pinch Point is understood as being the location on the heat exchanger length where
-        the temperature difference between the hot and the cold fluid is minimal.
+        Charge: a mass flow m_dot at (T_su, P_su) enters the tank during DT and mixes with the
+        stored fluid. Discharge: a mass flow m_dot at (T_ex, P_ex) leaves the tank during DT.
+        The filling rate FR, the stored state (sto_fluid) and the state of charge SOC are updated.
 
     **Assumptions**:
 
-        - Steady-state operation
-        - No pressure drops considered
-        - No loss to the ambient considered.
+        - Fully mixed stored fluid; no pressure drop.
+        - HeatLoss is a required parameter but is NOT used by the model (no loss to the ambient).
 
     **Connectors**:
 
-        su_H (MassConnector): Mass connector for the hot suction side.
-        su_C (MassConnector): Mass connector for the cold suction side.
-
-        ex_H (MassConnector): Mass connector for the hot exhaust side.
-        ex_C (MassConnector): Mass connector for the cold exhaust side.
-
-        Q_dot (HeatConnector): Heat connector for the heat transfer between the fluids
+        su (MassConnector): inlet (charge).
+        ex (MassConnector): outlet (discharge).
+        sto_fluid (MassConnector): stored fluid.
+        Q_dot (HeatConnector): enthalpy flow of the entering (charge) or leaving (discharge) fluid
+            m_dot*h [W] (absolute enthalpy: depends on the CoolProp reference state).
 
     **Parameters**:
 
-        Pinch: Pinch point temperature difference [K] or [°C]
-        
-        Delta_T_sh_sc: Superheating or subcooling, depending if the HEX is an evaporator (superheating) or a condenser (subcooling)
-            
-        type_HX: HX type, i.e. evaporator or condenser
+        Vol: tank volume [m3]. HeatLoss: not used. DT: time step [s].
 
     **Inputs**:
         
-        su_C_fluid: Cold suction side fluid. [-]
+        Charge: fluid, T_su [K], P_su [Pa], m_dot [kg/s].
+        Discharge: fluid, T_ex [K], P_ex [Pa], m_dot [kg/s] (m_dot: mass flow rate LEAVING the tank).
 
-        su_C_h: Cold suction side enthalpy. [J/kg]
+    **Initial conditions** (set_initial_conditions): T_init [K], P_init [Pa], FR_init [-].
 
-        su_C_p: Cold suction side pressure. [Pa]
-
-        su_C_m_dot: Cold suction side mass flow rate. [kg/s]
-
-        su_H_fluid: Hot suction side fluid. [-]
-
-        su_H_h: Hot suction side enthalpy. [J/kg]
-
-        su_H_p: Hot suction side pressure. [Pa]
-
-        su_H_m_dot: Hot suction side mass flow rate. [kg/s]
-
-    **Outputs**:
-
-        ex_C_h: Cold exhaust side enthalpy. [J/kg]
-
-        ex_C_p: Cold exhaust side pressure. [Pa]
-
-        ex_H_h: Hot exhaust side enthalpy. [J/kg]
-
-        ex_H_p: Hot exhaust side pressure. [Pa]
-
-        Q_dot: Heat Exchanger's heat duty. [W]
+    **Fluids**: CoolProp HEOS names, or incompressible fluids 'INCOMP::Name'.
     """
 
     def __init__(self, fluid):
@@ -85,7 +59,12 @@ class TankIsothermal(BaseComponent):
         self.sto_fluid = MassConnector()
         self.Q_dot = HeatConnector()
 
-        self.AS = CP.AbstractState('HEOS', fluid)
+        # CoolProp state. Incompressible fluid ('INCOMP::Name'): INCOMP backend with the short
+        # name 'Name'; otherwise HEOS. The connectors keep the name as given.
+        if fluid.startswith('INCOMP::'):
+            self.AS = CP.AbstractState('INCOMP', fluid.split('::')[-1])
+        else:
+            self.AS = CP.AbstractState('HEOS', fluid)
 
         self.su.set_fluid(fluid)
         self.ex.set_fluid(fluid)
@@ -159,33 +138,63 @@ class TankIsothermal(BaseComponent):
             h_init = self.AS.hmass()
             rho_init = self.AS.rhomass()
             h_end = (vol_init*rho_init*h_init + h_in*self.su.m_dot*self.params['DT'])/(vol_init*rho_init + self.su.m_dot*self.params['DT'])
+            # New stored state (p, h_end). The connector is reset first: setting h on its (T, p)
+            # state gave the unsupported pair (T, h) for a moment (connector warning)
+            p_sto = self.sto_fluid.p
+            self.sto_fluid.reset()
+            self.sto_fluid.set_p(p_sto)
             self.sto_fluid.set_h(h_end)
-            self.sto_fluid.set_p(self.sto_fluid.p)
             self.Q_dot.set_Q_dot(h_in*self.su.m_dot)
         
         elif self.mode == 'Discharge':
+            # Mass flow rate leaving the tank: the input 'm_dot' (stored on the su connector by
+            # set_inputs). Before 2026-12-10 the model read self.ex.m_dot, never set (crash).
+            m_dot_out = self.su.m_dot
+            self.ex.set_m_dot(m_dot_out)
             
             self.AS.update(CP.PT_INPUTS, self.ex.p, self.ex.T)
             
             rho_out = self.AS.rhomass()
-            Vdot_out = self.ex.m_dot*rho_out
+            # Volume flow rate leaving [m3/s] (before 2026-12-10: m_dot*rho instead of m_dot/rho)
+            Vdot_out = m_dot_out/rho_out
             vol_init = self.FR*self.params['Vol']
             vol_end = vol_init - Vdot_out*self.params['DT']
-            self.FR = min(0, vol_end/self.params['Vol'])
+            if vol_end < 0:
+                warnings.warn(f"TankIsothermal: the tank is emptied during DT = {self.params['DT']} s "
+                              f"(volume to discharge {Vdot_out*self.params['DT']:.4f} m3 > stored "
+                              f"{vol_init:.4f} m3): FR set to 0.")
+            # Filling rate cannot be negative (before 2026-12-10: min(0, ...), always <= 0)
+            self.FR = max(0, vol_end/self.params['Vol'])
             
             h_out = self.AS.hmass()
             self.AS.update(CP.PT_INPUTS, self.sto_fluid.p, self.sto_fluid.T)
             h_init = self.AS.hmass()
             rho_init = self.AS.rhomass()
-            h_end = (vol_init*rho_init*h_init - h_out*self.ex.mdot*self.params['DT'])/(vol_init*rho_init - self.ex.mdot*self.params['DT'])
+            # (self.ex.mdot -> m_dot_out: the connector attribute is m_dot)
+            M_init = vol_init*rho_init               # stored mass at the start of DT [kg]
+            M_out = m_dot_out*self.params['DT']      # mass leaving during DT [kg]
+            if M_out < M_init:
+                h_end = (M_init*h_init - M_out*h_out)/(M_init - M_out)
+            else:
+                h_end = h_init      # tank emptied (warning above): the last stored state is kept
+            # New stored state (p, h_end). The connector is reset first: setting h on its (T, p)
+            # state gave the unsupported pair (T, h) for a moment (connector warning)
+            p_sto = self.sto_fluid.p
+            self.sto_fluid.reset()
+            self.sto_fluid.set_p(p_sto)
             self.sto_fluid.set_h(h_end)
-            self.sto_fluid.set_p(self.sto_fluid.p)
-            self.Q_dot.set_Q_dot(h_out*self.ex.mdot)
+            self.Q_dot.set_Q_dot(h_out*m_dot_out)
             
         else:
             raise ValueError("Mode is not 'Charge' nor 'Discharge'")
             
-        T_max = max(self.su.T, self.sto_fluid.T)
+        # Highest temperature of the time step: inlet (charge) or outlet (discharge) temperature and
+        # stored temperature (before 2026-12-10: su.T in both modes, None in discharge -> crash)
+        if self.mode == 'Charge':
+            T_flow = self.su.T
+        else:
+            T_flow = self.ex.T
+        T_max = max(T_flow, self.sto_fluid.T)
         self.AS.update(CP.PT_INPUTS, self.sto_fluid.p, T_max)
         h_max = self.AS.hmass()
         rho_T_max = self.AS.rhomass()
@@ -247,49 +256,52 @@ class TankIsothermal(BaseComponent):
         print(f"  - Q_dot: {self.Q_dot.Q_dot}")
         print("======================")
 
-test = 'Discharge'
+# Test cases: run only when this file is executed (before 2026-12-10 they ran at import,
+# so the module could not be imported)
+if __name__ == "__main__":
+    test = 'Discharge'
 
-if test == 'Charge':        
-    tank = TankIsothermal('Water')
+    if test == 'Charge':        
+        tank = TankIsothermal('Water')
     
-    tank.set_inputs(
-        fluid = 'Water',
-        T_su = 95 + 273.15,
-        P_su = 10*1e5,
-        m_dot = 1
-        )
+        tank.set_inputs(
+            fluid = 'Water',
+            T_su = 95 + 273.15,
+            P_su = 10*1e5,
+            m_dot = 1
+            )
     
-    tank.set_parameters(
-        Vol = 3,
-        DT = 60,
-        HeatLoss = 0
-        )
+        tank.set_parameters(
+            Vol = 3,
+            DT = 60,
+            HeatLoss = 0
+            )
     
-    tank.set_mode("Discharge")
+        tank.set_mode("Charge")
     
-    tank.set_initial_conditions(95 + 273.15, 10*1e5, 0.5)
+        tank.set_initial_conditions(95 + 273.15, 10*1e5, 0.5)
     
-    tank.solve()
+        tank.solve()
 
-elif test == 'Discharge':
-    tank = TankIsothermal('Water')
+    elif test == 'Discharge':
+        tank = TankIsothermal('Water')
     
-    tank.set_inputs(
-        fluid = 'Water',
-        T_ex = 95 + 273.15,
-        P_ex = 10*1e5,
-        m_dot = 1
-        )
+        tank.set_inputs(
+            fluid = 'Water',
+            T_ex = 95 + 273.15,
+            P_ex = 10*1e5,
+            m_dot = 1
+            )
     
-    tank.set_parameters(
-        Vol = 3,
-        DT = 60,
-        HeatLoss = 0
-        )
+        tank.set_parameters(
+            Vol = 3,
+            DT = 60,
+            HeatLoss = 0
+            )
     
-    tank.set_mode("Discharge")
+        tank.set_mode("Discharge")
     
-    tank.set_initial_conditions(95 + 273.15, 10*1e5, 0.5)
+        tank.set_initial_conditions(95 + 273.15, 10*1e5, 0.5)
     
-    tank.solve()
+        tank.solve()
 

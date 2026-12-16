@@ -116,11 +116,16 @@ class StraightPipe(BaseComponent):
         # ====================================================================
         # Get fluid properties at inlet
         # ====================================================================
-        self.AS = CP.AbstractState('HEOS', self.su.fluid)
+        # CoolProp state: same backend as the inlet connector. Incompressible fluid
+        # ('INCOMP::Name'): INCOMP backend with the short name 'Name'; otherwise HEOS.
+        if self.su.AS.backend_name() == 'IncompressibleBackend':
+            self.AS = CP.AbstractState('INCOMP', self.su.fluid.split('::')[-1])
+        else:
+            self.AS = CP.AbstractState('HEOS', self.su.fluid)
         self.AS.update(CP.HmassP_INPUTS, self.su.h, self.su.p)
 
         # Check if two-phase
-        x = self.AS.Q()  # Returns quality if two-phase, else -1
+        x = self.AS.Q()  # Returns quality if two-phase, else -1 (-inf for an incompressible fluid)
 
         if x > EPS and x < 1.0 - EPS:
             # ================================================================

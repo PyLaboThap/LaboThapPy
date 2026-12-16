@@ -78,6 +78,10 @@ _PIPE_SP_HTC = {
 
 
 def _is_supercritical(AS, cond):
+    # Incompressible fluid (CoolProp INCOMP backend, 'INCOMP::Name'): no critical point (p_critical()
+    # raises ValueError), never supercritical (added 2026-12-10)
+    if AS is not None and AS.backend_name() == 'IncompressibleBackend':
+        return False
     p = cond.get('p')
     return p is not None and p > AS.p_critical()
 

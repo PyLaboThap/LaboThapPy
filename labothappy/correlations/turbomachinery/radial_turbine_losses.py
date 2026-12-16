@@ -6,6 +6,7 @@ Created on Mon Aug 25 09:04:20 2025
 """
 
 import numpy as np
+import warnings
 
 def nozzle_losses(v3, Re_3, alpha3, S3, c, b3):
     """
@@ -66,7 +67,8 @@ def rotor_passage_losses(beta4, beta5, L_z, r4, r5h, r5s, r5, b4, b5, n_blade_R,
     L_h = (np.pi/4)*((L_z-b4/2) + (r4 - r5s - b5/2))
     
     # Mean hydraulic diameter 
-    Dh4 = 4*np.pi*r4**b4/(2*np.pi*r4 + n_blade_R*b4)
+    # Inlet: flow area 2 pi r4 b4, wetted perimeter 2 pi r4 + Z b4 (T6, 2026-12-15: was r4**b4)
+    Dh4 = 4*np.pi*r4*b4/(2*np.pi*r4 + n_blade_R*b4)
     Dh5 = 2*np.pi*(r5s**2 - r5h**2)/(np.pi*(r5s-r5h) + n_blade_R*b5)
     
     Dhmean = (Dh4+Dh5)/2
@@ -113,6 +115,9 @@ def rotor_clearance_losses(cl_a, cl_r, L_z, r4, r5h, r5s, r5, b4, b5, n_blade_R,
     Dh_cl = (n_blade_R*u4**3/(8*np.pi))*(K_a*cl_a*C_a + K_r*cl_r*C_r + K_ar*np.sqrt(cl_a*cl_r*C_a*C_r))
     
     if np.isnan(Dh_cl):
+        # T39 (2026-12-15): negative square-root argument; the loss is set to 0 as before, but
+        # no longer silently
+        warnings.warn("rotor_clearance_losses: NaN (negative sqrt argument), clearance loss set to 0")
         return 0
     
     return Dh_cl

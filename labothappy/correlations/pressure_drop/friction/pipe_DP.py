@@ -58,6 +58,10 @@ def select_pipe_DP(AS, geom, cond):
         -> Cheng_CO2 (same window as the Cheng HTC)
       - otherwise Churchill (laminar to turbulent, roughness).
     Swamee_Jain, Haaland (turbulent), Konakov, Petukhov (turbulent, smooth) are explicit choices only."""
+    # Incompressible fluid (CoolProp INCOMP backend, 'INCOMP::Name'): no fluid_names() and no critical
+    # point in CoolProp, never supercritical CO2 -> Churchill (added 2026-12-10)
+    if AS is not None and AS.backend_name() == 'IncompressibleBackend':
+        return 'Churchill'
     p = cond.get('p')
     if p is not None and 'h' in cond and AS.fluid_names()[0] in ('CarbonDioxide', 'CO2') and p > AS.p_critical():
         D = geom['Dh'] if 'Dh' in geom else geom['D_t_o'] - 2 * geom['t_t']

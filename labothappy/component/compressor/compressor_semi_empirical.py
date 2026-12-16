@@ -233,6 +233,8 @@ class CompressorSE(BaseComponent):
             self.update_connectors() # Update the connectors with the calculated values
             self.charge = ((self.su.D+self.ex.D)/2)*self.params["V"]
             self.solved = True
+        else:
+            self.solved = False # G44 (2026-12-13): no initial guess converged (residual norm >= 1e-4)
 
 
     def system(self, x):

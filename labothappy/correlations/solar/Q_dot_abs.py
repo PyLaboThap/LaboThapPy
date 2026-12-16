@@ -11,7 +11,7 @@ Rémi Dickes, Vincent Lemort and Sylvain Quoilin
 
 """
 
-import heat_losses
+from labothappy.correlations.solar import heat_losses   # G50 (2026-12-13): was `import heat_losses`
 import numpy as np
 
 

@@ -1168,8 +1168,15 @@ class HexThermosyphon(BaseComponent):
             return    
       
         self.AS_H  = CP.AbstractState('BICUBIC&HEOS', self.su_H.fluid)
-        self.AS_C  = CP.AbstractState('BICUBIC&HEOS', self.su_C.fluid)
-        self.AS_C_sigma  = CP.AbstractState('HEOS', self.su_C.fluid)
+        # Working fluid (C side): same backend as its inlet connector. Incompressible fluid
+        # ('INCOMP::Name', e.g. a thermal oil): INCOMP backend with the short name 'Name'
+        # (always single phase); otherwise BICUBIC&HEOS, and HEOS for the surface tension.
+        if self.su_C.AS.backend_name() == 'IncompressibleBackend':
+            self.AS_C  = CP.AbstractState('INCOMP', self.su_C.fluid.split('::')[-1])
+            self.AS_C_sigma  = CP.AbstractState('INCOMP', self.su_C.fluid.split('::')[-1])
+        else:
+            self.AS_C  = CP.AbstractState('BICUBIC&HEOS', self.su_C.fluid)
+            self.AS_C_sigma  = CP.AbstractState('HEOS', self.su_C.fluid)
         self.AS_HP = CP.AbstractState('BICUBIC&HEOS', self.params['HP_fluid']) 
         self.AS_HP_sigma = CP.AbstractState('HEOS', self.params['HP_fluid']) 
         

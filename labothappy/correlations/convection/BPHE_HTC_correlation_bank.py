@@ -145,9 +145,10 @@ def BPHE_water_plate_SP_HTC(AS, geom, cond):
     ---------
     Longo, G.A., Gasparella, A. (2007). Refrigerant R134a vaporisation heat transfer and
     pressure drop inside a small brazed plate heat exchanger. International Journal of
-    Refrigeration 30, 821-830 (water-side calibration).
-    TODO: equation, Re range and test geometry not checked in the paper (not in LOGS/papers);
-    equation taken from the former labothappy water_plate_HTC.
+    Refrigeration 30, 821-830, doi:10.1016/j.ijrefrig.2006.11.011 (water-side calibration).
+    Eq. (13): h_w = 0.277 (k_w / d_h) Re_w^0.766 Pr_w^0.333, from a modified Wilson plot on
+    water-to-water tests (checked in the paper, 2026-12-11). Paper nomenclature: d_h = 2b
+    (b = channel gap), Re = G d_h / mu.
 
     Parameters
     ----------
@@ -178,7 +179,8 @@ def BPHE_water_plate_SP_HTC(AS, geom, cond):
 
     Validity
     --------
-    TODO: validity range (Re, Pr, geometry) to be read in the paper.
+    Re / Pr range of the calibration not stated in the paper. Test plate: 65 deg herringbone,
+    b = 2.0 mm, corrugation pitch 8.0 mm, 72 x 310 mm (flow length 278 mm), 10 plates.
     Valid for water. Emits a ValidityRangeWarning if the fluid is not water.
     Draft by gemini (1st attempt), reviewed by Claude, 2026-12-09.
     """
@@ -299,7 +301,12 @@ def BPHE_muley_manglik_SP_HTC(AS, geom, cond):
 
 def BPHE_martin_SP_HTC(AS, geom, cond):
     """Martin (1996), VDI Heat Atlas N6. Angle from the main flow direction.
-    cond['mu_w'] is optional: without it the viscosity correction is 1 (gases)."""
+    cond['mu_w'] is optional: without it the viscosity correction is 1 (gases).
+    Martin, H. (1996) Chem. Eng. Process. 35(4), 301-310, doi:10.1016/0255-2701(95)04129-X:
+    Eq. (28) with the friction factor of Eq. (18), standard set (a, b, c) = (3.8, 0.18, 0.36),
+    and Eqs. (6)-(10) (checked in the paper, 2026-12-11). Darcy friction factor (xi = 4 f).
+    d_h = 2b / phi (Eq. 2: 4 x amplitude / phi). The paper gives no numerical Re range: the
+    warning bounds 200 <= Re <= 10000 come from the ht library notes."""
     
     G, mu, Pr, k = cond['G'], cond['mu'], cond['Pr'], cond['k']
     mu_w = cond.get('mu_w')

@@ -312,8 +312,7 @@ if __name__ == "__main__":
         inputs = { 
             'SC_cd'     : 7,  # K 
             'N_exp'     : 6000, # RPM 
-            'N_pp'      : 1700, # RPM (pump speed, input since 2026-12-09; former m_dot_ref = 0.45 kg/s
-                                #      gave N_pp = 1684 rpm)
+            'N_pp'      : 1700, # RPM 
             'T_amb'     : 293, # K 
             'damping_factor_SC' : 0.1,
             } 

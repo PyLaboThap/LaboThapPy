@@ -87,8 +87,13 @@ class CurvedElbow(BaseComponent):
         self.check_calculable()
         self.check_parametrized()
 
-        # Get inlet state
-        self.AS = CP.AbstractState('HEOS', self.su.fluid)
+        # Get inlet state. CoolProp state: same backend as the inlet connector. Incompressible
+        # fluid ('INCOMP::Name'): INCOMP backend with the short name 'Name' (always single phase,
+        # Q() = -inf); otherwise HEOS.
+        if self.su.AS.backend_name() == 'IncompressibleBackend':
+            self.AS = CP.AbstractState('INCOMP', self.su.fluid.split('::')[-1])
+        else:
+            self.AS = CP.AbstractState('HEOS', self.su.fluid)
         self.AS.update(CP.HmassP_INPUTS, self.su.h, self.su.p)
         x = self.AS.Q()
 
