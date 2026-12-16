@@ -129,6 +129,20 @@ class AxialTurbineMeanLineDesign(object):
             (h, s) inputs: Newton on the pressure with (p, s) table inputs, since dh = dp / rho at
             constant entropy; (h, p), (p, s): tables; other inputs or any error: HEOS (exact).
             """
+            # 2026-12-16: never give CoolProp a pressure <= 0 (or NaN). A failed HEOS flash with
+            # p <= 0 leaves the HEOS AbstractState unable to solve some valid (h, s) and (p, s)
+            # states afterwards (CoolProp; CO2 at 120-150 bar, measured in
+            # tmp/numerics_2026-12-16/hs_shared_state3.py). This AbstractState is shared by all the
+            # stages of the process: valid designs of the next particles failed ('Error in stages')
+            # and test_stage_hs_states_match_heos failed after other tests.
+            if CP_INPUTS == CP.HmassP_INPUTS:
+                p_input = b
+            elif CP_INPUTS == CP.PSmass_INPUTS or CP_INPUTS == CP.PT_INPUTS:
+                p_input = a
+            else:
+                p_input = 1.0   # inputs without pressure
+            if not p_input > 0:
+                raise ValueError(f"pressure <= 0 or NaN given to the fluid state: {p_input}")
             try:
                 if CP_INPUTS == CP.HmassSmass_INPUTS and self.p_last is not None:
                     h_target = a
@@ -142,6 +156,9 @@ class AxialTurbineMeanLineDesign(object):
                             converged = True
                             break
                         p = p + self.AS_tab.rhomass()*dh
+                        if not p > 0:
+                            # 2026-12-16: Newton step to p <= 0: exact HEOS (h, s) state instead
+                            raise ValueError("Newton on (p, s): pressure <= 0")
                     if not converged:
                         raise ValueError("Newton on (p, s) not converged")
                     self.AS = self.AS_tab
@@ -521,9 +538,13 @@ class AxialTurbineMeanLineDesign(object):
 
 #%% Mechanical Design
 
-    def compute_stator_t_max(self, stage):
+    def compute_stator_t_max(self, stage, vel_tri=None):
         """
         Stator blade thickness from the steady gas-bending stress at the blade root.
+
+        vel_tri: velocity triangle of the blade row (dict with vu1, vu2, alpha1, alpha2); default
+        self.Vel_Tri (repeating stage). T55 (2026-12-16): the last (de-swirl) stator passes
+        self.Vel_Tri_Last_Stage (it used the repeating-stage triangle: wrong force and camber).
 
         T19 + T54 (2026-12-15). Method (Saravanamuttoo z-correlation, as before):
           - tangential force per blade:  F_u = mdot * |vu2 - vu1| / N_blade              [N]
@@ -548,8 +569,10 @@ class AxialTurbineMeanLineDesign(object):
         h = stage.h_blade_S
         Nbl = stage.n_blade_S
         mdot = self.inputs['mdot']
-        vu1 = self.Vel_Tri['vu1']
-        vu2 = self.Vel_Tri['vu2']
+        if vel_tri is None:
+            vel_tri = self.Vel_Tri
+        vu1 = vel_tri['vu1']
+        vu2 = vel_tri['vu2']
 
         # --- allowable stress [Pa] ---
         sigma_yield = self.params.get('sigma_yield', 450e6)
@@ -557,7 +580,7 @@ class AxialTurbineMeanLineDesign(object):
         sigma_allow = sigma_yield / safety_factor
 
         # --- camber angle [deg] for the B, n interpolation ---
-        xhi = abs(180.0 * (self.Vel_Tri["alpha1"] - self.Vel_Tri["alpha2"]) / np.pi)
+        xhi = abs(180.0 * (vel_tri["alpha1"] - vel_tri["alpha2"]) / np.pi)
 
         # ----- interpolate B and n ONCE -----
         B_values  = np.array([951.083, 904.889, 829.035, 753.251, 665.223, 568.022, 461.654, 359.362, 273.379])
@@ -1146,6 +1169,12 @@ class AxialTurbineMeanLineDesign(object):
             
         stage.chord_S = (self.params['Re_min']*stage.static_states['V'][2])/(stage.static_states['D'][2]*self.Vel_Tri['vm'])            
         stage.AR_S = stage.h_blade_S/stage.chord_S
+
+        # T55 (2026-12-16): blade count and stress check of the last stator, with the triangle of
+        # the last stage (as in A; there was no stress check of this blade row in C)
+        stage.pitch_S = stage.chord_S/self.solidityStator
+        stage.n_blade_S = round(2*np.pi*self.r_m/stage.pitch_S)
+        self.compute_stator_t_max(stage, self.Vel_Tri_Last_Stage)
         
         # 2.3) Compute total inlet state
         hin = stage.static_states['H'][1]

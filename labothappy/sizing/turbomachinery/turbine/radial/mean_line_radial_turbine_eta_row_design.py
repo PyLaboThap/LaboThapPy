@@ -13,182 +13,9 @@ import CoolProp.CoolProp as CP
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import pyswarms as ps
 import warnings
 warnings.filterwarnings("ignore")
 
-
-#%%
-
-# # ---- joblib worker (process-based) ----
-# import os, numpy as np
-# from joblib import Parallel, delayed
-
-# from contextlib import contextmanager
-# from tqdm import tqdm
-# import joblib
-# from joblib.parallel import BatchCompletionCallBack
-
-# @contextmanager
-# def tqdm_joblib(tqdm_object):
-#     """Context manager to patch joblib to report into tqdm progress bar."""
-#     class TqdmBatchCompletionCallback(BatchCompletionCallBack):
-#         def __call__(self, *args, **kwargs):
-#             tqdm_object.update(n=self.batch_size)
-#             return super().__call__(*args, **kwargs)
-
-#     old_cb = joblib.parallel.BatchCompletionCallBack
-#     joblib.parallel.BatchCompletionCallBack = TqdmBatchCompletionCallback
-#     try:
-#         yield tqdm_object
-#     finally:
-#         joblib.parallel.BatchCompletionCallBack = old_cb
-#         tqdm_object.close()
-
-# _SOLVER = None  # cached per-process
-
-# # --- worker for joblib ---
-# def _eval_particle(x, cls, fluid, params, stage_params, inputs):
-#     """Evaluate one particle using a per-process cached solver."""
-#     os.environ.setdefault("OMP_NUM_THREADS", "1")
-#     os.environ.setdefault("MKL_NUM_THREADS", "1")
-#     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-#     os.environ.setdefault("NUMEXPR_MAX_THREADS", "1")
-
-#     global _SOLVER
-#     if _SOLVER is None:
-#         s = cls(fluid)
-#         s.set_parameters(**params)
-#         if stage_params:
-#             s.set_stage_parameters(**stage_params)
-#         s.set_inputs(**inputs)
-#         _SOLVER = s
-
-#     # Re-apply inputs every call to avoid cross-particle contamination
-#     _SOLVER.set_inputs(**inputs)
-#     _SOLVER.W_dot = 0  # start clean for this evaluation
-
-#     x = np.asarray(x, dtype=float)
-#     cost = float(_SOLVER.design_system(x))
-#     return cost, float(_SOLVER.W_dot)
-
-# #%%
-#     def design_parallel(self, n_jobs=-1, backend="loky", chunksize="auto"):
-#         import numpy as np
-#         import pyswarms as ps
-    
-#         # --- always 6D swarm (psi, phi, R, Re_min, r_m, M_1_st) ---
-#         bounds = (np.array([
-#             self.params['psi_bounds'][0],
-#             self.params['phi_bounds'][0],
-#             self.params['R_bounds'][0],
-#             self.params['Re_bounds'][0],
-#             self.params['r_m_bounds'][0],
-#             self.params['M_1st_bounds'][0],
-#         ]), np.array([
-#             self.params['psi_bounds'][1],
-#             self.params['phi_bounds'][1],
-#             self.params['R_bounds'][1],
-#             self.params['Re_bounds'][1],
-#             self.params['r_m_bounds'][1],
-#             self.params['M_1st_bounds'][1],
-#         ]))
-#         dimensions = 6
-    
-#         # snapshot of class + parameters
-#         inp = dict(self.inputs)
-    
-#         def pick(*names, default=None):
-#             for n in names:
-#                 if n in inp and inp[n] is not None:
-#                     return inp[n]
-#             return default
-    
-#         # this dict is updated each iteration to carry the latest W_dot target
-#         inputs_snapshot = {
-#             "p0_su": pick("p0_su", "P0_su", "P_su", "p_su"),
-#             "T0_su": pick("T0_su", "t0_su", "T_su", "t_su"),
-#             "p_ex" : pick("p_ex", "P_ex"),
-#             "mdot" : pick("mdot", "m_dot"),
-#             "W_dot": pick("W_dot", "W"),
-#         }
-    
-#         snapshot = {
-#             "cls": type(self),
-#             "fluid": self.fluid,
-#             "params": dict(self.params),
-#             "stage_params": getattr(self, "stage_params", None),
-#             "inputs": inputs_snapshot,
-#         }
-    
-#         def objective_wrapper(X):
-#             X = np.asarray(X, dtype=float)
-#             with tqdm_joblib(tqdm(total=len(X), desc="Particles", unit="pt")):
-#                 results = Parallel(n_jobs=n_jobs, backend=backend, batch_size=chunksize)(
-#                     delayed(_eval_particle)(
-#                         xi, snapshot["cls"], snapshot["fluid"],
-#                         snapshot["params"], snapshot["stage_params"],
-#                         snapshot["inputs"]
-#                     ) for xi in X
-#                 )
-#             # results: list of (cost, W_dot)
-#             costs = [r[0] for r in results]
-#             wdots = [r[1] for r in results]
-#             self._last_batch_max_wdot = max(wdots) if wdots else self.inputs.get("W_dot", 0.0)
-#             return np.asarray(costs, dtype=float)
-    
-#         # --- PSO optimizer ---
-#         optimizer = ps.single.GlobalBestPSO(
-#             n_particles=40, dimensions=dimensions,
-#             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-#             bounds=bounds
-#         )
-    
-#         patience, tol, max_iter = 5, 1e-3, 40
-#         no_improve, best_cost = 0, float("inf")
-    
-#         for i in range(max_iter):
-#             # ensure workers see the current target THIS iteration
-#             snapshot["inputs"]["W_dot"] = self.inputs.get("W_dot", snapshot["inputs"]["W_dot"])
-    
-#             optimizer.optimize(objective_wrapper, iters=1, verbose=False)
-#             cur = optimizer.swarm.best_cost
-    
-#             # --- between-iteration W_dot raise ---
-#             batch_best = getattr(self, "_last_batch_max_wdot", self.inputs.get("W_dot", 0.0))
-#             if batch_best > self.inputs.get("W_dot", 0.0):
-#                 self.inputs["W_dot"] = batch_best
-#                 # optional trace:
-#                 # print(f"[iter {i+1}] raised target W_dot to {self.inputs['W_dot']:.3f} W")
-    
-#             if cur < best_cost - tol:
-#                 best_cost, no_improve = cur, 0
-#             else:
-#                 no_improve += 1
-#             print(f"[{i+1}] Best cost: {best_cost:.6f}")
-#             if no_improve >= patience:
-#                 print("Stopping early due to stagnation.")
-#                 break
-    
-#         best_pos = optimizer.swarm.best_pos
-    
-#         # Finalize
-#         self.design_system(best_pos)
-#         self.cost_estimation()
-
-#         print(f"Work Coef : {self.psi}")
-#         print(f"Flow Coef : {self.phi}")
-#         print(f"Reaction : {self.R}")
-#         print(f"Re : {self.params['Re_min']}")
-#         print(f"r_m  : {self.r_m} [m]")
-#         print(f"M_1st  : {self.params['M_1_st']}")
-    
-#         print(f"P_in : {self.stages[0].static_states['P'][1]} [Pa]")
-#         print(f"P_out: {self.stages[-1].static_states['P'][2]} [Pa]")
-#         print(f"Omega: {self.params['Omega']} [RPM]")
-#         print(f"eta_is: {self.eta_is}")
-#         print(f"W_dot : {self.W_dot} [W]")
-#         return best_pos
 
 #%%
 
@@ -484,89 +311,45 @@ class RadialTurbineMeanLineDesign(object):
         # imposed efficiency (0.993 in the example) and rewarded a high exit velocity.
         self.eta_is = (self.total_states['H'][1] - self.total_states['H'][5])/(self.total_states['H'][1] - h5s)
         
-        if self.sol.success:
+        # T25 (2026-12-16): the blade-row efficiencies must give the imposed outlet pressure:
+        # |p5 - p_ex| / p_ex < params 'p_rel_tol' (default 1e-3), not only sol.success (the
+        # objective (p_ex - p5)^2 [Pa^2] was not checked).
+        p_rel_tol = self.params.get('p_rel_tol', 1e-3)
+        p_ex = self.inputs['p_ex']
+        self.p_out_rel_error = abs(self.static_states['P'][5] - p_ex)/p_ex
+        if self.sol.success and self.p_out_rel_error < p_rel_tol:
             obj = -self.eta_is
         else:
             obj = 1000
-        
-        print(f"-------------------------")
-        print(f"eta_is : {obj}")
-        print(f"eta_is : {self.eta_blade_row_stator}")
-        print(f"eta_is : {self.eta_blade_row_rotor}")
-        
+
         return obj
 
 #%%
 
-    def report_pso_iteration(self, costs):
+    def design(self):
+        """Direct sizing (no optimisation) at the design choices of the user.
+
+        2026-12-16 (Basile: "Retirer l'optimisation"): the PSO is removed. Since T3 (2026-12-14) the
+        total-to-static efficiency of this model equals the imposed efficiency W_dot / (mdot Dh0s)
+        for every design, so the PSO objective was flat.
+        Design choices: inputs 'psi' (work coefficient Dh0/u4^2), 'phi' (flow coefficient vm5/u4),
+        'xhi' (meridional velocity ratio vm5/vm4) [-] and parameter 'r5_r4_ratio' [-].
+        Raises RuntimeError when the blade-row efficiencies cannot match the outlet pressure p_ex
+        (design_system returns 1000). Returns the total-to-static efficiency [-].
         """
-        Display of the PSO objective after each iteration (2026-12-15): best objective so far
-        (objective = -eta_is, 1000 = failed design), best objective of this iteration and number of
-        successful designs.
-        """
-        self.pso_iteration += 1
-        best_now = min(costs)
-        self.pso_best_obj = min(self.pso_best_obj, best_now)
-        n_valid = 0
-        for c in costs:
-            if c < 1000:
-                n_valid += 1
-        if self.pso_verbose:
-            print(f"Iteration {self.pso_iteration:3d} | best objective {self.pso_best_obj:.5f} | "
-                  f"best of this iteration {best_now:.5f} | successful designs {n_valid}/{len(costs)}",
-                  flush=True)
+        x = [self.inputs['psi'], self.inputs['phi'], self.inputs['xhi'], self.params['r5_r4_ratio']]
+        obj = self.design_system(x)
+        if obj >= 1000:
+            raise RuntimeError("radial turbine design failed: the blade-row efficiencies do not "
+                               "give the outlet pressure p_ex")
 
-    def design(self, verbose=True):
-        bounds = (np.array([
-            self.params['psi_bounds'][0],
-            self.params['phi_bounds'][0],
-            self.params['xhi_bounds'][0],
-            self.params['r5_r4_bounds'][0],
-        ]),
-        np.array([
-            self.params['psi_bounds'][1],
-            self.params['phi_bounds'][1],
-            self.params['xhi_bounds'][1],
-            self.params['r5_r4_bounds'][1],
-        ]))
-    
-        def objective_wrapper(x):
-            rounded_x = np.copy(x)
-            costs, wdots = [], []
-            for xi in rounded_x:
-                c = self.design_system(xi)
-                costs.append(c)
-            self.report_pso_iteration(costs)
-            return np.asarray(costs, dtype=float)
-    
-        # Stop: the best cost changes by less than ftol (relative) during ftol_iter = 5 iterations
-        # (former patience), or 40 iterations.
-        optimizer = ps.single.GlobalBestPSO(
-            n_particles=10,
-            dimensions=4,
-            options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-            bounds=bounds,
-            ftol=1e-3,
-            ftol_iter=5,
-        )
-
-        # Display of the objective at each iteration (report_pso_iteration)
-        self.pso_verbose = verbose
-        self.pso_iteration = 0
-        self.pso_best_obj = np.inf
-
-        # One optimize() call (T49, 2026-12-15): repeated optimize(iters=1) calls reset the personal
-        # bests. (The former W_dot raise was inactive here: the batch maximum was never computed.)
-        optimizer.optimize(objective_wrapper, iters=40, verbose=False)
-
-        best_pos = optimizer.swarm.best_pos
-        self.design_system(best_pos)
-    
-        print(f"Parameters : {self.inputs['psi'], self.inputs['phi'], self.inputs['xhi'], self.params['r5_r4_bounds']}")
+        print(f"Parameters (psi, phi, xhi, r5/r4): {x}")
+        print(f"Blade-row efficiencies (stator, rotor): {self.eta_blade_row_stator:.4f}, "
+              f"{self.eta_blade_row_rotor:.4f} [-]")
         print(f"Turbine rotation speed: {self.Omega} [RPM]")
         print(f"Turbine total-to-static efficiency : {self.eta_is} [-]")
         print(f"Turbine Generation : {self.inputs['W_dot']} [W]")  # G51: W_dot is an input
-        return best_pos
+        return self.eta_is
 
 if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when executed, not on import
     Turb = RadialTurbineMeanLineDesign('CO2')
@@ -577,13 +360,13 @@ if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when execu
         p0_su = 140*1e5, # Pa
         T0_su = 273.15 + 121, # K
         p_ex = 39.8*1e5, # Pa
+        psi = 1.0, # [-] : work coefficient (design choice)
+        phi = 0.5, # [-] : flow coefficient (design choice)
+        xhi = 0.4, # [-] : vm5/vm4 (design choice)
         )
 
     Turb.set_parameters(
-        r5_r4_bounds = [0.3,0.7], # [-] : r5/r4 ratio
-        psi_bounds = [0.5, 1.5],
-        phi_bounds = [0.3, 0.6],
-        xhi_bounds = [0.3, 0.6]
+        r5_r4_ratio = 0.5, # [-] : r5/r4 ratio (design choice)
         )
     
     Turb.design()

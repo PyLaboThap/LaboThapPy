@@ -74,6 +74,7 @@ import pandas as pd
 import random
 import numpy as np
 import copy
+from joblib import Parallel, delayed
 
 # Ignore convergence warnings
 import warnings
@@ -83,6 +84,39 @@ def make_hashable(obj):
     if isinstance(obj, dict):
         return tuple(sorted((k, make_hashable(v)) for k, v in obj.items()))
     return obj
+
+
+def _evaluate_position(position, Q_guess, setup, penalty_factor):
+    """
+    Worker of the parallel evaluation of the particles (2026-12-16), run in another process.
+
+    Builds an optimizer and a particle from the plain data of setup (the exchanger and CoolProp
+    objects cannot be sent between processes), solves the exchanger at the position and returns
+    the result of ShellAndTubeSizingOpt.compute_particle (plain data, no exchanger object).
+
+    position : dict of the optimization variables of the particle
+    Q_guess : first guess of the heat rate [W] of this particle (None: no guess)
+    setup : dict with inputs, params, choice_vectors, P_max_cycle, T_max_cycle, the 4 correlation
+            choices, obj and the 3 constraint values (see ShellAndTubeSizingOpt.evaluate_swarm)
+    penalty_factor : penalty per unit of constraint violation [-]
+    """
+    opt = ShellAndTubeSizingOpt(seed=0)
+    opt.inputs = dict(setup['inputs'])
+    opt.params = copy.deepcopy(setup['params'])
+    opt.P_max_cycle = setup['P_max_cycle']
+    opt.T_max_cycle = setup['T_max_cycle']
+    opt.obj = setup['obj']
+    opt.set_constraints(Q_dot=setup['Q_dot_constr'], DP_h=setup['DP_h_constr'],
+                        DP_c=setup['DP_c_constr'])
+
+    particle = opt.Particle(params=setup['params'], choice_vectors=setup['choice_vectors'],
+                            P_max_cycle=setup['P_max_cycle'], T_max_cycle=setup['T_max_cycle'],
+                            H_htc_Corr=setup['H_htc_Corr'], C_htc_Corr=setup['C_htc_Corr'],
+                            H_DP_Corr=setup['H_DP_Corr'], C_DP_Corr=setup['C_DP_Corr'])
+    particle.set_position(dict(position))
+    particle.Q_guess = Q_guess
+
+    return opt.compute_particle(particle, penalty_factor)
 
 #%%
 
@@ -141,7 +175,9 @@ class ShellAndTubeSizingOpt(BaseComponent):
             
             if self.personnal_best_score - 0.1 > score:
                 self.personnal_best_score = self.score
-                self.personnal_best_position = self.position
+                # 2026-12-16: copy. The moves change self.position in place: a reference made the
+                # personal best follow the current position (cognitive term always 0).
+                self.personnal_best_position = self.position.copy()
 
                 return 1 
             
@@ -348,6 +384,10 @@ class ShellAndTubeSizingOpt(BaseComponent):
             cs,
             L,
             cross,
+            # 2026-12-16: number of exchangers in parallel (choice variable): it changes the area, the
+            # flows and the mass. Without it, two particles with the same geometry but different
+            # n_parallel shared the cached Q, pressure drops and mass.
+            int(round(float(pos.get('n_parallel', self.params.get('n_parallel', 1))))),
             # include knobs that change physics (optional but recommended):
             self.params.get('shell_side', 'H'),
             tuple(sorted((self.H_htc_Corr or {}).items())),
@@ -549,7 +589,8 @@ class ShellAndTubeSizingOpt(BaseComponent):
         new_particle.DP_c = particle.DP_c
         new_particle.personnal_best_position = particle.personnal_best_position.copy()
         new_particle.personnal_best_score = particle.personnal_best_score
-        new_particle.HX = copy.copy(particle.HX)
+        # 2026-12-16: a particle evaluated in another process has no exchanger object
+        new_particle.HX = copy.copy(getattr(particle, 'HX', None))
         
         # ⚠️ Do NOT copy the AbstractState object
         
@@ -675,11 +716,89 @@ class ShellAndTubeSizingOpt(BaseComponent):
         else:
             return max(DP_c_particle - self.DP_c_constr,0) # [Pa]
 
+    def compute_particle(self, particle, penalty_factor):
+        """
+        Solve the exchanger at the position of the particle and compute its score (2026-12-16:
+        computation part of the former evaluate_with_penalty, also run by the parallel worker).
+
+        Returns a dict of plain data: Q [W], DP_h [Pa], DP_c [Pa], masses (dict, obj 'mass') or None,
+        penalty, total (objective + penalty), params and t_t of the particle after compute_geom,
+        Q_guess (new first guess) and rejected (1 if the exchanger solve failed).
+        """
+        reject_before = particle.reject
+        particle.HeatTransferRate(self.inputs, self.params)
+
+        if self.obj == 'mass':
+            score, S_mass, T_mass, TS_mass, B_mass = self.HX_Mass(particle.HX, particle.HX.params)
+            masses = {'Shell' : S_mass,
+                      'Tubes' : T_mass,
+                      'Tubesheet' : TS_mass,
+                      'Baffles' : B_mass,
+                      'Total' : score}
+            # List of constraint checks
+            constraints = [
+                self.constraint_Q_dot(particle.Q),
+                self.constraint_DP_h(particle.DP_h),
+                self.constraint_DP_c(particle.DP_c)
+            ]
+        else:
+            score = self.HX_total_cost(particle.HX)
+            masses = None
+            constraints = [
+                self.constraint_Q_dot(particle.Q),
+            ]
+
+        # Compute total penalty
+        penalty = sum(penalty_factor * abs(value) for value in constraints)
+
+        return {'Q': particle.Q, 'DP_h': particle.DP_h, 'DP_c': particle.DP_c,
+                'masses': masses, 'penalty': penalty, 'total': score + penalty,
+                'params': particle.params, 't_t': particle.t_t, 'Q_guess': particle.Q_guess,
+                'rejected': particle.reject - reject_before}
+
+    def apply_result(self, particle, result, remote):
+        """
+        Store the result of compute_particle in the particle, update its personal best, the set of
+        suitable designs and the cache (2026-12-16: update part of the former evaluate_with_penalty).
+
+        remote : True when the result was computed by another process (the particle object did not
+                 run the computation: its params, t_t, Q_guess and reject counter are updated here).
+        """
+        particle.Q, particle.DP_h, particle.DP_c = result['Q'], result['DP_h'], result['DP_c']
+        if self.obj == 'mass':
+            particle.masses = result['masses']
+        particle.penalty = result['penalty']
+        if remote:
+            particle.params = result['params']
+            particle.t_t = result['t_t']
+            particle.Q_guess = result['Q_guess']
+            particle.reject += result['rejected']
+
+        # Update particle score
+        total_score = result['total']
+        flag = particle.set_score(total_score)
+
+        # If no penalty, add unique params to the suitable set
+        if particle.penalty == 0 and particle.params not in self.suitable_param_set:
+            self.suitable_param_set.append(copy.deepcopy(particle.params))
+            self.suitable_param_set[-1]['score'] = particle.score
+
+        # store for reuse
+        key = self.pos_key(particle.position)
+        with self.seen_lock:
+            if self.obj == 'mass':
+                self.seen[key] = (particle.Q, particle.DP_h, particle.DP_c, total_score, particle.masses)
+            else:
+                self.seen[key] = (particle.Q, particle.DP_h, particle.DP_c, total_score)
+
+        return total_score
+
     def evaluate_with_penalty(self, objective_function, particle, constraints, penalty_factor,i):
         """
-        Evaluates the objective function with a penalty for constraint violations.
+        Evaluates the objective function with a penalty for constraint violations (one particle,
+        in this process). The objective is chosen by self.obj ('mass': HX_Mass, else HX_total_cost);
+        the arguments objective_function, constraints and i are kept for compatibility (2026-12-16).
         """
-        
         key = self.pos_key(particle.position)
 
         # fast path: seen already
@@ -697,65 +816,73 @@ class ShellAndTubeSizingOpt(BaseComponent):
                 particle.Q, particle.DP_h, particle.DP_c = Q, DP_h, DP_c
                 particle.set_score(total)
                 return total
-                
-        
-        particle.HeatTransferRate(self.inputs, self.params)
-        
-        if self.obj == 'mass':
-            score, S_mass, T_mass, TS_mass, B_mass = objective_function(particle.HX, particle.HX.params)
-            
-            particle.masses = {'Shell' : S_mass,
-                               'Tubes' : T_mass,
-                               'Tubesheet' : TS_mass,
-                               'Baffles' : B_mass,
-                               'Total' : score}
-    
-            particle.penalty = 0
-        
-            # List of constraint checks
-            constraints = [
-                self.constraint_Q_dot(particle.Q),
-                self.constraint_DP_h(particle.DP_h),
-                self.constraint_DP_c(particle.DP_c)
-            ]
-        
-            # Compute total penalty
-            particle.penalty = sum(penalty_factor * abs(value) for value in constraints)
-        
-        else:
-            score = objective_function(particle.HX)
-            
-            particle.penalty = 0
 
-            constraints = [
-                self.constraint_Q_dot(particle.Q),
-            ]
-            
-            # Compute total penalty
-            particle.penalty = sum(penalty_factor * abs(value) for value in constraints)
-            
-        # print(f"penalty : {penalty}")
-    
-        # Update particle score
-        total_score = score + particle.penalty
-        flag = particle.set_score(total_score)
-    
-        # if flag == 1:
-        #     print(f"Particle {i} PB !!!")
-    
-        # If no penalty, add unique params to the suitable set
-        if particle.penalty == 0 and particle.params not in self.suitable_param_set:
-            self.suitable_param_set.append(copy.deepcopy(particle.params))
-            self.suitable_param_set[-1]['score'] = particle.score
-        
-        # store for reuse
-        with self.seen_lock:
-            if self.obj == 'mass':
-                self.seen[key] = (particle.Q, particle.DP_h, particle.DP_c, total_score, particle.masses)
+        result = self.compute_particle(particle, penalty_factor)
+        return self.apply_result(particle, result, remote=False)
+
+    def evaluate_swarm(self, particles, penalty_factor):
+        """
+        Evaluate a list of particles (2026-12-16): in parallel processes when self.n_jobs != 1
+        (joblib, backend loky), else one after the other in this process.
+
+        Same result as evaluating the particles one after the other in the list order: the
+        positions already in the cache are not computed again, a position met twice in the list is
+        computed once (for its first particle; the next ones read the cache), and the results are
+        applied in the list order. The particles evaluated in other processes keep no exchanger
+        object (particle.HX): opt_size solves the best particle again at the end.
+        """
+        n_jobs = getattr(self, 'n_jobs', 1)
+
+        if n_jobs == 1:
+            for i in range(len(particles)):
+                self.evaluate_with_penalty(None, particles[i], None, penalty_factor, i)
+            return
+
+        # 1) New positions: first particle of each position not in the cache
+        keys = []
+        first_particle = {}
+        for particle in particles:
+            key = self.pos_key(particle.position)
+            keys.append(key)
+            if key not in self.seen and key not in first_particle:
+                first_particle[key] = particle
+
+        # 2) Solve the new positions in parallel (plain data only)
+        setup = {
+            'inputs': dict(self.inputs),
+            'params': self.params,
+            'choice_vectors': self.choice_vectors,
+            'P_max_cycle': self.P_max_cycle,
+            'T_max_cycle': self.T_max_cycle,
+            'H_htc_Corr': self.H_htc_Corr,
+            'C_htc_Corr': self.C_htc_Corr,
+            'H_DP_Corr': self.H_DP_Corr,
+            'C_DP_Corr': self.C_DP_Corr,
+            'obj': self.obj,
+            'Q_dot_constr': self.Q_dot_constr,
+            'DP_h_constr': self.DP_h_constr,
+            'DP_c_constr': self.DP_c_constr,
+        }
+        new_keys = list(first_particle.keys())
+        results = Parallel(n_jobs=n_jobs, backend="loky")(
+            delayed(_evaluate_position)(dict(first_particle[key].position), first_particle[key].Q_guess,
+                                        setup, penalty_factor)
+            for key in new_keys
+        )
+        computed = {}
+        for key, result in zip(new_keys, results):
+            computed[key] = result
+
+        # 3) Apply the results in the list order
+        for i in range(len(particles)):
+            particle = particles[i]
+            key = keys[i]
+            if first_particle.get(key) is particle:
+                self.apply_result(particle, computed[key], remote=True)
             else:
-                self.seen[key] = (particle.Q, particle.DP_h, particle.DP_c, total_score)
-                
-        return total_score
+                # position in the cache (from an earlier evaluation or an earlier particle of the list)
+                self.evaluate_with_penalty(None, particle, None, penalty_factor, i)
+        return
 
     #%%
 
@@ -799,7 +926,10 @@ class ShellAndTubeSizingOpt(BaseComponent):
 
         for i in range(len(self.particles)):
             self.init_particle(self.particles[i])
-            score = self.evaluate_with_penalty(objective_function, self.particles[i], constraints, penalty_factor,i)
+
+        # Evaluation of the initial particles: in parallel when n_jobs != 1 (2026-12-16; the
+        # evaluation does not use the random generator, so the positions are the same as before)
+        self.evaluate_swarm(self.particles, penalty_factor)
 
         # Get scores for sorting
         particle_scores = np.array([particle.personnal_best_score for particle in self.particles])
@@ -959,12 +1089,14 @@ class ShellAndTubeSizingOpt(BaseComponent):
                             self.particles[i].velocity[bound_key] = -0.5*self.particles[i].velocity[bound_key] # self.particles[i].velocity[bound_key]
                             bound_flag = 1
 
-                # Evaluate the new position with penalty for constraint violation
-                                
-                if bound_flag == 1:
-                    new_score = self.evaluate_with_penalty(objective_function, self.particles[i], constraints, penalty_factor,i) + 1e6
-                else:
-                    new_score = self.evaluate_with_penalty(objective_function, self.particles[i], constraints, penalty_factor,i)
+                # 2026-12-16: the moved particles are evaluated together below (evaluate_swarm).
+                # The global best changes only at the end of the iteration, so the moves do not
+                # depend on the evaluation of the other particles of the iteration. (The former
+                # '+ 1e6' for a particle put back inside its bounds was never used: new_score was
+                # not read.)
+
+            # Evaluate the moved particles: in parallel when n_jobs != 1 (2026-12-16)
+            self.evaluate_swarm(self.particles[:num_particles], penalty_factor)
 
             for i in range(num_particles):
                 self.all_scores[i][iteration + 1] = self.particles[i].score
@@ -1015,17 +1147,30 @@ class ShellAndTubeSizingOpt(BaseComponent):
         
         return
     
-    def opt_size(self, n_particles = 50, max_iter = 50, obj = 'mass', print_flag = 0):
+    def opt_size(self, n_particles = 50, max_iter = 50, obj = 'mass', print_flag = 0, n_jobs = -1):
+        """
+        PSO sizing. n_jobs (2026-12-16): number of processes evaluating the particles of each
+        iteration (joblib, -1 = all cores, 1 = in this process, as before). Use n_jobs = 1 when
+        opt_size itself runs in parallel processes.
+        """
         
         self.obj = obj
         self.print_flag = print_flag
+        self.n_jobs = n_jobs
         
         if obj == 'mass':
             self.particle_swarm_optimization(objective_function = self.HX_Mass , bounds = self.bounds, num_particles = n_particles, num_dimensions = len(self.opt_vars), max_iterations = max_iter, inertia_weight = 0.5,
-                                          cognitive_constant = 0.5, social_constant = 0.5, constraints = [self.constraint_Q_dot, self.constraint_DP_h, self.constraint_DP_c], penalty_factor = 1e6)
+                                          cognitive_constant = 0.3, social_constant = 0.5, constraints = [self.constraint_Q_dot, self.constraint_DP_h, self.constraint_DP_c], penalty_factor = 1e6)
         else:
             self.particle_swarm_optimization(objective_function = self.HX_total_cost , bounds = self.bounds, num_particles = n_particles, num_dimensions = len(self.opt_vars), max_iterations = max_iter, inertia_weight = 0.5,
-                                          cognitive_constant = 0.5, social_constant = 0.5, constraints = [self.constraint_Q_dot, self.constraint_DP_h, self.constraint_DP_c], penalty_factor = 1e6)
+                                          cognitive_constant = 0.3, social_constant = 0.5, constraints = [self.constraint_Q_dot, self.constraint_DP_h, self.constraint_DP_c], penalty_factor = 1e6)
+
+        # 2026-12-16: solve the best particle again in this process, so that best_particle.HX is the
+        # exchanger of the best position. (The particles evaluated in other processes keep no
+        # exchanger object, and a particle whose position was found in the cache kept the exchanger
+        # of its previous position.)
+        self.best_particle.Q_guess = None
+        self.best_particle.HeatTransferRate(self.inputs, self.params)
 
         self.best_particle.compute_geom(self.inputs, Tube_t_flag = self.params['Tube_t_flag'])
         
@@ -1080,23 +1225,29 @@ class ShellAndTubeSizingOpt(BaseComponent):
 
 #%%
 
-def run_single_optimization(run_id, config, n_part, max_iter):
-    import time
+if __name__ == "__main__":
 
-    # 🔹 Recreate optimizer INSIDE the process
+    """
+    Instanciate Optimizer and test case choice
+
+    2026-12-16: the particles of each PSO iteration are evaluated in parallel processes inside
+    opt_size (n_jobs, -1 = all cores, 1 = one process). The former user-level parallel study
+    (case_simu 'Parallel': run_single_optimization in a ProcessPool + Excel export) was removed.
+    """
+
     HX_test = ShellAndTubeSizingOpt()
 
-    test_case = config["test_case"]
-    obj = config["obj"]
-    n_disc = config["n_disc"]
-    Tube_t_flag = config["Tube_t_flag"]
-    Tube_p_flag = config["Tube_p_flag"]
-    
-    if not Tube_p_flag:
-        Tube_p_opt = [2]
-    else:
-        Tube_p_opt = [1,2,4,6,8]
-    
+    test_case = "Methanol"   # "Methanol", "R134a", "CO2_CD" or "CO2_GH"
+
+    n_part = 50
+    max_iter = 50
+    n_jobs = -1              # processes evaluating the particles (-1 = all cores)
+
+    n_disc = 30
+    Tube_t_flag = True
+    obj = 'mass'
+    print_flag = 1
+
     if test_case == "Methanol":
     
         """
@@ -1109,9 +1260,9 @@ def run_single_optimization(run_id, config, n_part, max_iter):
                             'D_t_o_inch' : [0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5],
                             'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,        
                                 29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78, 84, 90, 96, 108, 120],
-                            'n_passes' : Tube_p_opt,
+                            'n_passes' : [2], # [1,2,4,8]
                             'theta' : [0,45,60],
-                            'n_parallel' : [1]}
+                            'n_parallel' : [1,2,3]}
         
         """
         'D_t_o_inch' : [0.5, 0.75, 1, 1.25, 1.5],
@@ -1161,7 +1312,7 @@ def run_single_optimization(run_id, config, n_part, max_iter):
     
         HX_test.set_parameters(
                                 n_series = 1, # [-]
-                                n_parallel = 1, # [-]
+                                # n_parallel = 1, # [-]
 
                                 # OPTI -> Oui (regarder le papier pour déterminer ça)
     
@@ -1191,29 +1342,20 @@ def run_single_optimization(run_id, config, n_part, max_iter):
         HX_test.set_corr(H_Corr, C_Corr, H_DP, C_DP)
     
     elif test_case == "R134a":
-        
-        n_disc = max(n_disc, 2)
-        
+    
         """
         Optimization related parameters/variables
         """
         
         HX_test.set_opt_vars(['D_t_o_inch', 'L_t', 'D_s_inch', 'B', 'n_passes', 'theta', 'BC'])
         
-        # choice_vectors = {
-        #                     'D_t_o_inch' : [0.25, 0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5],
-        #                     'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,
-        #                      29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78, 84, 90, 96, 108, 120],
-        #                     'n_passes' : Tube_p_opt, # [1,2,4,6,8,10]
-        #                     'theta' : [0,45,60]}
-        
         choice_vectors = {
-                            'D_t_o_inch' : [0.375, 0.5],
-                            'D_s_inch' : [8, 10, 12],
-                            'n_passes' : Tube_p_opt, # [1,2,4,6,8,10]
-                            'theta' : [0,45,60],
-                            'n_parallel' : [1]}
-        
+                            'D_t_o_inch' : [0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5],
+                            'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,
+                                29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78, 84, 90, 96, 108, 120],
+                            'n_passes' : [2], # [1,2,4,8]
+                            'theta' : [60],
+                            'n_parallel' : [1]} # [0,45,60]}
         
         """
         'D_t_o_inch' : [0.5, 0.75, 1, 1.25, 1.5],
@@ -1253,7 +1395,7 @@ def run_single_optimization(run_id, config, n_part, max_iter):
             )
         
         "Constraints Values"
-        Q_dot_cstr = 0.312757*1e6
+        Q_dot_cstr = 0.313*1e6
         DP_h_cstr = 8.2*1e3
         DP_c_cstr = 21.7*1e3
     
@@ -1281,9 +1423,6 @@ def run_single_optimization(run_id, config, n_part, max_iter):
 
         H_Corr = {"1P" : "Kern", "2P" : "auto"}
         C_Corr = {"1P" : "Gnielinski", "2P" : "VDI"}
-        
-        # H_DP = "Kern"
-        # C_DP = "MSH"
 
         C_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "MSH"}
         H_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
@@ -1301,9 +1440,9 @@ def run_single_optimization(run_id, config, n_part, max_iter):
                             'D_t_o_inch' : [0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5],
                             'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,        
                                 29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78, 84, 90, 96, 108, 120],
-                            'n_passes' : [2], # [1,2,4,6,8,10]
+                            'n_passes' : [1,2,4], # 6,8,10],
                             'theta' : [0,45,60],
-                            'n_parallel' : [1]} # [0,45,60]}
+                            'n_parallel' : [1,2,3]} 
         
         """
         'D_t_o_inch' : [0.5, 0.75, 1, 1.25, 1.5],
@@ -1331,21 +1470,21 @@ def run_single_optimization(run_id, config, n_part, max_iter):
         HX_test.set_inputs(
             # First fluid
             fluid_H = 'CO2',
-            T_su_H = 273.15 + 40, # K
-            P_su_H = 5050000, # Pa
-            m_dot_H = 30, # kg/s
+            T_su_H = 289.64, # K
+            P_su_H = 4234404, # Pa
+            m_dot_H = 335.3, # kg/s
     
             # Second fluid
             fluid_C = 'Water',
-            T_su_C = 3 + 273.15, # K
+            T_su_C = 0.1 + 273.15, # K
             P_su_C = 5*1e5, # Pa
-            m_dot_C = 150, # kg/s  # Make sure to include fluid information
+            m_dot_C = 2000, # kg/s  # Make sure to include fluid information
             )
         
         "Constraints Values"
-        Q_dot_cstr = 7500000 # 6295150
-        DP_h_cstr = 3*1e5
-        DP_c_cstr = 100*1e3
+        Q_dot_cstr = 75285944 # 6295150
+        DP_h_cstr = 2*1e5
+        DP_c_cstr = 1*1e5
     
         """
         Parameters Setting
@@ -1370,14 +1509,10 @@ def run_single_optimization(run_id, config, n_part, max_iter):
                               )
         
         Corr_H = {"SC" : "Gnielinski", "1P" : "Gnielinski", "2P" : "Thome"}
-        # Corr_H = {"SC" : "Gnielinski", "1P" : "Gnielinski", "2P" : "Gnielinski"}
         Corr_C = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
-
-        Corr_H_DP = {"SC" : "auto", "1P" : "auto", "2P" : "MSH"}   # was "MSH" for every phase (old model)
-        Corr_C_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}   # was "Kern" for every phase (old model)
         
-        # Corr_H_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "MSH"}
-        # Corr_C_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
+        Corr_H_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "MSH"}
+        Corr_C_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
         
         HX_test.set_corr(Corr_H, Corr_C, Corr_H_DP, Corr_C_DP)
     
@@ -1392,9 +1527,9 @@ def run_single_optimization(run_id, config, n_part, max_iter):
                             'D_t_o_inch' : [0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5],
                             'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,        
                                 29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78, 84, 90, 96, 108, 120],
-                            'n_passes' : [2], # [1,2,4,6,8,10]
+                            'n_passes' : [1], #,2,4,6,8,10],
                             'theta' : [0,45,60],
-                            'n_parallel' : [1]} # [0,45,60]}
+                            'n_parallel' : [1,2,3]}
         
         """
         'D_t_o_inch' : [0.5, 0.75, 1, 1.25, 1.5],
@@ -1463,11 +1598,8 @@ def run_single_optimization(run_id, config, n_part, max_iter):
         Corr_H = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
         Corr_C = {"SC" : "Gnielinski", "1P" : "Gnielinski", "2P" : "VDI"}
         
-        Corr_H_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}   # was "Kern" for every phase (old model)
-        Corr_C_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "auto"}   # was "Konakov" for every phase (old model)
-        
-        # Corr_C_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "MSH"}
-        # Corr_H_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
+        Corr_C_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "MSH"}
+        Corr_H_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
         
         HX_test.set_corr(Corr_H, Corr_C, Corr_H_DP, Corr_C_DP)
     
@@ -1486,649 +1618,19 @@ def run_single_optimization(run_id, config, n_part, max_iter):
     
     HX_test.set_bounds(bounds)
     HX_test.set_constraints(Q_dot = Q_dot_cstr, DP_h = DP_h_cstr, DP_c = DP_c_cstr)
-
-
+    
+    import time
+        
     t0 = time.perf_counter()
-
+    
+    # Run your optimization
     global_best_position, global_best_score, best_particle = HX_test.opt_size(
         n_particles=n_part,
         max_iter=max_iter,
-        obj=obj
+        obj=obj,
+        print_flag = print_flag,
+        n_jobs = n_jobs
     )
-
+    
     elapsed = time.perf_counter() - t0
-
-    HX_params = HX_test.best_particle.HX.params
-    HX = HX_test.best_particle.HX
-    best_particle = HX_test.best_particle
-    
-    try:
-        best_params = {
-        'Score': float(global_best_score),
-        'Time' : elapsed,
-        'Penalty' : best_particle.penalty,
-        
-        'Obj': str(obj),
-        'n_disc': int(n_disc),
-        't_t_p_dep': bool(Tube_t_flag),
-        'tube_pass_flag': bool(Tube_p_flag),
-    
-        'D_s_i': float(HX_params['D_s']),
-        'L_t': float(HX_params['L_t']),
-        'B': float(HX_params['B']),
-        'D_t_o': float(HX_params['D_t_o']),
-        'p_r': float(HX_params['PR']),
-        't_t': float(HX_params['t_t']),
-        'D_t_i': float(HX_params['D_t_o'] - 2*HX_params['t_t']),
-        'n_t': int(HX_params['n_t']),
-        'n_p': int(HX_params['n_passes']),
-        'BC': float(HX_params['BC']),
-        'arrang': str(HX_params['theta']),
-        'A_HX': float(HX_params['A']),
-    
-        'alpha_t': float((HX.w * HX.alpha_c).sum() / HX.w.sum()),
-        'alpha_s': float((HX.w * HX.alpha_h).sum() / HX.w.sum()),
-        'LMTD': float((HX.w * HX.LMTD).sum() / HX.w.sum()),
-    
-        'Q_dot': float(HX.Q.Q_dot),
-        'DP_t': float(HX.DP_c),
-        'DP_s': float(HX.DP_h),
-    
-        'm_tot': float(best_particle.masses['Total']),
-        'm_t': float(best_particle.masses['Tubes']),
-        'm_S': float(best_particle.masses['Shell']),
-        'm_TS': float(best_particle.masses['Tubesheet']),
-        'm_B': float(best_particle.masses['Baffles']),
-    
-        'C_tot': float(best_particle.total_cost),
-        'A_HX_m_HX': float(HX_params['A'] / best_particle.masses['Total']),
-        'A_HX_V_HX': float(
-            HX_params['A'] /
-            (HX_params['L_t'] * 0.25 * np.pi * HX_params['D_s']**2)
-            )
-        }
-    except:
-        best_params = {
-        'Score': 1e6
-        }
-
-    return best_params
-
-#%%
-
-if __name__ == "__main__":
-    
-    """
-    Instanciate Optimizer and test case choice
-    """
-    
-    case_simu = 'Single'
-    
-    HX_test = ShellAndTubeSizingOpt()
-    test_cases = ["Methanol"]
-
-    n_part = 50
-    max_iter = 50
-    n_opt_per_cond = 10
-    
-    if case_simu == 'Parallel':
-        
-        obj_vec = ['mass'] # Or mass
-        n_disc_vec = [1, 5, 10, 20, 30, 50]
-        Tube_t_flag_vec = [True]
-        Tube_p_flag_vec = [False]
-    
-        import itertools
-        
-        total_combinations = len(obj_vec) * len(n_disc_vec) * len(Tube_t_flag_vec) * len(Tube_p_flag_vec)
-        comb_counter = 0
-            
-        for test_case, obj, n_disc, Tube_t_flag, Tube_p_flag in itertools.product(test_cases, obj_vec, n_disc_vec, Tube_t_flag_vec, Tube_p_flag_vec):
-            
-            comb_counter += 1
-            print(f"\n=== Running combination {comb_counter}/{total_combinations} ===")
-            print(f"Case = {test_case}, Obj={obj}, n_disc={n_disc}, Tube_t_flag={Tube_t_flag}, Tube_p_flag={Tube_p_flag}")
-    
-            # Initialize a list to store results
-            results = []
-            
-            from concurrent.futures import ProcessPoolExecutor, as_completed
-            
-            def build_hx_config(test_case, obj, n_disc, Tube_t_flag, Tube_p_flag):
-                return {
-                    "test_case": test_case,
-                    "obj": obj,
-                    "n_disc": n_disc,
-                    "Tube_t_flag": Tube_t_flag,
-                    "Tube_p_flag": Tube_p_flag
-                }
-            
-            import os
-            from concurrent.futures import ProcessPoolExecutor, as_completed
-            import multiprocessing as mp
-            
-            mp.set_start_method("spawn", force=True)
-            
-            config = build_hx_config(test_case, obj, n_disc, Tube_t_flag, Tube_p_flag)
-            
-            all_results = []
-            
-            with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
-                futures = {
-                    executor.submit(
-                        run_single_optimization,
-                        i + 1,
-                        config,
-                        n_part,
-                        max_iter
-                    ): i + 1
-                    for i in range(n_opt_per_cond)
-                }
-            
-                for future in as_completed(futures):
-                    run_number = futures[future]  # this is the i+1 you passed
-                    res = future.result()
-                
-                    all_results.append(res)
-                    print(
-                        f"  Run {run_number}/{n_opt_per_cond} "
-                        f"Score={res['Score']:.4f}"
-                    )
-    
-            best_params = min(all_results, key=lambda x: x['Score'])
-            
-            # Compute average elapsed time
-            # Collect all times that exist
-            times = [res['Time'] for res in all_results if 'Time' in res]
-            
-            # Compute average only if there is at least one valid time
-            if times:
-                avg_elapsed_time = sum(times) / len(times)
-                print(f"Average elapsed time (ignoring missing entries): {avg_elapsed_time:.4f} s")
-            else:
-                print("No valid 'Time' entries found in results.")
-            
-            best_params['ElapsedTime'] = avg_elapsed_time
-            
-            import pandas as pd
-            import os
-            
-            # Key parameters to identify a run
-            key_params = ['Obj', 'n_disc', 't_t_p_dep', 'tube_pass_flag']
-            
-            # Convert the new run to a column DataFrame
-            df_new = pd.DataFrame(best_params, index=[0]).T  # keys become rows
-            df_new.columns = ['New_Run']  # temporary column name
-            df_new.index.name = "Parameter"
-            
-            # Excel file path
-            if test_case == 'Methanol':
-                excel_file = r"C:\Users\Basile\Desktop\Travail\Thèse\Ecriture\Article S&T\Opt_Results\Caputo_Disc.xlsx"
-            elif test_case == 'R134a':
-                excel_file = r"C:\Users\Basile\Desktop\Travail\Thèse\Ecriture\Article S&T\Opt_Results\Turgut_Disc.xlsx"
-                
-            # Load existing Excel file if it exists
-            if os.path.exists(excel_file):
-                df_existing = pd.read_excel(excel_file, index_col=0, engine='openpyxl')
-                
-                # Align indexes: add missing rows safely
-                if df_existing.shape[1] == 0:
-                    # If no columns exist, add a temporary column
-                    df_existing['Temp'] = pd.NA
-                
-                # Add missing rows in df_existing
-                for param in df_new.index:
-                    if param not in df_existing.index:
-                        df_existing.loc[param, :] = pd.NA  # fill all columns with NA
-                
-                # Add missing rows in df_new
-                for param in df_existing.index:
-                    if param not in df_new.index:
-                        df_new.loc[param, 'New_Run'] = pd.NA
-                
-                # Ensure df_new follows the same index order as df_existing
-                df_new = df_new.loc[df_existing.index]
-            
-                # --- Check for existing runs with same key parameters ---
-                overwrite_column = None
-                for col in df_existing.columns:
-                    match = True
-                    for k in key_params:
-                        existing_val = df_existing.at[k, col]
-                        new_val = best_params[k]
-                        
-                        # If either is NA, treat as non-matching
-                        if pd.isna(existing_val) or pd.isna(new_val):
-                            match = False
-                            break
-                        
-                        if existing_val != new_val:
-                            match = False
-                            break
-                    if match:
-                        overwrite_column = col
-                        break
-            
-                # Decide whether to overwrite
-                if overwrite_column:
-                    if best_params['Score'] < df_existing.at['Score', overwrite_column]:
-                        # Overwrite existing column
-                        df_existing[overwrite_column] = df_new['New_Run']
-                    else:
-                        pass
-                else:
-                    # Add as new column
-                    new_col_name = f"Run_{df_existing.shape[1]+1}"
-                    df_existing[new_col_name] = df_new['New_Run']
-                
-                df_updated = df_existing
-                
-            else:
-                # Excel does not exist: save new run
-                df_updated = df_new
-                df_updated.columns = ['Run_1']
-            
-            # Save back to Excel
-            df_updated.to_excel(excel_file, engine='openpyxl')
-            #%%
-    else:
-        test_case = "CO2_GH"
-
-        n_disc = 5
-        n_opt_per_cond = 1
-        Tube_t_flag = True
-        obj = 'mass'
-        print_flag = 1
-        
-        if test_case == "Methanol":
-        
-            """
-            Optimization related parameters/variables
-            """
-            
-            HX_test.set_opt_vars(['D_t_o_inch', 'L_t', 'D_s_inch', 'B', 'n_passes', 'theta', 'BC'])
-            
-            choice_vectors = {
-                                'D_t_o_inch' : [0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5],
-                                'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,        
-                                    29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78, 84, 90, 96, 108, 120],
-                                'n_passes' : [2], # [1,2,4,8]
-                                'theta' : [0,45,60],
-                                'n_parallel' : [1,2,3]}
-            
-            """
-            'D_t_o_inch' : [0.5, 0.75, 1, 1.25, 1.5],
-            'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,
-                                    29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78,
-                                    84, 90, 96, 108, 120]
-            """
-            
-            HX_test.set_choice_vectors(choice_vectors)
-            
-            """
-            Max T and P for pipe thickness computation
-            """
-            
-            # Worst Case
-            P_max_cycle = 10*1e5 # Pa
-            T_max_cycle = 273.15+110 # K 
-            
-            HX_test.set_max_cycle_prop(T_max_cycle = T_max_cycle, p_max_cycle = P_max_cycle)
-            
-            """
-            Thermodynamical parameters : Inlet and Outlet Design States
-            """
-        
-            HX_test.set_inputs(
-                # First fluid
-                fluid_H = 'Methanol',
-                T_su_H = 273.15 + 95, # K
-                P_su_H = 10*1e5, # Pa
-                m_dot_H = 27.8, # kg/s
-        
-                # Second fluid
-                fluid_C = 'Water',
-                T_su_C = 273.15 + 25, # K
-                P_su_C = 5*1e5, # Pa
-                m_dot_C = 68.9, # kg/s  # Make sure to include fluid information
-                )
-        
-            "Constraints Values"
-            Q_dot_cstr = 4.34*1e6
-            DP_h_cstr = 13.2*1e3
-            DP_c_cstr = 4.3*1e3
-        
-            """
-            Parameters Setting
-            """
-        
-            HX_test.set_parameters(
-                                    n_series = 1, # [-]
-                                    # n_parallel = 1, # [-]
-    
-                                    # OPTI -> Oui (regarder le papier pour déterminer ça)
-        
-                                    R_f_T = 0.0002, # (m^2 * K/W)
-                                    R_f_S = 0.00033, # (m^2 * K/W)
-                                    k_wall = 50, # W/(m*K)
-                                    Overdesign = 0,
-                                    
-                                    shell_side = 'H',
-        
-                                    Flow_Type = 'Shell&Tube',
-                                    H_DP_ON = True,
-                                    C_DP_ON = True,
-                                    n_disc = n_disc,
-                                    Tube_t_flag = Tube_t_flag
-                                  )
-        
-            H_Corr = {"1P" : "Kern", "2P" : "auto"}
-            C_Corr = {"1P" : "Gnielinski", "2P" : "VDI"}
-            
-            # H_DP = "Kern"
-            # C_DP = "Konakov"
-            
-            C_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "MSH"}
-            H_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
-            
-            HX_test.set_corr(H_Corr, C_Corr, H_DP, C_DP)
-        
-        elif test_case == "R134a":
-        
-            """
-            Optimization related parameters/variables
-            """
-            
-            HX_test.set_opt_vars(['D_t_o_inch', 'L_t', 'D_s_inch', 'B', 'n_passes', 'theta', 'BC'])
-            
-            choice_vectors = {
-                                'D_t_o_inch' : [0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5],
-                                'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,
-                                    29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78, 84, 90, 96, 108, 120],
-                                'n_passes' : [2], # [1,2,4,8]
-                                'theta' : [60],
-                                'n_parallel' : [1]} # [0,45,60]}
-            
-            """
-            'D_t_o_inch' : [0.5, 0.75, 1, 1.25, 1.5],
-            'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,
-                                    29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78,
-                                    84, 90, 96, 108, 120]
-            """
-            
-            HX_test.set_choice_vectors(choice_vectors)
-            
-            """
-            Max T and P for pipe thickness computation
-            """
-            
-            # Worst Case
-            P_max_cycle = 5*1e5 # Pa
-            T_max_cycle = 273.15+110 # K
-            
-            HX_test.set_max_cycle_prop(T_max_cycle = T_max_cycle, p_max_cycle = P_max_cycle)
-            
-            """
-            Thermodynamical parameters : Inlet and Outlet Design States
-            """
-            
-            HX_test.set_inputs(
-                # First fluid
-                fluid_H = 'Water',
-                T_su_H = 26 + 273.15, # K
-                P_su_H = 5*1e5, # Pa
-                m_dot_H = 5.35, # kg/s
-        
-                # Second fluid
-                fluid_C = 'R134a',
-                h_su_C = PropsSI('H','T', 273.15+7,'Q',0,'R134a')+1, # J/kg
-                P_su_C = PropsSI('P','T', 273.15+7,'Q',0,'R134a'), # Pa
-                m_dot_C = 1.62, # kg/s  # Make sure to include fluid information
-                )
-            
-            "Constraints Values"
-            Q_dot_cstr = 0.313*1e6
-            DP_h_cstr = 8.2*1e3
-            DP_c_cstr = 21.7*1e3
-        
-            """
-            Parameters Setting
-            """
-        
-            HX_test.set_parameters(
-                                    n_series = 1, # [-]
-                                    # OPTI -> Oui (regarder le papier pour déterminer ça)
-        
-                                    R_f_T = 0.000176, # (m^2 * K/W)
-                                    R_f_S =  0.000176, # (m^2 * K/W)
-                                    k_wall = 50, # W/(m*K)
-                                    Overdesign = 0,
-                                    
-                                    shell_side = 'H',
-        
-                                    Flow_Type = 'Shell&Tube',
-                                    H_DP_ON = True,
-                                    C_DP_ON = True,
-                                    n_disc = n_disc, 
-                                    Tube_t_flag = Tube_t_flag
-                                  )
-    
-            H_Corr = {"1P" : "Kern", "2P" : "auto"}
-            C_Corr = {"1P" : "Gnielinski", "2P" : "VDI"}
-    
-            C_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "MSH"}
-            H_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
-            
-            HX_test.set_corr(H_Corr, C_Corr, H_DP, C_DP)
-        
-        elif test_case == "CO2_CD":
-            """
-            Optimization related parameters/variables
-            """
-            
-            HX_test.set_opt_vars(['D_t_o_inch', 'L_t', 'D_s_inch', 'B', 'n_passes', 'theta', 'BC'])
-            
-            choice_vectors = {
-                                'D_t_o_inch' : [0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5],
-                                'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,        
-                                    29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78, 84, 90, 96, 108, 120],
-                                'n_passes' : [1,2,4], # 6,8,10],
-                                'theta' : [0,45,60],
-                                'n_parallel' : [1,2,3]} 
-            
-            """
-            'D_t_o_inch' : [0.5, 0.75, 1, 1.25, 1.5],
-            'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,
-                                    29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78,
-                                    84, 90, 96, 108, 120]
-            """
-            
-            HX_test.set_choice_vectors(choice_vectors)
-            
-            """
-            Max T and P for pipe thickness computation
-            """
-            
-            # Worst Case
-            P_max_cycle = 160*1e5 # Pa
-            T_max_cycle = 273.15+140 # K 
-            
-            HX_test.set_max_cycle_prop(T_max_cycle = T_max_cycle, p_max_cycle = P_max_cycle)
-            
-            """
-            Thermodynamical parameters : Inlet and Outlet Design States
-            """
-            
-            HX_test.set_inputs(
-                # First fluid
-                fluid_H = 'CO2',
-                T_su_H = 289.64, # K
-                P_su_H = 4234404, # Pa
-                m_dot_H = 335.3, # kg/s
-        
-                # Second fluid
-                fluid_C = 'Water',
-                T_su_C = 0.1 + 273.15, # K
-                P_su_C = 5*1e5, # Pa
-                m_dot_C = 2000, # kg/s  # Make sure to include fluid information
-                )
-            
-            "Constraints Values"
-            Q_dot_cstr = 75285944 # 6295150
-            DP_h_cstr = 2*1e5
-            DP_c_cstr = 1*1e5
-        
-            """
-            Parameters Setting
-            """
-        
-            HX_test.set_parameters(
-                                    n_series = 1, # [-]
-    
-                                    # OPTI -> Oui (regarder le papier pour déterminer ça)
-        
-                                    R_f_T = 0.000176, # (m^2 * K/W)
-                                    R_f_S =  0.000176, # (m^2 * K/W)
-                                    k_wall = 50, # W/(m*K)
-                                    Overdesign = 0,
-                                    
-                                    shell_side = 'C',
-        
-                                    Flow_Type = 'Shell&Tube',
-                                    H_DP_ON = True,
-                                    C_DP_ON = True,
-                                    n_disc = 30
-                                  )
-            
-            Corr_H = {"SC" : "Gnielinski", "1P" : "Gnielinski", "2P" : "Thome"}
-            Corr_C = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
-            
-            Corr_H_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "MSH"}
-            Corr_C_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
-            
-            HX_test.set_corr(Corr_H, Corr_C, Corr_H_DP, Corr_C_DP)
-        
-        elif test_case == "CO2_GH":
-            """
-            Optimization related parameters/variables
-            """
-            
-            HX_test.set_opt_vars(['D_t_o_inch', 'L_t', 'D_s_inch', 'B', 'n_passes', 'theta', 'BC'])
-            
-            choice_vectors = {
-                                'D_t_o_inch' : [0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5],
-                                'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,        
-                                    29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78, 84, 90, 96, 108, 120],
-                                'n_passes' : [1], #,2,4,6,8,10],
-                                'theta' : [0,45,60],
-                                'n_parallel' : [1,2,3]}
-            
-            """
-            'D_t_o_inch' : [0.5, 0.75, 1, 1.25, 1.5],
-            'D_s_inch' : [8, 10, 12, 13.25, 15.25, 17.25, 19.25, 21.25, 23.25, 25, 27,
-                                    29, 31, 33, 35, 37, 39, 42, 45, 48, 54, 60, 66, 72, 78,
-                                    84, 90, 96, 108, 120]
-            """
-            
-            HX_test.set_choice_vectors(choice_vectors)
-            
-            """
-            Max T and P for pipe thickness computation
-            """
-            
-            # Worst Case
-            P_max_cycle = 160*1e5 # Pa
-            T_max_cycle = 273.15+140 # K 
-            
-            HX_test.set_max_cycle_prop(T_max_cycle = T_max_cycle, p_max_cycle = P_max_cycle)
-            
-            """
-            Thermodynamical parameters : Inlet and Outlet Design States
-            """
-            
-            HX_test.set_inputs(
-                # First fluid
-                fluid_C = 'CO2',
-                T_su_C = 316.5, # K
-                P_su_C = 12822693, # Pa
-                m_dot_C = 41.85, # kg/s
-        
-                # Second fluid
-                fluid_H = 'Water',
-                T_su_H = 403.15, # K
-                P_su_H = 5*1e5, # Pa
-                m_dot_H = 38.85, # kg/s  # Make sure to include fluid information
-                )
-            
-            "Constraints Values"
-            Q_dot_cstr = 8417198 # 6295150
-            DP_h_cstr = 112284
-            DP_c_cstr = 205160.5
-        
-            """
-            Parameters Setting
-            """
-        
-            HX_test.set_parameters(
-                                    n_series = 1, # [-]
-    
-                                    # OPTI -> Oui (regarder le papier pour déterminer ça)
-        
-                                    R_f_T = 0.000176, # (m^2 * K/W)
-                                    R_f_S =  0.000176, # (m^2 * K/W)
-                                    k_wall = 50, # W/(m*K)
-                                    Overdesign = 0,
-                                    
-                                    shell_side = 'H',
-        
-                                    Flow_Type = 'Shell&Tube',
-                                    H_DP_ON = True,
-                                    C_DP_ON = True,
-                                    n_disc = 30
-                                  )
-            
-            Corr_H = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
-            Corr_C = {"SC" : "Gnielinski", "1P" : "Gnielinski", "2P" : "VDI"}
-            
-            Corr_C_DP = {"SC" : "Konakov", "1P" : "Konakov", "2P" : "MSH"}
-            Corr_H_DP = {"SC" : "Kern", "1P" : "Kern", "2P" : "auto"}
-            
-            HX_test.set_corr(Corr_H, Corr_C, Corr_H_DP, Corr_C_DP)
-        
-        """
-        Bounds and Constraints
-        """
-        
-        bounds = {
-                    "L_t" : [1,15], # 10],
-                    "D_t_o_inch" : [choice_vectors['D_t_o_inch'][0], choice_vectors['D_t_o_inch'][-1]],
-                    "D_s_inch" : [choice_vectors['D_s_inch'][0], choice_vectors['D_s_inch'][-1]],
-                    "n_passes" : [choice_vectors['n_passes'][0], choice_vectors['n_passes'][-1]],
-                    "theta" : [choice_vectors['theta'][0], choice_vectors['theta'][-1]],
-                    "BC" : [15, 45]
-                    }
-        
-        HX_test.set_bounds(bounds)
-        HX_test.set_constraints(Q_dot = Q_dot_cstr, DP_h = DP_h_cstr, DP_c = DP_c_cstr)
-        
-        import time
-        
-        times = []
-        
-        for i in range(n_opt_per_cond):
-            print(f"Opt {i+1}/{n_opt_per_cond}")
-
-            t0 = time.perf_counter()
-            
-            # Run your optimization
-            global_best_position, global_best_score, best_particle = HX_test.opt_size(
-                n_particles=n_part,
-                max_iter=max_iter,
-                obj=obj,
-                print_flag = print_flag
-            )
-            
-            elapsed = time.perf_counter() - t0
-            
-            times.append(elapsed)
             

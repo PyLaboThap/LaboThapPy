@@ -200,6 +200,20 @@ class AxialTurbineMeanLineDesign(object):
             skipped: another stage may have changed the shared state since the last call
             (the former T1 cache skipped 0 updates in practice). Returns True.
             """
+            # 2026-12-16: never give CoolProp a pressure <= 0 (or NaN). A failed HEOS flash with
+            # p <= 0 leaves the HEOS AbstractState unable to solve some valid (h, s) and (p, s)
+            # states afterwards (CoolProp; CO2 at 120-150 bar, measured in
+            # tmp/numerics_2026-12-16/hs_shared_state3.py). This AbstractState is shared by all the
+            # stages of the process: valid designs of the next particles failed ('Error in stages')
+            # and test_stage_hs_states_match_heos failed after other tests.
+            if CP_INPUTS == CP.HmassP_INPUTS:
+                p_input = b
+            elif CP_INPUTS == CP.PSmass_INPUTS or CP_INPUTS == CP.PT_INPUTS:
+                p_input = a
+            else:
+                p_input = 1.0   # inputs without pressure
+            if not p_input > 0:
+                raise ValueError(f"pressure <= 0 or NaN given to the fluid state: {p_input}")
             try:
                 if CP_INPUTS == CP.HmassSmass_INPUTS and self.p_last is not None:
                     # The tables do not accept (h, s): Newton on the pressure with (p, s) inputs.
@@ -215,6 +229,9 @@ class AxialTurbineMeanLineDesign(object):
                             converged = True
                             break
                         p = p + self.AS_tab.rhomass()*dh
+                        if not p > 0:
+                            # 2026-12-16: Newton step to p <= 0: exact HEOS (h, s) state instead
+                            raise ValueError("Newton on (p, s): pressure <= 0")
                     if not converged:
                         raise ValueError("Newton on (p, s) not converged")
                     self.AS = self.AS_tab
@@ -338,6 +355,9 @@ class AxialTurbineMeanLineDesign(object):
         Uses the residual sum(|(x-g)/g|) like your profiler loop.
         tol: residual tolerance; None -> params 'fp_tol' (default 1e-4; was 1e-6, speed-up 2026-12-15:
         eta_is changes by less than 1e-4 on the TCO2 test particles).
+        T25 (2026-12-16): raises RuntimeError when the residual is still above tol after max_iter
+        iterations (was: returned the last iterate silently). The callers catch it and reject the
+        design (obj = 10000), as the ISRE model does.
         """
         if tol is None:
             tol = self.params.get('fp_tol', 1e-4)
@@ -348,7 +368,8 @@ class AxialTurbineMeanLineDesign(object):
             if res <= tol:
                 return g, it + 1
             x = mixer.step(x, g)
-        return x, max_iter
+        raise RuntimeError(f"blade row fixed point not converged in {max_iter} iterations "
+                           f"(residual {res:.2e} > {tol:.1e})")
         
     # ---------------- Data Handling ----------------------------------------------------------------------
     
@@ -636,9 +657,13 @@ class AxialTurbineMeanLineDesign(object):
         }
             
     # ---------------- Loss Models ------------------------------------------------------------------------
-    def compute_stator_t_max(self, stage):
+    def compute_stator_t_max(self, stage, vel_tri=None):
         """
         Stator blade thickness from the steady gas-bending stress at the blade root.
+
+        vel_tri: velocity triangle of the blade row (dict with vu1, vu2, alpha1, alpha2); default
+        self.Vel_Tri (repeating stage). T55 (2026-12-16): the last (de-swirl) stator passes
+        self.Vel_Tri_Last_Stage (it used the repeating-stage triangle: wrong force and camber).
 
         T19 + T54 (2026-12-15). Method (Saravanamuttoo z-correlation, as before):
           - tangential force per blade:  F_u = mdot * |vu2 - vu1| / N_blade              [N]
@@ -663,8 +688,10 @@ class AxialTurbineMeanLineDesign(object):
         h = stage.h_blade_S
         Nbl = stage.n_blade_S
         mdot = self.inputs['mdot']
-        vu1 = self.Vel_Tri['vu1']
-        vu2 = self.Vel_Tri['vu2']
+        if vel_tri is None:
+            vel_tri = self.Vel_Tri
+        vu1 = vel_tri['vu1']
+        vu2 = vel_tri['vu2']
 
         # --- allowable stress [Pa] ---
         sigma_yield = self.params.get('sigma_yield', 450e6)
@@ -672,7 +699,7 @@ class AxialTurbineMeanLineDesign(object):
         sigma_allow = sigma_yield / safety_factor
 
         # --- camber angle [deg] for the B, n interpolation ---
-        xhi = abs(180.0 * (self.Vel_Tri["alpha1"] - self.Vel_Tri["alpha2"]) / np.pi)
+        xhi = abs(180.0 * (vel_tri["alpha1"] - vel_tri["alpha2"]) / np.pi)
 
         # ----- interpolate B and n ONCE -----
         B_values  = np.array([951.083, 904.889, 829.035, 753.251, 665.223, 568.022, 461.654, 359.362, 273.379])
@@ -988,7 +1015,8 @@ class AxialTurbineMeanLineDesign(object):
         stage.pitch_S = stage.chord_S/self.solidityStator
         stage.n_blade_S = round(2*np.pi*self.r_m/stage.pitch_S)
         
-        self.compute_stator_t_max(stage)
+        # T55 (2026-12-16): triangle of the last stage (was the repeating-stage triangle)
+        self.compute_stator_t_max(stage, self.Vel_Tri_Last_Stage)
         
         # 5) Loss model
         

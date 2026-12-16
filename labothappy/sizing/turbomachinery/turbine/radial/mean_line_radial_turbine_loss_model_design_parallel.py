@@ -384,7 +384,9 @@ class RadialTurbineMeanLineDesign(object):
                         
             self.update_total_AS(CP.HmassSmass_INPUTS, h05, self.static_states['S'][4], 5)  
 
-            f1 = ((h5 - self.rotor_losses['Dh_tot']) - h5_is)/h5_is
+            # T31 (2026-12-16): relative to the isentropic total-to-static drop h04 - h5_is (> 0);
+            # was / h5_is (~0 or < 0 depending on the CoolProp reference state)
+            f1 = ((h5 - self.rotor_losses['Dh_tot']) - h5_is)/(self.total_states['H'][3] - h5_is)
             f2 = (self.A5 - np.pi*(r5t**2 - r5h**2)*(1.0 - BK5))/self.A5
             f3 = ((r5**2) - 0.5*(r5t**2 + r5h**2))/r5**2
             
@@ -392,12 +394,20 @@ class RadialTurbineMeanLineDesign(object):
 
         x0 = [self.static_states['H'][3]*1e-5, self.params['r5t_guess'], self.params['r4_guess']]
 
-        self.AS.update(CP.PQ_INPUTS, self.inputs['p_ex'], 0.5)
-
-        h_sat = self.AS.hmass()
+        # T31 (2026-12-16): lower bound of h5 = isentropic outlet h(p_ex, s4) (h5 = h5_is + losses),
+        # raised to the saturated vapour when p_ex is below the critical pressure (the rotor losses
+        # need gamma5 and the speed of sound: single-phase exit). Was h(p_ex, Q = 0.5) * 1.01: PQ
+        # fails above the critical pressure, and 1.01 h is not a margin when h <= 0.
+        self.AS.update(CP.PSmass_INPUTS, self.inputs['p_ex'], self.static_states['S'][3])
+        h5_low = self.AS.hmass()
+        if self.inputs['p_ex'] < self.AS.p_critical():
+            self.AS.update(CP.PQ_INPUTS, self.inputs['p_ex'], 1.0)
+            h5_low = max(h5_low, self.AS.hmass())
+        h5_up = self.static_states['H'][3]
+        h5_low = h5_low + 1e-4*(h5_up - h5_low)   # off the bound state itself (saturation line)
 
         bounds = [
-            (h_sat*1.01*1e-5, self.static_states['H'][3] * 1e-5),
+            (h5_low*1e-5, h5_up*1e-5),
             (0.01, 1),
             (0.011, 1),
         ]
@@ -426,11 +436,12 @@ class RadialTurbineMeanLineDesign(object):
 
         "2) -------- (3) Stator Outlet ------------------------"
         
-        def system_MB_stator(x):
+        def system_MB_stator(x, n_fixed=None):
             h3 = x[0]*1e5
             s3 = x[1]*1e3
             rho_th = x[2]*1e2
-            n_s = x[3]
+            # T30 (2026-12-16): n_s = x[3] (continuous) in the first solve, n_fixed (integer) in the second
+            n_s = x[3] if n_fixed is None else n_fixed
                           
             # Params : From Aungier's rule
                      
@@ -441,7 +452,9 @@ class RadialTurbineMeanLineDesign(object):
             t3_c_ratio = 0.025
             tmax_c_ratio = 0.06
             
-            self.n_blades_S = n_s = round(n_s)
+            # T30: no rounding inside the solve (rounding made the L-BFGS-B problem non-smooth:
+            # finite-difference gradient 0 or a jump)
+            self.n_blades_S = n_s
             
             self.params['pitch_S'] = S3 = 2*np.pi*self.params['r3']/n_s
             self.params['chord_S'] = c = S3/S3_c_ratio
@@ -526,8 +539,22 @@ class RadialTurbineMeanLineDesign(object):
             ]
             
         # Call minimize (trust-constr works well with bounds, but L-BFGS-B is simpler)
-        self.sol_stator1 = minimize(system_MB_stator, x0, method='L-BFGS-B', bounds=bounds,
+        # T30 (2026-12-16): 1) blade count continuous; 2) nearest integer inside its bounds, the 3
+        # other unknowns solved again with this blade count fixed
+        self.sol_stator1_continuous = minimize(system_MB_stator, x0, method='L-BFGS-B', bounds=bounds,
                        options={'ftol': self.solver_tol, 'gtol': self.solver_tol})
+        n_int = int(np.clip(round(self.sol_stator1_continuous.x[3]),
+                            np.ceil(bounds[3][0]), np.floor(bounds[3][1])))
+        if abs(self.sol_stator1_continuous.x[3] - n_int) < 1e-9:
+            # already an integer (often the bound 2 n_blades_R): no second solve (it would start
+            # at its optimum and L-BFGS-B would stop with 'ABNORMAL' in the line search)
+            self.sol_stator1 = self.sol_stator1_continuous
+        else:
+            self.sol_stator1 = minimize(system_MB_stator, self.sol_stator1_continuous.x[:3], args=(n_int,),
+                           method='L-BFGS-B', bounds=bounds[:3],
+                           options={'ftol': self.solver_tol, 'gtol': self.solver_tol})
+        # states of the solution (the last call of minimize can be a finite-difference point)
+        system_MB_stator(self.sol_stator1.x[:3], n_int)
         
         # # Check result
         # if sol.success:
@@ -619,6 +646,10 @@ class RadialTurbineMeanLineDesign(object):
 
             if change < rel_tol:
                 self.Dh0_converged = True
+                if not self.solver_residuals_ok:
+                    # T25 (2026-12-16): rotor / stator-inlet solve of the final pass not converged
+                    self.W_dot = 0
+                    return 1000
                 return obj
 
             # New Euler work for the next pass
@@ -747,6 +778,19 @@ class RadialTurbineMeanLineDesign(object):
 
         self.exit_loss = self.inputs['mdot']*(self.Vel_Tri_R['v5']**2)/2        
         
+        # T25 (2026-12-16): residuals of the rotor and stator-inlet solves of this pass
+        # ('success' alone: L-BFGS-B reports success when it stops, whatever the residual).
+        # Rotor: sum of squared relative residuals < 'solver_fun_tol' (default 1e-8);
+        # stator inlet density: relative error < 1e-6. Checked by design_system on the FINAL pass
+        # only (an intermediate Dh0 pass may stop at ~5e-6 and the final pass converge).
+        # The stator closure (sol_stator1) keeps the 'success' check only: its residual never
+        # reaches 0 (T56, open).
+        fun_tol = self.params.get('solver_fun_tol', 1e-8)
+        rotor_ok = self.sol_rotor.fun < fun_tol
+        rho2_error = abs(self.sol_stator2.fun[0])/self.sol_stator2.x[0]
+        self.solver_residuals_ok = rotor_ok and rho2_error < 1e-6
+        self.stator_residual = self.sol_stator1.fun
+
         if self.sol_rotor.success and self.sol_stator1.success and self.sol_stator2.success:
             if self.static_states['S'][4] <= self.static_states['S'][0] or self.static_states['S'][4] <= self.static_states['S'][2] or self.static_states['S'][2] <= self.static_states['S'][0]:
                 obj = 1000
@@ -860,7 +904,11 @@ class RadialTurbineMeanLineDesign(object):
             tqdm.write(f"Iteration {self.pso_iteration:3d} | best objective {self.pso_best_obj:.5f} | "
                        f"best of this iteration {best_now:.5f} | successful designs {n_valid}/{len(costs)}")
 
-    def design(self, verbose=True):
+    def design(self, n_particles=10, max_iter=50, verbose=True):
+        """Sequential PSO (one process). n_particles: swarm size; max_iter: maximum number of PSO
+        iterations (2026-12-16: was fixed to 2 inside the function, a test value; now an argument
+        with the default of design_parallel). Stop earlier when the best cost changes by less
+        than ftol = 1e-3 (relative) during 3 iterations."""
         bounds = (np.array([
             self.params['psi_bounds'][0],
             self.params['phi_bounds'][0],
@@ -888,14 +936,13 @@ class RadialTurbineMeanLineDesign(object):
         # Stop: the best cost changes by less than ftol (relative) during ftol_iter = 3 iterations
         # (former patience), or max_iter iterations.
         optimizer = ps.single.GlobalBestPSO(
-            n_particles=10,
+            n_particles=n_particles,
             dimensions=5,
             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
             bounds=bounds,
             ftol=1e-3,
             ftol_iter=3,
         )
-        max_iter = 2
 
         # Display of the objective at each iteration (report_pso_iteration)
         self.pso_verbose = verbose
