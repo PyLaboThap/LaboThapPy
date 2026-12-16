@@ -247,6 +247,25 @@ class AxialCPMLEtaDesign(object):
         
         return 
     
+    def compressor_solidity(self, alpha_in, alpha_out):
+        """
+        Solidity sigma = c/s of a compressor row (2026-12-16r, Basile: "utilise D_eq pour le dimensionnement
+        compresseur"): Lieblein's D_eq at design (1959, eq. 13, zero incidence) set to params['D_eq_design']
+        (default 1.7) and solved for sigma:
+            sigma = 0.61 cos^2 a_in |tan a_in - tan a_out| / (D cos a_in / cos a_out - 1.12)
+        bounded by Lieblein's cascade data [params['sigma_min'], params['sigma_max']] (default [0.5, 1.5]):
+        below sigma_min -> sigma_min (D_eq then below the target); above sigma_max, or target unreachable
+        (D cos a_in / cos a_out <= 1.12) -> ValueError. alpha_in, alpha_out [rad] from axial (relative for a rotor).
+        """
+        D = self.params.get('D_eq_design', 1.7)
+        den = D*np.cos(alpha_in)/np.cos(alpha_out) - 1.12
+        if den <= 0:
+            raise ValueError(f"compressor row: D_eq = {D} unreachable (inlet {np.degrees(alpha_in):.1f} deg, outlet {np.degrees(alpha_out):.1f} deg)")
+        sigma = 0.61*np.cos(alpha_in)**2*abs(np.tan(alpha_in) - np.tan(alpha_out))/den
+        if sigma > self.params.get('sigma_max', 1.5):
+            raise ValueError(f"compressor row: solidity {sigma:.3f} > {self.params.get('sigma_max', 1.5)} needed for D_eq = {D}")
+        return max(sigma, self.params.get('sigma_min', 0.5))
+
     def computeBladeRow(self,stage,row_type):
         if row_type == 'S': # Stator
             hin = stage.static_states['H'][2]
@@ -314,8 +333,10 @@ class AxialCPMLEtaDesign(object):
         # "------------- 2) Velocity Triangle Computation (+ Solodity) -------------------------------------" 
         self.computeVelTriangle()
         
-        self.solidityStator = 2*np.cos(self.Vel_Tri['alpha2'])/np.cos(self.Vel_Tri['alpha1'])*np.sin(abs(self.Vel_Tri['alpha2']-self.Vel_Tri['alpha1']))/self.params['Zweifel']
-        self.solidityRotor  = 2*np.cos(self.Vel_Tri['beta3'])/np.cos(self.Vel_Tri['beta2'])*np.sin(abs(self.Vel_Tri['beta3']-self.Vel_Tri['beta2']))/self.params['Zweifel']
+        # 2026-12-16r: solidity c/s of each row from Lieblein's D_eq at design (see compressor_solidity), stator
+        # alpha2 -> alpha3, rotor beta1 -> beta2; was the Zweifel solidity (turbine criterion). Pitch = chord / solidity.
+        self.solidityStator = self.compressor_solidity(self.Vel_Tri['alpha2'], self.Vel_Tri['alpha3'])
+        self.solidityRotor  = self.compressor_solidity(self.Vel_Tri['beta1'], self.Vel_Tri['beta2'])
         
         # "------------- 3) Guess u from vMax (subsonic flow)  ---------------------------------------------" 
         
@@ -428,8 +449,8 @@ class AxialCPMLEtaDesign(object):
         self.omega_RPM = self.omega_rads*60/(2*np.pi) 
 
         for i in range(self.nStages):
-              self.pitch[i][0] = self.solidityStator*self.cord[i][0]
-              self.pitch[i][1] = self.solidityRotor*self.cord[i][1]
+              self.pitch[i][0] = self.cord[i][0]/self.solidityStator   # c/s (2026-12-16q)
+              self.pitch[i][1] = self.cord[i][1]/self.solidityRotor   # c/s (2026-12-16q)
 
               self.n_blade[i][0] = round(2*np.pi*self.r_m/self.pitch[i][0])
               self.n_blade[i][1] = round(2*np.pi*self.r_m/self.pitch[i][1])
@@ -455,14 +476,14 @@ if case_study == 'Cuerva':
         p0_su = 1009*1e3, # Pa
         T0_su = 273.15 + 182.3, # K
         p_ex = 2493*1e3, # Pa
-        psi = 1, # [-] # 0.25
-        phi = 0.35, # [-]
+        psi = 0.4, # [-] (2026-12-16r: was 1, D_eq = 1.7 unreachable) # 0.25
+        phi = 0.65, # [-] (2026-12-16r: was 0.35, stator inlet 65 deg: D_eq = 1.7 unreachable)
         R = 0.5, # [-] # 0.875
         Mmax = 0.8 # [-]
         )
     
     Comp.set_parameters(
-        Zweifel = 0.8, # [-]
+        Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
         Re_min = 5e5, # [-]
         AR_min = 1, # [-]
         r_hub_tip_max = 0.95, # [-]
@@ -479,14 +500,14 @@ elif case_study == 'Zorlu':
         p0_su = 468.4*1e3, # Pa
         T0_su = 273.15 + 138.3, # K
         p_ex = 1149*1e3, # Pa
-        psi = 1, # [-]
-        phi = 0.35, # [-]
+        psi = 0.4, # [-] (2026-12-16r: was 1, D_eq = 1.7 unreachable)
+        phi = 0.65, # [-] (2026-12-16r: was 0.35, stator inlet 65 deg: D_eq = 1.7 unreachable)
         R = 0.5, # [-]
         Mmax = 0.8 # [-]
         )
     
     Comp.set_parameters(
-        Zweifel = 0.8, # [-]
+        Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
         Re_min = 5e5, # [-]
         AR_min = 1, # [-]
         r_hub_tip_max = 0.95, # [-]

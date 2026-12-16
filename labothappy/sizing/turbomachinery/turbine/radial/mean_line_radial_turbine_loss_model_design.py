@@ -299,12 +299,16 @@ class RadialTurbineMeanLineDesign(object):
 
         "2) -------- (3) Stator Outlet ------------------------"
         
-        def system_MB_stator(x, n_fixed=None):
+        # T56 (2026-12-16g): stator blade count fixed by Aungier's rule, n_S = n_R + 3 (Aqel 2023, Table
+        # 5.1); no longer a solver unknown (T30 had freed it: it went to a bound, as the throat Mach
+        # target could not be met). The throat Mach is a result (no target), checked < 1.
+        self.n_blades_S = int(round(self.n_blades_R)) + 3
+
+        def system_MB_stator(x):
             h3 = x[0]*1e5
             s3 = x[1]*1e3
             rho_th = x[2]*1e2
-            # T30 (2026-12-16): n_s = x[3] (continuous) in the first solve, n_fixed (integer) in the second
-            n_s = x[3] if n_fixed is None else n_fixed
+            n_s = self.n_blades_S
                           
             # Params : From Aungier's rule
                      
@@ -315,9 +319,6 @@ class RadialTurbineMeanLineDesign(object):
             t3_c_ratio = 0.025
             tmax_c_ratio = 0.06
             
-            # T30: no rounding inside the solve (rounding made the L-BFGS-B problem non-smooth:
-            # finite-difference gradient 0 or a jump)
-            self.n_blades_S = n_s
             
             self.params['pitch_S'] = S3 = 2*np.pi*self.params['r3']/n_s
             self.params['chord_S'] = c = S3/S3_c_ratio
@@ -328,18 +329,19 @@ class RadialTurbineMeanLineDesign(object):
             
             self.update_static_AS(CP.HmassSmass_INPUTS, h3, s3, 3)
 
-            p3 = self.static_states['P'][3]
+            # T56 (1): state 3 is index 2 (was index 3 = station 4, so s3 had no effect)
+            p3 = self.static_states['P'][2]
             
             self.Vel_Tri_S['vu3'] = self.Vel_Tri_R['vu4']*self.params['r4']/self.params['r3']
-            self.Vel_Tri_S['vm3'] = self.inputs['mdot']/(2*np.pi*self.params['r3']*self.params['b3']*self.static_states['D'][3])
+            self.Vel_Tri_S['vm3'] = self.inputs['mdot']/(2*np.pi*self.params['r3']*self.params['b3']*self.static_states['D'][2])
             self.Vel_Tri_S['v3'] = v3 = np.sqrt(self.Vel_Tri_S['vm3']**2 + self.Vel_Tri_S['vu3']**2)
             self.Vel_Tri_S['alpha3'] = alpha3 = np.arctan(self.Vel_Tri_S['vu3']/self.Vel_Tri_S['vm3'])
     
             # Rodgers correlation for stator loss (1967)
             # Stator Reynolds number (T5, 2026-12-15): rho v b / mu, all at the static state 3
             # (was v3*b3/mu2: no density, viscosity at state 2)
-            rho3 = self.static_states['D'][3]
-            mu3 = self.static_states['V'][3]
+            rho3 = self.static_states['D'][2]
+            mu3 = self.static_states['V'][2]
             self.Re_3 = Re_3 = rho3*v3*self.params['b3']/mu3
             self.losses['Dh_S_nozzle'] = nozzle_losses(v3, Re_3, alpha3, S3, c, self.params['b3'])
             
@@ -349,7 +351,7 @@ class RadialTurbineMeanLineDesign(object):
             p03 = self.AS.p()
             
             self.update_total_AS(CP.HmassP_INPUTS, self.total_states['H'][1], p03, 3)
-            h3_new = self.total_states['H'][3] - (self.Vel_Tri_S['v3']**2)/2 
+            h3_new = self.total_states['H'][2] - (self.Vel_Tri_S['v3']**2)/2 
                 
             self.update_static_AS(CP.HmassSmass_INPUTS, h3_new, self.total_states['S'][2], 3)
         
@@ -359,10 +361,10 @@ class RadialTurbineMeanLineDesign(object):
 
             # r_th, rho_th
             alpha_th = np.arctan((self.params['r3']/r_th)*(rho_th/self.static_states['D'][2])*np.tan(self.Vel_Tri_S['alpha3']))
-            # o_th = S3*np.cos(alpha_th)
-            
-            BK = n_s*tmax
-            A_th = (2*np.pi*r_th - BK) * self.params['b3']
+            # T56 (2): throat opening and area normal to the flow (Aqel 2023 eq. 5.61-5.62); was the
+            # full annulus (2 pi r_th - n_s t_max) b3, i.e. the radial velocity only
+            o_th = S3*np.cos(alpha_th)
+            A_th = n_s*o_th*self.params['b3']
             v_th = self.inputs['mdot']/(rho_th*A_th)
             
             h_th = self.total_states['H'][2] - v_th**2 / 2
@@ -376,13 +378,12 @@ class RadialTurbineMeanLineDesign(object):
             f1 = ((h3 - h3_new)/h3_new)**2
             f2 = ((p3 - self.static_states['P'][2])/self.static_states['P'][2])**2
             f3 = ((rho_th - self.AS.rhomass())/self.AS.rhomass())**2
-            f4 = ((self.M_th - self.params['Mth_target'])/self.params['Mth_target'])**2   # Mach at throat = target
             
-            return np.sum(np.array([f1, f2, f3, 100*f4]))
+            return np.sum(np.array([f1, f2, f3]))
 
         # Initial guess
         # x0 = [self.static_states['H'][3] * 1e-5, self.static_states['P'][3] * 1e-5 * 1.5,  self.static_states['D'][3] * 1e-2, self.n_blades_R + 3]
-        x0 = [self.static_states['H'][3] * 1e-5, self.total_states['S'][1] * 1e-3,  self.static_states['D'][3] * 1e-2, self.n_blades_R + 3]
+        x0 = [self.static_states['H'][3] * 1e-5, self.total_states['S'][1] * 1e-3,  self.static_states['D'][3] * 1e-2]
         
         # Bounds (in minimize, you need a sequence of (low, high) tuples)
         
@@ -390,34 +391,20 @@ class RadialTurbineMeanLineDesign(object):
             bounds = [
                 (self.static_states['H'][3] * 1e-5, self.total_states['H'][1] * 1e-5),
                 (self.total_states['S'][1] * 1e-3, self.total_states['S'][1] * 1e-3* 1.05),
-                (self.static_states['D'][3] * 1e-2 * 0.5, self.static_states['D'][0] * 1e-2 * 2),
-                (self.n_blades_R, self.n_blades_R * 2)
+                (self.static_states['D'][3] * 1e-2 * 0.5, self.static_states['D'][0] * 1e-2 * 2)
             ]
         else:
             bounds = [
                 (self.static_states['H'][3] * 1e-5, self.total_states['H'][1] * 1e-5),
                 (self.total_states['S'][1] * 1e-3, self.total_states['S'][3] * 1e-3),
-                (self.static_states['D'][3] * 1e-2 * 0.5, self.static_states['D'][0] * 1e-2 * 2),
-                (self.n_blades_R, self.n_blades_R * 2)
+                (self.static_states['D'][3] * 1e-2 * 0.5, self.static_states['D'][0] * 1e-2 * 2)
             ]
             
-        # Call minimize (trust-constr works well with bounds, but L-BFGS-B is simpler)
-        # T30 (2026-12-16): 1) blade count continuous; 2) nearest integer inside its bounds, the 3
-        # other unknowns solved again with this blade count fixed
-        self.sol_stator1_continuous = minimize(system_MB_stator, x0, method='L-BFGS-B', bounds=bounds,
+        # T56: 3 unknowns (h3, s3, rho_th) for 3 equations, n_S fixed
+        self.sol_stator1 = minimize(system_MB_stator, x0, method='L-BFGS-B', bounds=bounds,
                        options={'ftol': 1e-10, 'gtol': 1e-10})
-        n_int = int(np.clip(round(self.sol_stator1_continuous.x[3]),
-                            np.ceil(bounds[3][0]), np.floor(bounds[3][1])))
-        if abs(self.sol_stator1_continuous.x[3] - n_int) < 1e-9:
-            # already an integer (often the bound 2 n_blades_R): no second solve (it would start
-            # at its optimum and L-BFGS-B would stop with 'ABNORMAL' in the line search)
-            self.sol_stator1 = self.sol_stator1_continuous
-        else:
-            self.sol_stator1 = minimize(system_MB_stator, self.sol_stator1_continuous.x[:3], args=(n_int,),
-                           method='L-BFGS-B', bounds=bounds[:3],
-                           options={'ftol': 1e-10, 'gtol': 1e-10})
         # states of the solution (the last call of minimize can be a finite-difference point)
-        system_MB_stator(self.sol_stator1.x[:3], n_int)
+        system_MB_stator(self.sol_stator1.x)
         
         # # Check result
         # if sol.success:
@@ -487,8 +474,8 @@ class RadialTurbineMeanLineDesign(object):
         Results: self.W_dot [W], self.eta_is (total-to-static) and self.Dh0_converged.
         T25 (2026-12-16): the rotor and stator-inlet solves of the final pass are checked
         (check_solvers): RuntimeError if they did not converge (were never checked). The residual of
-        the stator closure (system_MB_stator) is stored in self.stator_residual and printed: it is
-        not used to reject the design (see T56 in the review: it never reaches 0).
+        the stator closure (system_MB_stator) is stored in self.stator_residual; since T56
+        (2026-12-16g) a closure not converged or a throat Mach >= 1 raises RuntimeError too.
         """
         # First guess of the specific work [J/kg]: requested power / mass flow
         self.Dh0 = self.inputs['W_dot']/self.inputs['mdot']
@@ -518,6 +505,16 @@ class RadialTurbineMeanLineDesign(object):
         self.check_solvers()
         return
 
+    def max_Mach(self):
+        """
+        2026-12-16h (Basile: "Disqualifie les designs avec M > 0.9", option "Relatifs + col"): largest
+        of M4_rel, M5_rel, M5 and M_th (self.M_max_design, self.M_max_where) <= params['M_max'] (default
+        0.9). The absolute Mach numbers at the stator outlet / rotor inlet (M3, M4) are not limited.
+        """
+        values = {'M4_rel': self.M4_rel, 'M5_rel': self.M5_rel, 'M5': self.M5, 'M_th': self.M_th}
+        self.M_max_where = max(values, key=values.get)
+        return float(values[self.M_max_where])
+
     def check_solvers(self):
         """T25 (2026-12-16): check the solves of the last design pass.
 
@@ -527,8 +524,9 @@ class RadialTurbineMeanLineDesign(object):
           |rho2 - rho2_calc| / rho2 < 1e-6.
         RuntimeError otherwise. 'success' alone is not used: L-BFGS-B reports success when it
         stops, whatever the residual.
-        The stator closure residual (sum of 4 squared relative terms incl. 100 x the throat Mach
-        term) is stored in self.stator_residual and printed when above solver_fun_tol (T56).
+        - stator closure (system_MB_stator, sum of 3 squared relative residuals, T56 2026-12-16g):
+          converged when sol_stator1.fun < solver_fun_tol (stored in self.stator_residual); throat
+          Mach self.M_th < 1 (subsonic throat, Aqel 2023).
         """
         fun_tol = self.params.get('solver_fun_tol', 1e-8)
 
@@ -544,8 +542,15 @@ class RadialTurbineMeanLineDesign(object):
 
         self.stator_residual = self.sol_stator1.fun
         if self.stator_residual > fun_tol:
-            print(f"WARNING: stator closure residual {self.stator_residual:.2e} "
-                  f"(throat mass balance / pressure not satisfied, T56)")
+            raise RuntimeError(f"stator closure not converged: residual {self.stator_residual:.2e} "
+                               f"> {fun_tol:.1e} ({self.sol_stator1.message})")
+        if self.M_th >= 1:
+            raise RuntimeError(f"stator throat choked: M_th = {self.M_th:.3f} >= 1")
+        # 2026-12-16h: Mach limit (relative rotor Mach numbers, rotor outlet, stator throat)
+        self.M_max_design = self.max_Mach()
+        if self.M_max_design > self.params.get('M_max', 0.9):
+            raise RuntimeError(f"Mach number above M_max: {self.M_max_where} = {self.M_max_design:.3f} "
+                               f"> {self.params.get('M_max', 0.9)}")
         return
 
     def _design_one_pass(self):    
@@ -660,7 +665,6 @@ if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when execu
         r5_r4_ratio = 0.5, # [-] : Iterate
         r5h_r5t_ratio = 0.3, # [-] : Iterate
         S_b4_ratio = 1.05, # flow path length to blade height ratio -> from 1 to 2 depending on the app, 1.05 max for CO2
-        Mth_target = 0.4, # [-]
         t_TE_c_S_max = 0.02, # [-]
         t_TE_S = 5*1e-4, # [m]
         cl_a = 0.4*1e-3, # [m] : Axial clearance

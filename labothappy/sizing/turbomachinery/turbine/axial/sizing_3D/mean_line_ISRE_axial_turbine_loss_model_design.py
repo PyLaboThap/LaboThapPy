@@ -7,6 +7,7 @@ from correlations.turbomachinery.aungier_axial_turbine import aungier_loss_model
 
 from CoolProp.CoolProp import PropsSI
 from scipy.optimize import fsolve, minimize, differential_evolution, least_squares, root
+from scipy.optimize import brentq
 import pyswarms as ps
 
 import CoolProp.CoolProp as CP
@@ -748,7 +749,7 @@ class AxialTurbineMeanLineDesign(object):
         stage.AR_S = stage.h_blade_S/stage.chord_S
 
         stage.pitch_S = stage.chord_S/self.solidityStator
-        stage.n_blade_S = round(2*np.pi*self.r_m/stage.pitch_S)
+        stage.n_blade_S = 2*np.pi*self.r_m/stage.pitch_S   # continuous in the fixed point (2026-12-16l)
 
         self.compute_stator_t_max(stage)
 
@@ -756,14 +757,14 @@ class AxialTurbineMeanLineDesign(object):
         
         camber = self.Vel_Tri['alpha2'] - self.Vel_Tri['alpha1']
         
-        R_c = 2*np.sin(abs(camber)/2)*stage.chord_S # Geometrical estimation of blade curvature radius
+        R_c = self.curvature_radius(stage.chord_S, camber) # circular arc (2026-12-16l)
                 
         stage.M1_S = self.Vel_Tri['v1']/stage.static_states['A'][1]
         stage.M2_S = self.Vel_Tri['v2']/stage.static_states['A'][2]
         
-        beta_g = 0.5*(self.Vel_Tri['alpha1'] + self.Vel_Tri['alpha2'])*180/np.pi 
+        beta_g = np.degrees(self.gauging_angle_salah(self.Vel_Tri['alpha2'], stage.M2_S, stage.pitch_S, R_c, 'S'))   # T45 (2026-12-16k) 
         
-        stage.t_TE_S = self.params['t_TE_o']*stage.pitch_S * np.cos(self.Vel_Tri['alpha2'])/(1+self.params['t_TE_o'])  
+        stage.t_TE_S = self.params['t_TE_o']*stage.pitch_S*np.sin(np.radians(beta_g))   # t/o ratio, o of draft k (2026-12-16l)  
         
         stage.Y_vec_S = aungier_loss_model(self.Vel_Tri['alpha1'], self.Vel_Tri['alpha2'], beta_g, self.Vel_Tri['alpha1'], stage.chord_S, 
                                0, self.params['D_lw'], self.params['e_blade'], stage.h_blade_S, stage.static_states['V'][2], 
@@ -855,12 +856,12 @@ class AxialTurbineMeanLineDesign(object):
                            
             camber = stage.disc_Vel_Tri_S['alpha2'][i] - stage.disc_Vel_Tri_S['alpha1'][i]
             
-            R_c = 2*np.sin(abs(camber)/2)*stage.disc_chord_S[i] # Geometrical estimation of blade curvature radius
+            R_c = self.curvature_radius(stage.disc_chord_S[i], camber) # circular arc (2026-12-16l)
                     
             M1_S = stage.disc_Vel_Tri_S['v1'][i]/stage.static_states_disc['A'][1][i]
             M2_S = stage.disc_Vel_Tri_S['v2'][i]/stage.static_states_disc['A'][2][i]
             
-            beta_g = 0.5*(stage.disc_Vel_Tri_S['alpha1'][i] + stage.disc_Vel_Tri_S['alpha2'][i])*180/np.pi 
+            beta_g = np.degrees(self.gauging_angle_salah(stage.disc_Vel_Tri_S['alpha2'][i], M2_S, stage.pitch_S, R_c, 'S'))   # T45 (2026-12-16k) 
                         
             stage.Y_vec_S_disc[i] = aungier_loss_model(stage.disc_Vel_Tri_S['alpha1'][i], stage.disc_Vel_Tri_S['alpha2'][i], beta_g, stage.disc_Vel_Tri_S['alpha1'][i], 
                                    stage.disc_chord_S[i], 0, self.params['D_lw'], self.params['e_blade'], stage.h_blade_S, stage.static_states_disc['V'][2][i], 
@@ -969,7 +970,7 @@ class AxialTurbineMeanLineDesign(object):
         stage.AR_R = stage.h_blade_R/stage.chord_R
         
         stage.pitch_R = stage.chord_R/self.solidityRotor
-        stage.n_blade_R = round(2*np.pi*self.r_m/stage.pitch_R)
+        stage.n_blade_R = 2*np.pi*self.r_m/stage.pitch_R   # continuous in the fixed point (2026-12-16l)
         
         self.compute_rotor_t_max(stage)
         
@@ -978,16 +979,16 @@ class AxialTurbineMeanLineDesign(object):
         # T15 (2026-12-15): rotor camber from the RELATIVE flow angles (was alpha3 - alpha2)
         camber = self.Vel_Tri['beta3'] - self.Vel_Tri['beta2']
         
-        R_c = 2*np.sin(abs(camber)/2)*stage.chord_R # Geometrical estimation of blade curvature radius
+        R_c = self.curvature_radius(stage.chord_R, camber) # circular arc (2026-12-16l)
                 
         stage.M2_R = self.Vel_Tri['w2']/stage.static_states['A'][2]
         stage.M3_R = self.Vel_Tri['w3']/stage.static_states['A'][3]
         
         # abs(): throat o = s*sin(beta_g) > 0, as o_R in the 1D model (T7, 2026-12-15)
-        beta_g = abs(0.5*(self.Vel_Tri['beta2'] + self.Vel_Tri['beta3']))*180/np.pi   # mid-passage metal angle
+        beta_g = np.degrees(self.gauging_angle_salah(self.Vel_Tri['beta3'], stage.M3_R, stage.pitch_R, R_c, 'R'))   # T45 (2026-12-16k)
         
         # T16 (2026-12-15): rotor outlet angle beta3 (was the stator outlet angle alpha2)
-        stage.t_TE_R = self.params['t_TE_o']*stage.pitch_R * np.cos(self.Vel_Tri['beta3'])/(1+self.params['t_TE_o'])  
+        stage.t_TE_R = self.params['t_TE_o']*stage.pitch_R*np.sin(np.radians(beta_g))   # t/o ratio, o of draft k (2026-12-16l)  
         
         stage.Y_vec_R = aungier_loss_model(-self.Vel_Tri['beta2'], -self.Vel_Tri['beta3'], beta_g, -self.Vel_Tri['beta2'], stage.chord_R, 
                                self.params['delta_tip'], self.params['D_lw'], self.params['e_blade'], stage.h_blade_R, stage.static_states['V'][3], 
@@ -1074,16 +1075,16 @@ class AxialTurbineMeanLineDesign(object):
             # T15 (2026-12-15): rotor camber from the RELATIVE flow angles of the disc
             camber = stage.disc_Vel_Tri_R['beta2'][i] - stage.disc_Vel_Tri_R['beta1'][i]
             
-            R_c = 2*np.sin(abs(camber)/2)*stage.disc_chord_R[i] # Geometrical estimation of blade curvature radius
+            R_c = self.curvature_radius(stage.disc_chord_R[i], camber) # circular arc (2026-12-16l)
                     
             M2_R = stage.disc_Vel_Tri_R['w1'][i]/stage.static_states_disc['A'][2][i]
             M3_R = stage.disc_Vel_Tri_R['w2'][i]/stage.static_states_disc['A'][3][i]
             
             # abs(): throat o = s*sin(beta_g) > 0, as o_R in the 1D model (T7, 2026-12-15)
-            beta_g = abs(0.5*(stage.disc_Vel_Tri_R['beta1'][i] + stage.disc_Vel_Tri_R['beta2'][i]))*180/np.pi   # mid-passage metal angle
+            beta_g = np.degrees(self.gauging_angle_salah(stage.disc_Vel_Tri_R['beta2'][i], M3_R, stage.pitch_R, R_c, 'R'))   # T45 (2026-12-16k)
             
             # T16 (2026-12-15): rotor outlet relative angle of the disc (was the absolute alpha2)
-            stage.t_TE_R = self.params['t_TE_o']*stage.pitch_R * np.cos(stage.disc_Vel_Tri_R['beta2'][i])/(1+self.params['t_TE_o'])  
+            stage.t_TE_R = self.params['t_TE_o']*stage.pitch_R*np.sin(np.radians(beta_g))   # t/o ratio, o of draft k (2026-12-16l)  
             
             if i == self.params['n_disc'] -1:    
                 stage.Y_vec_R_disc[i] = aungier_loss_model(-stage.disc_Vel_Tri_R['beta1'][i], -stage.disc_Vel_Tri_R['beta2'][i], beta_g, -stage.disc_Vel_Tri_R['beta1'][i], stage.disc_chord_R[i], 
@@ -1137,6 +1138,133 @@ class AxialTurbineMeanLineDesign(object):
             
         return np.array([hout_m] + [pout_m] + hout + pout_calc)*1e-5 # np.concatenate([(p_static_out - pout_calc)/pout_calc, (h_static_out - hout)/hout])
 
+    def compute_deviation_stator(self, stage):
+        """
+        Deviation [rad] of a stator from its throat o_S, pitch_S, gauging angle beta_g_S [rad] and outlet
+        Mach M2_S (same formula as A, 2026-12-16m; used for the de-swirl stator only in C).
+        """
+        delta_0S = np.arcsin((stage.o_S/stage.pitch_S)*(1+(1-stage.o_S/stage.pitch_S)*(2*stage.beta_g_S/np.pi)**2)) - stage.beta_g_S
+
+        if stage.M2_S <= 0.5:
+            stage.delta_S = delta_0S
+        else:
+            X = 2*stage.M2_S-1
+            stage.delta_S = delta_0S*(1-10*X**3 + 15*X**4 - 6*X**5)
+
+        return
+
+    @staticmethod
+    def deswirl_stator_losses(alpha1, alpha2, sigma, AR, incidence_term=0.0):
+        """
+        Loss coefficients, based on the inlet dynamic head 0.5 rho1 v1^2, of the de-swirl stator: a
+        decelerating (compressor-type) cascade (2026-12-16n; sources: Claude Logs
+        reports/sources_compressor_loss_2026-12-16.md). sigma = c/s, AR = h/c, angles [rad] from axial.
+        - D_eq: Lieblein 1959 (J. Basic Eng. 81), eq. 13-14, with the turning term |tan a1 - tan a2|
+          (Lieblein's angles give Delta beta = b1 - b2 > 0; here alpha1 < 0). incidence_term = a (i - i*)^b.
+        - Profile: theta/c = 0.004 (1 + 3.1 (D_eq - 1)^2 + 0.4 (D_eq - 1)^8) (consistent with Lieblein 1959:
+          about 0.004 at zero diffusion, 0.02 at stall); Yp = theta/c 2 sigma / cos a2 (cos a1 / cos a2)^2
+          (Lieblein & Roudebush 1956, NACA TN 3662: direct with theta/c and sigma; was divided by sigma).
+        - End wall and secondary: Howell 1945 (Proc. IMechE 153): C_Da = 0.020 s/h, C_Ds = 0.018 C_L^2,
+          C_L = 2 (s/c) |tan a1 - tan a2| cos a_m, omega = sigma C_D cos^2 a1 / cos^3 a_m,
+          tan a_m = (tan a1 + tan a2) / 2 -> Yew = 0.020 / AR cos^2 a1 / cos^3 a_m (was 0.02 sigma / AR with
+          a_m = (a1 + a2) / 2); Ys (secondary) was missing.
+        Returns D_eq, Yp, Yew, Ys.
+        """
+        turning = abs(np.tan(alpha1) - np.tan(alpha2))
+        D_eq = np.cos(alpha2)/np.cos(alpha1)*(1.12 + incidence_term + 0.61*np.cos(alpha1)**2/sigma*turning)
+        theta_c = 0.004*(1 + 3.1*(D_eq - 1)**2 + 0.4*(D_eq - 1)**8)
+        Yp = theta_c*2*sigma/np.cos(alpha2)*(np.cos(alpha1)/np.cos(alpha2))**2
+        alpha_m = np.arctan(0.5*(np.tan(alpha1) + np.tan(alpha2)))
+        K = sigma*np.cos(alpha1)**2/np.cos(alpha_m)**3   # omega = K C_D (Howell)
+        Yew = 0.020/(sigma*AR)*K
+        C_L = 2/sigma*turning*np.cos(alpha_m)
+        Ys = 0.018*C_L**2*K
+        return D_eq, Yp, Yew, Ys
+
+    @staticmethod
+    def deswirl_solidity(alpha1_list, alpha2, sigma_min, D_target, sigma_max=np.inf):
+        """
+        Solidity sigma = c/s of the de-swirl stator (2026-12-16n, Basile: "sigma via D_eq, D_eq < 1.7"):
+        max(sigma_min, sigma giving D_eq = D_target for every inlet angle of alpha1_list), from Lieblein's
+        D_eq at zero incidence solved for sigma:
+            sigma = 0.61 cos^2 a1 |tan a1 - tan a2| / (D_target cos a1 / cos a2 - 1.12).
+        sigma_min: solidity of the repeating stator (Zweifel). Raises ValueError when no solidity can reach
+        D_target (D_target cos a1 / cos a2 <= 1.12), or when the solidity it needs exceeds sigma_max
+        (2026-12-16o, Basile: cap 1.5, upper end of Lieblein's cascade data). sigma_min is not capped.
+        """
+        sigma = sigma_min
+        for a1 in alpha1_list:
+            den = D_target*np.cos(a1)/np.cos(alpha2) - 1.12
+            if den <= 0:
+                raise ValueError(f"de-swirl stator: D_eq <= {D_target} impossible for alpha1 = {np.degrees(a1):.1f} deg")
+            sigma_D = 0.61*np.cos(a1)**2*abs(np.tan(a1) - np.tan(alpha2))/den
+            if sigma_D > max(sigma_max, sigma_min):   # Zweifel solidity already enough: no rejection
+                raise ValueError(f"de-swirl stator: solidity {sigma_D:.3f} > {sigma_max} needed for D_eq <= {D_target}"
+                                 f" (alpha1 = {np.degrees(a1):.1f} deg)")
+            sigma = max(sigma, sigma_D)
+        return sigma
+
+    @staticmethod
+    def curvature_radius(chord, camber):
+        """
+        Blade radius of curvature [m] of a circular-arc blade of chord c and camber theta (here the flow
+        turning [rad]): c = 2 R sin(theta / 2) -> R_c = c / (2 sin(|theta| / 2)); inf for theta = 0
+        (2026-12-16l; was 2 sin(|theta| / 2) c, which goes to 0 for a straight blade).
+        """
+        sin_half = np.sin(abs(camber)/2)
+        return chord/(2*sin_half) if sin_half > 0 else np.inf
+
+    def gauging_angle_salah(self, alpha_out, M_out, pitch, R_c, row):
+        """
+        Gauging (throat) angle beta_g [rad] of a blade row, measured from the tangential direction:
+        o = s sin(beta_g) (Aungier trailing-edge loss as written by Salah 2023, eq. 3.131) (2026-12-16k, T45,
+        Basile: "utilise la definition de Salah avec sa correction"). Was the mid-passage angle
+        0.5 (alpha1 + alpha2) measured from the axial direction.
+        o/s from the Ainley-Mathieson outlet angle as written by Salah (2023 thesis, eq. 3.32-3.35), in
+        magnitude [deg] (Salah's outlet angles are negative; both corrections increase |alpha|):
+            |alpha_out| = 1.1525 acos(o/s) - 11.47 + D
+            D = 4 s/e                          if M_out <= 0.5   (e: suction-surface radius of curvature,
+                                                                   here R_c of the model)
+            D = 4 s/e - (P(M) - P(0.5))        if 0.5 < M_out < 1 (P: eq. 3.34 stator, eq. 3.35 rotor;
+                                                                   M_out >= 1: P(1))
+        Salah writes D = -P(M) above M = 0.5: discontinuous at M = 0.5 (4 s/e ~ 2-6 deg vs -P(0.5) = 1.09 deg
+        stator, 0.11 deg rotor), which stopped the blade-row fixed point near M = 0.5. P is shifted to start
+        at 4 s/e (Basile, 2026-12-16): same Mach trend as Salah, continuous, no new coefficient.
+        alpha_out [rad]: outlet flow angle (absolute for a stator, relative for a rotor);
+        M_out [-]: outlet Mach number of the row; pitch, R_c [m]; row: 'S' or 'R'.
+        acos(o/s) is limited to [0, 90] deg.
+        """
+        def P(M):
+            if row == 'S':
+                return (-3.9873*M**6 + 27.288*M**5 - 44.584*M**4 + 26.392*M**3 - 6.1647*M**2
+                        + 0.4766*M - 1.0911)
+            return (-38.416*M**6 + 200.5*M**5 - 311.75*M**4 + 190.23*M**3 - 47.82*M**2
+                    + 4.0673*M - 0.145)
+
+        a = abs(np.degrees(alpha_out))
+        D = 4.0*pitch/R_c if R_c > 0 else 0.0
+        if M_out > 0.5:
+            D -= P(min(M_out, 1.0)) - P(0.5)
+        acos_os = min(max((a - D + 11.47)/1.1525, 0.0), 90.0)
+        return np.radians(90.0 - acos_os)
+
+    def set_deswirl_disc_outlet(self, stage):
+        """
+        Outlet of the last (de-swirl) stator on every disc (T17, 2026-12-16i): no swirl, vu2 = 0, with
+        the meridional velocity of the disc (unchanged through the row, as in computeStageVelTriangle):
+        v2 = vm, wu2 = -u, alpha2 = 0. Same triangle as computeVelTriangleLastStage sets.
+        """
+        V = stage.disc_Vel_Tri_S
+        for j in range(self.params['n_disc']):
+            vm = V['vm'][j]
+            V['vu2'][j] = 0.0
+            V['v2'][j] = abs(vm)
+            V['wu2'][j] = -V['u'][j]
+            V['w2'][j] = np.sqrt(V['u'][j]**2 + vm**2)
+            V['alpha2'][j] = 0.0
+            V['beta2'][j] = np.arctan(V['wu2'][j]/vm)
+        return
+
     def last_blade_row_system(self, x):
         
         stage = self.stages[-1]
@@ -1148,8 +1276,11 @@ class AxialTurbineMeanLineDesign(object):
         h_static_out = x[2:2 + n]*1e5
         p_static_out = x[2 + n:]*1e5      
                 
-        v = np.sqrt(self.Vel_Tri['vm']**2 + self.Vel_Tri['vu2']**2)
-        w = np.sqrt(self.Vel_Tri['vm']**2 + self.Vel_Tri['wu2']**2)
+        # T17 (2026-12-16i): Mach of the de-swirl stator outlet with the LAST-stage triangle (vu2 = 0)
+        # (was the repeating-stator outlet vu2 = u (2 (1 - R) + psi) / 2)
+        VL = self.Vel_Tri_Last_Stage
+        v = np.sqrt(VL['vm']**2 + VL['vu2']**2)
+        w = np.sqrt(VL['vm']**2 + VL['wu2']**2)
         stage.M_S = max(v,w)/stage.static_states['A'][2]
         
         pout_calc = []
@@ -1172,44 +1303,35 @@ class AxialTurbineMeanLineDesign(object):
 
         # T55 (2026-12-16): blade count and stress check of the last stator, with the triangle of
         # the last stage (as in A; there was no stress check of this blade row in C)
-        stage.pitch_S = stage.chord_S/self.solidityStator
-        stage.n_blade_S = round(2*np.pi*self.r_m/stage.pitch_S)
+        stage.pitch_S = stage.chord_S/stage.sigma_S
+        stage.n_blade_S = 2*np.pi*self.r_m/stage.pitch_S   # continuous in the fixed point (2026-12-16l)
         self.compute_stator_t_max(stage, self.Vel_Tri_Last_Stage)
         
         # 2.3) Compute total inlet state
         hin = stage.static_states['H'][1]
-        h0in = hin + (self.Vel_Tri['vu1']**2 + self.Vel_Tri['vm']**2)/2 
+        h0in = hin + (VL['vu1']**2 + VL['vm']**2)/2   # vu1 = vu3 of the last rotor
         
         stage.update_total_AS(CP.HmassSmass_INPUTS, h0in, stage.static_states['S'][1], 1)
 
         # 2.4) Estimate pressure losses 
-        # 2.4.1) Aungier : Profile pressure losses           
+        # 2026-12-16n: compressor-type losses of the de-swirl stator checked on the sources (see
+        # deswirl_stator_losses): Lieblein D_eq and profile loss, Howell end-wall and secondary losses.
+        stage.D_eq_S, Yp, Yew, Ys = self.deswirl_stator_losses(VL['alpha1'], VL['alpha2'], stage.sigma_S, stage.AR_S)
+        stage.Yp_S, stage.Yew_S, stage.Ys_S = Yp, Yew, Ys
+        if stage.D_eq_S > self.params.get('D_eq_max', 2.0):   # Lieblein: stall above D_eq ~ 2 (2026-12-16n)
+            raise ValueError(f"de-swirl stator stall: D_eq = {stage.D_eq_S:.3f} > {self.params.get('D_eq_max', 2.0)}")
 
-        v_1 = np.sqrt(self.Vel_Tri_Last_Stage["vm"]**2 + self.Vel_Tri_Last_Stage["vu1"]**2)
-        v_2 = np.sqrt(self.Vel_Tri_Last_Stage["vm"]**2 + self.Vel_Tri_Last_Stage["vu2"]**2)
-        
-        a = 0.0117 # NACA blade - 0.007 : C.4 circular-arc blade
-        
-        alpha = 0
-        alpha_star = 0
-        
-        D_e = (np.cos(self.Vel_Tri_Last_Stage['alpha2'])/np.cos(self.Vel_Tri_Last_Stage['alpha1']))*(1.12+a*(alpha - alpha_star)+0.61*np.cos(self.Vel_Tri_Last_Stage['alpha1'])**2 / self.solidityStator * (np.tan(self.Vel_Tri_Last_Stage['alpha1'])-np.tan(self.Vel_Tri_Last_Stage['alpha2'])))
-        P_cst = np.cos(self.Vel_Tri_Last_Stage["alpha2"])/2 * self.solidityStator * (v_1/v_2)**2 # Profile Constant
-        Yp = 0.004*(1+3.1*(D_e - 1)**2 + 0.4*(D_e-1)**8)/P_cst
-    
-        # 2.4.2) Cohen : Endwall losses
-        EW_Cst = np.cos((self.Vel_Tri_Last_Stage["alpha1"]+self.Vel_Tri_Last_Stage["alpha2"])/2)**3 / np.cos(self.Vel_Tri_Last_Stage["alpha1"])**2  # Endwall Constant
-        Yew = 0.02*(self.solidityStator/stage.AR_S)/EW_Cst
-
-        # Pressure loss 
-        DP_loss = (Yp+Yew)*(self.Vel_Tri_Last_Stage['vm']**2 + self.Vel_Tri_Last_Stage['vu1']**2)*stage.static_states['D'][1]/2
+        # Pressure loss (profile + end wall + secondary)
+        DP_loss = (Yp+Yew+Ys)*(self.Vel_Tri_Last_Stage['vm']**2 + self.Vel_Tri_Last_Stage['vu1']**2)*stage.static_states['D'][1]/2
         p0_out = stage.total_states['P'][1]-DP_loss
 
         # 2.6) Computation of static outlet state
         stage.update_total_AS(CP.HmassP_INPUTS, h0in, p0_out, 2)
         sout = stage.total_states['S'][2]
         
-        hout_m = h0in-(self.Vel_Tri['vu2']**2 + self.Vel_Tri['vm']**2)/2
+        # T17 (2026-12-16i): outlet kinetic energy of the de-swirl stator, vu2 = 0 (was the
+        # repeating-stator vu2: the row expanded instead of recovering pressure)
+        hout_m = h0in-(VL['vu2']**2 + VL['vm']**2)/2
         stage.update_static_AS(CP.HmassSmass_INPUTS, hout_m, sout, 2)
         
         pout_m = stage.static_states['P'][2]
@@ -1229,6 +1351,9 @@ class AxialTurbineMeanLineDesign(object):
             # 3.1) Speed Profile along blade
             self.compute_speed_profile(stage, 'S')
             self.computeStageVelTriangle(-1, 'S')
+            # T17 (2026-12-16i): computeStageVelTriangle applies the repeating-stator outlet law; the
+            # de-swirl stator has no outlet swirl on any disc
+            self.set_deswirl_disc_outlet(stage)
                 
             # 3.2) Compute total inlet state
             hin = stage.static_states_disc['H'][1][i]
@@ -1237,26 +1362,15 @@ class AxialTurbineMeanLineDesign(object):
             stage.update_total_AS_disc(CP.HmassSmass_INPUTS, h0in, stage.static_states_disc['S'][1][i], 1, i)            
                         
             # 3.3) Estimate pressure losses 
-            # 3.3.1) Aungier : Profile pressure losses           
-    
-            v_1 = np.sqrt(stage.disc_Vel_Tri_S['vm'][i]**2 + stage.disc_Vel_Tri_S['vu1'][i]**2)
-            v_2 = np.sqrt(stage.disc_Vel_Tri_S['vm'][i]**2 + stage.disc_Vel_Tri_S['vu2'][i]**2)
-            
-            a = 0.0117 # NACA blade - 0.007 : C.4 circular-arc blade
-            
-            alpha = 0
-            alpha_star = 0
-            
-            D_e = (np.cos(stage.disc_Vel_Tri_S['alpha2'][i])/np.cos(stage.disc_Vel_Tri_S['alpha1'][i]))*(1.12+a*(alpha - alpha_star)+0.61*np.cos(stage.disc_Vel_Tri_S['alpha1'][i])**2 / self.solidityStator * (np.tan(stage.disc_Vel_Tri_S['alpha1'][i])-np.tan(stage.disc_Vel_Tri_S['alpha2'][i])))
-            P_cst = np.cos(stage.disc_Vel_Tri_S["alpha2"][i])/2 * self.solidityStator * (v_1/v_2)**2 # Profile Constant
-            Yp = 0.004*(1+3.1*(D_e - 1)**2 + 0.4*(D_e-1)**8)/P_cst
-        
-            # 3.3.2) Cohen : Endwall losses
-            EW_Cst = np.cos((stage.disc_Vel_Tri_S["alpha1"][i]+stage.disc_Vel_Tri_S["alpha2"][i])/2)**3 / np.cos(stage.disc_Vel_Tri_S["alpha1"][i])**2  # Endwall Constant
-            Yew = 0.02*(self.solidityStator/stage.AR_S)/EW_Cst
-    
-            # Pressure loss 
-            DP_loss = (Yp+Yew)*(stage.disc_Vel_Tri_S['vm'][i]**2 + stage.disc_Vel_Tri_S['vu1'][i]**2)*stage.static_states_disc['D'][1][i]/2
+            # 2026-12-16n: compressor-type losses of the de-swirl stator checked on the sources (see
+            # deswirl_stator_losses): Lieblein D_eq and profile loss, Howell end-wall and secondary losses.
+            D_eq_i, Yp, Yew, Ys = self.deswirl_stator_losses(stage.disc_Vel_Tri_S['alpha1'][i], stage.disc_Vel_Tri_S['alpha2'][i],
+                                                             stage.sigma_S, stage.AR_S)
+            if D_eq_i > self.params.get('D_eq_max', 2.0):   # Lieblein: stall above D_eq ~ 2 (2026-12-16n)
+                raise ValueError(f"de-swirl stator stall: D_eq = {D_eq_i:.3f} > {self.params.get('D_eq_max', 2.0)}")
+
+            # Pressure loss (profile + end wall + secondary)
+            DP_loss = (Yp+Yew+Ys)*(stage.disc_Vel_Tri_S['vm'][i]**2 + stage.disc_Vel_Tri_S['vu1'][i]**2)*stage.static_states_disc['D'][1][i]/2
             p0_out = stage.total_states_disc['P'][1][i]-DP_loss
             
             # 3.5) Computation of static outlet pressure
@@ -1272,6 +1386,75 @@ class AxialTurbineMeanLineDesign(object):
         return np.array([hout_m] + [pout_m] + hout + pout_calc)*1e-5
 
     # ---------------- Flow Computations ------------------------------------------------------------------
+
+    def max_Mach(self):
+        """
+        Largest Mach number of the design (2026-12-16h, Basile: "Disqualifie les designs avec M > 0.9
+        de maniere generale"): blade-row inlet / outlet Mach numbers of every stage, absolute for the
+        stators, relative for the rotors (M1_S, M2_S, M_S, M2_R, M3_R, M_R);
+        on the discs: stator outlet v2 and w2, rotor outlet w3.
+        Sets self.M_max_where (name and stage of the largest value). Designs with a value above
+        params['M_max'] (default 0.9) are rejected.
+        """
+        M, where = 0.0, None
+        for k, stage in enumerate(self.stages):
+            for name in ('M1_S', 'M2_S', 'M_S', 'M2_R', 'M3_R', 'M_R'):
+                value = getattr(stage, name, None)
+                if value is not None and np.isfinite(value) and value > M:
+                    M, where = float(value), f"{name} stage {k+1}"
+            # discs (spanwise triangles): stator outlet (absolute v2, relative w2 at the rotor inlet)
+            # and rotor outlet (relative w2 of the rotor triangle = w3)
+            for row, key, names in (('S', 2, ('v2', 'w2')), ('R', 3, ('w2',))):
+                tri = getattr(stage, 'disc_Vel_Tri_' + row, None)
+                try:
+                    a = stage.static_states_disc['A'][key]
+                    for i in range(len(a)):
+                        for name in names:
+                            value = tri[name][i]/a[i]
+                            if np.isfinite(value) and value > M:
+                                M, where = float(value), f"disc {i} {row} {name} stage {k+1}"
+                except (KeyError, TypeError, IndexError):
+                    pass
+        self.M_max_where = where
+        return M
+
+    def first_stage_exit_Mach(self, u, h01, s_in):
+        """
+        Largest blade-row exit Mach number of the FIRST stage for the blade speed u [m/s]
+        (2026-12-16, M_1st = Mach of the first stage, T24 revisited):
+            max(v2 / a2, w3 / a3)
+        v2: absolute velocity at the first stator outlet, w3: relative velocity at the first rotor
+        outlet (repeating velocity triangle, ratios v2OverU, w3OverU, v3OverU). Speeds of sound at
+        the static states estimated on the inlet isentrope s_in (losses neglected):
+            h2 = h01 - v2^2 / 2,   h3 = h01 - psi u^2 - v3^2 / 2.
+        Own HEOS AbstractState (self.AS_M1st): self.AS may be a BICUBIC table (no (h, s) input) and
+        is left unchanged.
+        """
+        if getattr(self, 'AS_M1st', None) is None:
+            self.AS_M1st = CP.AbstractState('HEOS', self.fluid)
+        v2 = self.Vel_Tri['v2OverU']*u
+        v3 = self.Vel_Tri['v3OverU']*u
+        w3 = self.Vel_Tri['w3OverU']*u
+        self.AS_M1st.update(CP.HmassSmass_INPUTS, h01 - v2**2/2, s_in)
+        a2 = self.AS_M1st.speed_sound()
+        self.AS_M1st.update(CP.HmassSmass_INPUTS, h01 - self.psi*u**2 - v3**2/2, s_in)
+        a3 = self.AS_M1st.speed_sound()
+        return max(v2/a2, w3/a3)
+
+    def u_from_first_stage_Mach(self, M_target, h01, s_in, Dh0s):
+        """
+        Blade speed u [m/s] giving first_stage_exit_Mach(u) = M_target (brentq) (2026-12-16).
+        Upper limit: the first stage takes the whole isentropic drop Dh0s [J/kg]
+        (psi u^2 + v3^2 / 2 = Dh0s); if the Mach stays below the target there, u is this limit
+        (one stage).
+        """
+        u_hi = np.sqrt(Dh0s/(self.psi + self.Vel_Tri['v3OverU']**2/2))
+        if self.first_stage_exit_Mach(u_hi, h01, s_in) <= M_target:
+            u = u_hi
+        else:
+            u = brentq(lambda u: self.first_stage_exit_Mach(u, h01, s_in) - M_target,
+                       1e-3*u_hi, u_hi, xtol=1e-9*u_hi)
+        return u
 
     def computeVelTriangle(self):
 
@@ -1466,6 +1649,13 @@ class AxialTurbineMeanLineDesign(object):
         return
     
     def computeLastStage(self):
+        # 2026-12-16n (Basile: sigma of the de-swirl stator via D_eq, D_eq < 1.7): solidity from Lieblein's
+        # D_eq at the target params['D_eq_deswirl'] (default 1.7), at least the repeating-stator solidity
+        # inlet angles: mean line and discs, = outlet angles alpha2 of the last rotor (stages[-2])
+        self.stages[-1].sigma_S = self.deswirl_solidity(
+            [self.Vel_Tri_Last_Stage['alpha1']] + list(self.stages[-2].disc_Vel_Tri_R['alpha2']),
+            self.Vel_Tri_Last_Stage['alpha2'], self.solidityStator, self.params.get('D_eq_deswirl', 1.7),
+            sigma_max=self.params.get('sigma_deswirl_max', 1.5))   # cap 2026-12-16o
         self.stages[-1].static_states.loc[1] = self.stages[-2].static_states.loc[3]
         self.stages[-1].static_states_disc.loc[1] = self.stages[-2].static_states_disc.loc[3]
                 
@@ -1503,6 +1693,23 @@ class AxialTurbineMeanLineDesign(object):
             c += 1
 
         self.last_blade_row_system(x_out)
+        stage.n_blade_S = round(stage.n_blade_S)   # 2026-12-16l: rounded after convergence
+
+        # 2026-12-16m (Basile: "Calcule ceci dans C aussi"): geometry of the de-swirl stator as in A
+        # (T17 h, k, l), from the last-stage triangle: curvature radius, inlet / outlet Mach, Salah gauging
+        # angle, throat, trailing-edge thickness, deviation and metal angles. Not used by the loss
+        # (compressor correlation, Lieblein + Cohen, as in A). M1_S, M2_S enter max_Mach (as in A).
+        VL = self.Vel_Tri_Last_Stage
+        camber = VL['alpha2'] - VL['alpha1']
+        stage.R_c_S = self.curvature_radius(stage.chord_S, camber)
+        stage.M1_S = np.sqrt(VL['vm']**2 + VL['vu1']**2)/stage.static_states['A'][1]
+        stage.M2_S = np.sqrt(VL['vm']**2 + VL['vu2']**2)/stage.static_states['A'][2]
+        stage.beta_g_S = self.gauging_angle_salah(VL['alpha2'], stage.M2_S, stage.pitch_S, stage.R_c_S, 'S')
+        stage.o_S = np.sin(stage.beta_g_S)*stage.pitch_S
+        stage.t_TE_S = self.params['t_TE_o']*stage.o_S
+        stage.xhi_S1 = VL['alpha1']
+        self.compute_deviation_stator(stage)
+        stage.xhi_S2 = VL['alpha2'] - stage.delta_S
         
         return
     
@@ -1616,10 +1823,12 @@ class AxialTurbineMeanLineDesign(object):
             
             "------------- 3) Guess u from vMax (subsonic flow)  ---------------------------------------------" 
             
-            v1st = self.AS.speed_sound() * self.M_1st
-            
-            # Assume u based on the maximum speed
-            self.Vel_Tri['u'] = v1st / max([self.Vel_Tri['v2OverU'],self.Vel_Tri['w3OverU']])
+            # 2026-12-16 (Basile: M_1st is imposed on the FIRST stage; T24 revisited): u such that the
+            # largest blade-row exit Mach of the first stage max(v2/a2, w3/a3) = M_1st, speeds of sound
+            # at the first stator / rotor outlets. Was: max(v2, w3) = M_1st * a(isentropic exhaust state),
+            # i.e. ~ the Mach of the LAST stage (first stage 15 - 20 % lower).
+            h01 = self.stages[0].total_states['H'][1]
+            self.Vel_Tri['u'] = self.u_from_first_stage_Mach(self.M_1st, h01, s_in, Dh0s)
             
             "------------- 4) Compute number of stage + recompute u  -----------------------------------------" 
             
@@ -1638,6 +1847,8 @@ class AxialTurbineMeanLineDesign(object):
             # Recompute u based on the number of stages to satisfy the work. As r_m is constant, u is contant accross stages
             self.Dh0Stage = Dh0/self.nStages
             self.Vel_Tri['u'] = np.sqrt(self.Dh0Stage/self.psi)
+            # first-stage Mach after the rounding of the number of stages (differs from M_1st) [-]
+            self.M_1st_actual = self.first_stage_exit_Mach(self.Vel_Tri['u'], h01, s_in)
     
             self.omega_rads = self.params['Omega']*(2*np.pi)/60
             self.r_m = self.Vel_Tri['u']/self.omega_rads    
@@ -1726,13 +1937,17 @@ class AxialTurbineMeanLineDesign(object):
             
             hin = self.stages[0].total_states['H'][1]
             hout = self.stages[-1].static_states['H'][2]
+            # 2026-12-16j: work and total-to-static efficiency with the TOTAL outlet enthalpy h02 = h2 + v2^2 / 2
+            # (de-swirl stator outlet, v2 = vm): W = mdot (h01 - h02), eta_ts = (h01 - h02) / (h01 - h2s).
+            # Was h2 static: the outlet kinetic energy was counted as work (as T3 for the radial turbines).
+            hout_total = self.stages[-1].total_states['H'][2]
             
             self.AS.update(CP.PSmass_INPUTS, self.stages[-1].static_states['P'][2], self.stages[0].static_states['S'][1])
     
             hout_s = self.AS.hmass()
             
-            self.W_dot = self.inputs['mdot']*(hin-hout)
-            self.eta_is = (hin - hout)/(hin - hout_s)
+            self.W_dot = self.inputs['mdot']*(hin-hout_total)
+            self.eta_is = (hin - hout_total)/(hin - hout_s)   # total-to-static
     
             self.penalty_1 = max(self.r_hub_tip[0] - self.params['r_hub_tip_max'],0)*100
             self.penalty_2 = max(self.params['r_hub_tip_min'] - self.r_hub_tip[-1],0)*100
@@ -1752,6 +1967,11 @@ class AxialTurbineMeanLineDesign(object):
             # print(f"penalty_1, 2, 3 : {penalty_1, penalty_2, penalty_3}")
     
             self.penalty = self.penalty_1 + self.penalty_2 + self.penalty_3
+    
+            # 2026-12-16h: designs with a Mach number above params['M_max'] (default 0.9) are rejected
+            self.M_max_design = self.max_Mach()
+            if self.M_max_design > self.params.get('M_max', 0.9):
+                return 10000
     
             if self.eta_is > 0 and self.eta_is <= 1:
                 # T48 (2026-12-15): inputs['W_dot'] is no longer raised here (it is only the first

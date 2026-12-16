@@ -692,6 +692,71 @@ class AxialTurbineMeanLine(BaseComponent):
 
         return np.array([hout, pout_calc]) * 1e-5
 
+    @staticmethod
+    def deswirl_incidence_term(alpha1, xhi1, a=0.0117, n=1.43):
+        """
+        Incidence term of Lieblein's D_eq (1959, eq. 14): a (alpha - alpha*)^n, angle of attack in degrees,
+        from minimum loss (alpha*) towards positive stall only (2026-12-16p, Basile; was a (alpha1 - xhi1) in
+        radians, linear). a = 0.0117 NACA 65(A10), 0.007 C.4 circular arc. alpha1, xhi1 [rad]: inlet flow and
+        metal angles; positive incidence = inlet flow angle beyond the metal angle on the turning side,
+        i = sign(xhi1) (alpha1 - xhi1) (sign(alpha1) when xhi1 = 0). Negative incidence: 0 (Lieblein gives no
+        branch). n = 1.43: exponent of eq. 14 (checked by Basile on the paper, 2026-12-16).
+        """
+        side = np.sign(xhi1) if xhi1 != 0 else np.sign(alpha1)
+        i_deg = np.degrees(side*(alpha1 - xhi1))
+        return a*max(i_deg, 0.0)**n
+
+    @staticmethod
+    def deswirl_stator_losses(alpha1, alpha2, sigma, AR, incidence_term=0.0):
+        """
+        Loss coefficients, based on the inlet dynamic head 0.5 rho1 v1^2, of the de-swirl stator: a
+        decelerating (compressor-type) cascade (2026-12-16n; sources: Claude Logs
+        reports/sources_compressor_loss_2026-12-16.md). sigma = c/s, AR = h/c, angles [rad] from axial.
+        - D_eq: Lieblein 1959 (J. Basic Eng. 81), eq. 13-14, with the turning term |tan a1 - tan a2|
+          (Lieblein's angles give Delta beta = b1 - b2 > 0; here alpha1 < 0). incidence_term = a (i - i*)^b.
+        - Profile: theta/c = 0.004 (1 + 3.1 (D_eq - 1)^2 + 0.4 (D_eq - 1)^8) (consistent with Lieblein 1959:
+          about 0.004 at zero diffusion, 0.02 at stall); Yp = theta/c 2 sigma / cos a2 (cos a1 / cos a2)^2
+          (Lieblein & Roudebush 1956, NACA TN 3662: direct with theta/c and sigma; was divided by sigma).
+        - End wall and secondary: Howell 1945 (Proc. IMechE 153): C_Da = 0.020 s/h, C_Ds = 0.018 C_L^2,
+          C_L = 2 (s/c) |tan a1 - tan a2| cos a_m, omega = sigma C_D cos^2 a1 / cos^3 a_m,
+          tan a_m = (tan a1 + tan a2) / 2 -> Yew = 0.020 / AR cos^2 a1 / cos^3 a_m (was 0.02 sigma / AR with
+          a_m = (a1 + a2) / 2); Ys (secondary) was missing.
+        Returns D_eq, Yp, Yew, Ys.
+        """
+        turning = abs(np.tan(alpha1) - np.tan(alpha2))
+        D_eq = np.cos(alpha2)/np.cos(alpha1)*(1.12 + incidence_term + 0.61*np.cos(alpha1)**2/sigma*turning)
+        theta_c = 0.004*(1 + 3.1*(D_eq - 1)**2 + 0.4*(D_eq - 1)**8)
+        Yp = theta_c*2*sigma/np.cos(alpha2)*(np.cos(alpha1)/np.cos(alpha2))**2
+        alpha_m = np.arctan(0.5*(np.tan(alpha1) + np.tan(alpha2)))
+        K = sigma*np.cos(alpha1)**2/np.cos(alpha_m)**3   # omega = K C_D (Howell)
+        Yew = 0.020/(sigma*AR)*K
+        C_L = 2/sigma*turning*np.cos(alpha_m)
+        Ys = 0.018*C_L**2*K
+        return D_eq, Yp, Yew, Ys
+
+    @staticmethod
+    def deswirl_solidity(alpha1_list, alpha2, sigma_min, D_target, sigma_max=np.inf):
+        """
+        Solidity sigma = c/s of the de-swirl stator (2026-12-16n, Basile: "sigma via D_eq, D_eq < 1.7"):
+        max(sigma_min, sigma giving D_eq = D_target for every inlet angle of alpha1_list), from Lieblein's
+        D_eq at zero incidence solved for sigma:
+            sigma = 0.61 cos^2 a1 |tan a1 - tan a2| / (D_target cos a1 / cos a2 - 1.12).
+        sigma_min: solidity of the repeating stator (Zweifel). Raises ValueError when no solidity can reach
+        D_target (D_target cos a1 / cos a2 <= 1.12), or when the solidity it needs exceeds sigma_max
+        (2026-12-16o, Basile: cap 1.5, upper end of Lieblein's cascade data). sigma_min is not capped.
+        """
+        sigma = sigma_min
+        for a1 in alpha1_list:
+            den = D_target*np.cos(a1)/np.cos(alpha2) - 1.12
+            if den <= 0:
+                raise ValueError(f"de-swirl stator: D_eq <= {D_target} impossible for alpha1 = {np.degrees(a1):.1f} deg")
+            sigma_D = 0.61*np.cos(a1)**2*abs(np.tan(a1) - np.tan(alpha2))/den
+            if sigma_D > max(sigma_max, sigma_min):   # Zweifel solidity already enough: no rejection
+                raise ValueError(f"de-swirl stator: solidity {sigma_D:.3f} > {sigma_max} needed for D_eq <= {D_target}"
+                                 f" (alpha1 = {np.degrees(a1):.1f} deg)")
+            sigma = max(sigma, sigma_D)
+        return sigma
+
     def last_blade_row_system(self, x):
         stage = self.stages[-1]
         ss    = stage.static_states
@@ -728,19 +793,14 @@ class AxialTurbineMeanLine(BaseComponent):
         solidity = stage.chord_S / stage.pitch_S
         a        = 0.0117
 
-        D_e = (np.cos(alpha2) / np.cos(alpha1)) * (
-            1.12
-            + a * (alpha1 - stage.xhi_S1)
-            + 0.61 * np.cos(alpha1)**2 / solidity * (np.tan(alpha1) - np.tan(alpha2))
-        )
+        # 2026-12-16n: compressor-type losses of the de-swirl stator checked on the sources (see
+        # deswirl_stator_losses): Lieblein D_eq and profile loss, Howell end-wall and secondary losses.
+        # Off design: D_eq > 2 (Lieblein stall) is stored, not rejected.
+        AR_S = stage.h_blade_S / stage.chord_S
+        stage.D_eq_S, Yp, Yew, Ys = self.deswirl_stator_losses(alpha1, alpha2, solidity, AR_S,
+                                                               incidence_term=self.deswirl_incidence_term(alpha1, stage.xhi_S1, a))   # Lieblein eq. 14 (2026-12-16p)
 
-        P_cst  = np.cos(alpha2) / 2 * solidity * (v1 / (v2 + 1e-30))**2
-        Yp     = 0.004 * (1 + 3.1 * (D_e - 1)**2 + 0.4 * (D_e - 1)**8) / (P_cst + 1e-30)
-        EW_Cst = np.cos((alpha1 + alpha2) / 2)**3 / np.cos(alpha1)**2
-        AR_S   = stage.h_blade_S / stage.chord_S
-        Yew    = 0.02 * (solidity / AR_S) / (EW_Cst + 1e-30)
-
-        DP_loss = (Yp + Yew) * (v1**2) * ss[1]['D'] / 2
+        DP_loss = (Yp + Yew + Ys) * (v1**2) * ss[1]['D'] / 2
         p0_out  = ts[1]['P'] - DP_loss
         stage.update_total_AS(CP.HmassP_INPUTS, h0in, p0_out, 2)
 

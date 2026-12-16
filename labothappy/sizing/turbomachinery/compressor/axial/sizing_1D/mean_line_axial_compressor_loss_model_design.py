@@ -277,6 +277,52 @@ class AxialCPMLLossCorrDesign(object):
         
         return 
     
+    def compressor_solidity(self, alpha_in, alpha_out):
+        """
+        Solidity sigma = c/s of a compressor row (2026-12-16r, Basile: "utilise D_eq pour le dimensionnement
+        compresseur"): Lieblein's D_eq at design (1959, eq. 13, zero incidence) set to params['D_eq_design']
+        (default 1.7) and solved for sigma:
+            sigma = 0.61 cos^2 a_in |tan a_in - tan a_out| / (D cos a_in / cos a_out - 1.12)
+        bounded by Lieblein's cascade data [params['sigma_min'], params['sigma_max']] (default [0.5, 1.5]):
+        below sigma_min -> sigma_min (D_eq then below the target); above sigma_max, or target unreachable
+        (D cos a_in / cos a_out <= 1.12) -> ValueError. alpha_in, alpha_out [rad] from axial (relative for a rotor).
+        """
+        D = self.params.get('D_eq_design', 1.7)
+        den = D*np.cos(alpha_in)/np.cos(alpha_out) - 1.12
+        if den <= 0:
+            raise ValueError(f"compressor row: D_eq = {D} unreachable (inlet {np.degrees(alpha_in):.1f} deg, outlet {np.degrees(alpha_out):.1f} deg)")
+        sigma = 0.61*np.cos(alpha_in)**2*abs(np.tan(alpha_in) - np.tan(alpha_out))/den
+        if sigma > self.params.get('sigma_max', 1.5):
+            raise ValueError(f"compressor row: solidity {sigma:.3f} > {self.params.get('sigma_max', 1.5)} needed for D_eq = {D}")
+        return max(sigma, self.params.get('sigma_min', 0.5))
+
+    @staticmethod
+    def compressor_row_losses(alpha1, alpha2, sigma, AR, incidence_term=0.0):
+        """
+        Loss coefficients, based on the inlet dynamic head 0.5 rho1 v1^2, of a compressor blade row
+        (2026-12-16q, same correlations as the de-swirl stator of the axial turbines, 2026-12-16n; sources:
+        Claude Logs reports/sources_compressor_loss_2026-12-16.md). sigma = c/s, AR = h/c, inlet / outlet
+        angles alpha1, alpha2 [rad] from axial (relative angles for a rotor).
+        - D_eq: Lieblein 1959 (J. Basic Eng. 81), eq. 13-14, turning term |tan a1 - tan a2| (was signed: negative
+          for the rotor); incidence_term = a (i - i*)^1.43 (0 at design).
+        - Profile: theta/c = 0.004 (1 + 3.1 (D_eq - 1)^2 + 0.4 (D_eq - 1)^8);
+          Yp = theta/c 2 sigma / cos a2 (cos a1 / cos a2)^2 (Lieblein & Roudebush 1956, NACA TN 3662; was / sigma).
+        - End wall and secondary: Howell 1945 (Proc. IMechE 153): C_Da = 0.020 s/h, C_Ds = 0.018 C_L^2,
+          C_L = 2 (s/c) |tan a1 - tan a2| cos a_m, omega = sigma C_D cos^2 a1 / cos^3 a_m, tan a_m = (tan a1 + tan a2)/2
+          -> Yew = 0.020 / AR cos^2 a1 / cos^3 a_m (was 0.02 sigma / AR, a_m = mean angle); Ys was missing.
+        Returns D_eq, Yp, Yew, Ys.
+        """
+        turning = abs(np.tan(alpha1) - np.tan(alpha2))
+        D_eq = np.cos(alpha2)/np.cos(alpha1)*(1.12 + incidence_term + 0.61*np.cos(alpha1)**2/sigma*turning)
+        theta_c = 0.004*(1 + 3.1*(D_eq - 1)**2 + 0.4*(D_eq - 1)**8)
+        Yp = theta_c*2*sigma/np.cos(alpha2)*(np.cos(alpha1)/np.cos(alpha2))**2
+        alpha_m = np.arctan(0.5*(np.tan(alpha1) + np.tan(alpha2)))
+        K = sigma*np.cos(alpha1)**2/np.cos(alpha_m)**3   # omega = K C_D (Howell)
+        Yew = 0.020/(sigma*AR)*K
+        C_L = 2/sigma*turning*np.cos(alpha_m)
+        Ys = 0.018*C_L**2*K
+        return D_eq, Yp, Yew, Ys
+
     def computeBladeRow(self,stage,row_type):
         if row_type == 'S': # Stator
             
@@ -292,34 +338,21 @@ class AxialCPMLLossCorrDesign(object):
             
             # 3) Compute cord based on h_blade and AR
             stage.chord_S = stage.h_blade_S/stage.AR_S
-            stage.pitch_S = self.solidityStator*stage.chord_S
+            stage.pitch_S = stage.chord_S/self.solidityStator   # c/s (2026-12-16q)
 
             # stage.n_blade_S = round(2*np.pi*self.r_m/stage.pitch_S)
             # self.n_blade.append(stage.n_blade_S)
             
             # 5) Estimate pressure losses 
-            # 5.1) Aungier : Profile pressure losses                     
-            v_2 = np.sqrt(self.Vel_Tri["vm"]**2 + self.Vel_Tri["vu2"]**2)
-            v_3 = np.sqrt(self.Vel_Tri["vm"]**2 + self.Vel_Tri["vu3"]**2)
-            
-            a = 0.0117 # NACA blade - 0.007 : C.4 circular-arc blade
-            
-            alpha = 0
-            alpha_star = 0
-            
-            D_e = (np.cos(self.Vel_Tri['alpha3'])/np.cos(self.Vel_Tri['alpha2']))*(1.12+a*(alpha - alpha_star)+0.61*np.cos(self.Vel_Tri['alpha2'])**2 / self.solidityStator * (np.tan(self.Vel_Tri['alpha2'])-np.tan(self.Vel_Tri['alpha3'])))
-            
-            P_cst = np.cos(self.Vel_Tri["alpha3"])/2 * self.solidityStator * (v_2/v_3)**2 # Profile Constant
-            
-            Yp = 0.004*(1+3.1*(D_e - 1)**2 + 0.4*(D_e-1)**8)/P_cst
-        
-            # 5.2) Cohen : Endwall losses
-            EW_Cst = np.cos((self.Vel_Tri["alpha2"]+self.Vel_Tri["alpha3"])/2)**3 / np.cos(self.Vel_Tri["alpha2"])**2  # Endwall Constant
-    
-            Yew = 0.02*(self.solidityStator/stage.AR_S)/EW_Cst
-    
-            # Pressure loss 
-            DP_loss = (Yp+Yew)*(self.Vel_Tri['vm']**2 + self.Vel_Tri['vu2']**2)*stage.static_states['D'][2]/2
+            # 2026-12-16q: losses checked on the sources (see compressor_row_losses): Lieblein D_eq and
+            # profile loss, Howell end-wall and secondary losses; stall above D_eq_max (Lieblein: ~2).
+            stage.D_eq_S, Yp, Yew, Ys = self.compressor_row_losses(self.Vel_Tri['alpha2'], self.Vel_Tri['alpha3'], self.solidityStator, stage.AR_S)
+            stage.Yp_S, stage.Yew_S, stage.Ys_S = Yp, Yew, Ys
+            if stage.D_eq_S > self.params.get('D_eq_max', 2.0):
+                raise ValueError(f"compressor row S stall: D_eq = {stage.D_eq_S:.3f} > {self.params.get('D_eq_max', 2.0)}")
+
+            # Pressure loss (profile + end wall + secondary)
+            DP_loss = (Yp+Yew+Ys)*(self.Vel_Tri['vm']**2 + self.Vel_Tri['vu2']**2)*stage.static_states['D'][2]/2
             p0_out = stage.total_states['P'][2]-DP_loss
             
             # Computation of static outlet pressure
@@ -368,34 +401,21 @@ class AxialCPMLLossCorrDesign(object):
             
             # 4) Compute cord based on h_blade and AR
             stage.chord_R = stage.h_blade_R/stage.AR_R
-            stage.pitch_R = self.solidityRotor*stage.chord_R
+            stage.pitch_R = stage.chord_R/self.solidityRotor   # c/s (2026-12-16q)
 
             # stage.n_blade_R = round(2*np.pi*self.r_m/stage.pitch_R)
             # self.n_blade.append(stage.n_blade_R)
             
             # 5) Estimate pressure losses 
-            # 5.1) Aungier : Profile pressure losses                     
-            w_1 = np.sqrt(self.Vel_Tri["vm"]**2 + self.Vel_Tri["wu1"]**2)
-            w_2 = np.sqrt(self.Vel_Tri["vm"]**2 + self.Vel_Tri["wu2"]**2)
-            
-            a = 0.0117 # NACA blade - 0.007 : C.4 circular-arc blade
-            
-            alpha = 0
-            alpha_star = 0
-            
-            D_e = (np.cos(self.Vel_Tri['beta2'])/np.cos(self.Vel_Tri['beta1']))*(1.12+a*(alpha - alpha_star)+0.61*np.cos(self.Vel_Tri['beta1'])**2 / self.solidityRotor * (np.tan(self.Vel_Tri['beta1'])-np.tan(self.Vel_Tri['beta2'])))
-            
-            P_cst = np.cos(self.Vel_Tri["beta2"])/2 * self.solidityRotor * (w_1/w_2)**2 # Profile Constant
-            
-            Yp = 0.004*(1+3.1*(D_e - 1)**2 + 0.4*(D_e-1)**8)/P_cst
-        
-            # 5.2) Cohen : Endwall losses
-            EW_Cst = np.cos((self.Vel_Tri["beta1"]+self.Vel_Tri["beta2"])/2)**3 / np.cos(self.Vel_Tri["beta1"])**2  # Endwall Constant
-    
-            Yew = 0.02*(self.solidityRotor/stage.AR_R)/EW_Cst
-    
-            # Pressure loss 
-            DP_loss = (Yp+Yew)*(self.Vel_Tri['vm']**2 + self.Vel_Tri['wu1']**2)*stage.static_states['D'][1]/2
+            # 2026-12-16q: losses checked on the sources (see compressor_row_losses): Lieblein D_eq and
+            # profile loss, Howell end-wall and secondary losses; stall above D_eq_max (Lieblein: ~2).
+            stage.D_eq_R, Yp, Yew, Ys = self.compressor_row_losses(self.Vel_Tri['beta1'], self.Vel_Tri['beta2'], self.solidityRotor, stage.AR_R)
+            stage.Yp_R, stage.Yew_R, stage.Ys_R = Yp, Yew, Ys
+            if stage.D_eq_R > self.params.get('D_eq_max', 2.0):
+                raise ValueError(f"compressor row R stall: D_eq = {stage.D_eq_R:.3f} > {self.params.get('D_eq_max', 2.0)}")
+
+            # Pressure loss (profile + end wall + secondary)
+            DP_loss = (Yp+Yew+Ys)*(self.Vel_Tri['vm']**2 + self.Vel_Tri['wu1']**2)*stage.static_states['D'][1]/2
             p0_out = stage.total_states['P'][1]-DP_loss
                         
             # Computation of static outlet pressure
@@ -475,8 +495,13 @@ class AxialCPMLLossCorrDesign(object):
         "------------- 2) Velocity Triangle Computation (+ Solidity) -------------------------------------" 
         self.computeVelTriangle()
         
-        self.solidityStator = 2*np.cos(self.Vel_Tri['alpha2'])/np.cos(self.Vel_Tri['alpha1'])*np.sin(abs(self.Vel_Tri['alpha2']-self.Vel_Tri['alpha1']))/self.params['Zweifel']
-        self.solidityRotor  = 2*np.cos(self.Vel_Tri['beta3'])/np.cos(self.Vel_Tri['beta2'])*np.sin(abs(self.Vel_Tri['beta3']-self.Vel_Tri['beta2']))/self.params['Zweifel']
+        # 2026-12-16r: solidity c/s of each row from Lieblein's D_eq at design (see compressor_solidity), stator
+        # alpha2 -> alpha3, rotor beta1 -> beta2; was the Zweifel solidity (turbine criterion). Pitch = chord / solidity.
+        try:
+            self.solidityStator = self.compressor_solidity(self.Vel_Tri['alpha2'], self.Vel_Tri['alpha3'])
+            self.solidityRotor  = self.compressor_solidity(self.Vel_Tri['beta1'], self.Vel_Tri['beta2'])
+        except ValueError:
+            return 10000   # no solidity in [sigma_min, sigma_max] reaches D_eq_design
         
         "------------- 3) Guess u from vMax (subsonic flow)  ---------------------------------------------" 
         
@@ -531,8 +556,8 @@ class AxialCPMLLossCorrDesign(object):
         self.n_blade = []
 
         for stage in self.stages:
-              stage.pitch_S = self.solidityStator*stage.chord_S
-              stage.pitch_R = self.solidityRotor*stage.chord_R
+              stage.pitch_S = stage.chord_S/self.solidityStator   # c/s (2026-12-16q)
+              stage.pitch_R = stage.chord_R/self.solidityRotor   # c/s (2026-12-16q)
 
               stage.n_blade_S = round(2*np.pi*self.r_m/stage.pitch_S)
               self.n_blade.append(stage.n_blade_S)
@@ -666,13 +691,13 @@ if case_study == 'Cuerva':
         )
 
     Comp.set_parameters(
-        Zweifel = 0.8, # [-]
+        Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
         Re_min = 5e5, # [-]
         AR_min = 1, # [-]
         r_hub_tip_max = 0.95, # [-]
         r_hub_tip_min = 0.6, # [-]
         r_m_bounds = [0.05,0.2], # [m]
-        psi_bounds = [0.7,1.4], # [-]
+        psi_bounds = [0.3,0.7], # [-] (2026-12-16r, Basile; was [0.7, 1.4]: rotor stall)
         phi_bounds = [0.2,0.8], # [-] 
         R_bounds = [0.49,0.51], # [-]
         )
@@ -691,13 +716,13 @@ elif case_study == 'Zorlu':
         )
     
     Comp.set_parameters(
-        Zweifel = 0.8, # [-]
+        Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
         Re_min = 5e5, # [-]
         AR_min = 1, # [-]
         r_hub_tip_max = 0.95, # [-]
         r_hub_tip_min = 0.6, # [-]
         r_m_bounds = [0.05,0.2], # [m]
-        psi_bounds = [0.7,1.4], # [-]
+        psi_bounds = [0.3,0.7], # [-] (2026-12-16r, Basile; was [0.7, 1.4]: rotor stall)
         phi_bounds = [0.2,0.8], # [-] 
         R_bounds = [0.49,0.51], # [-]
         )
