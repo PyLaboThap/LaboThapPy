@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pyswarms as ps
 
-from labothappy.correlations.turbomachinery.radial_compressor_losses import radial_compressor_rotor_losses, radial_compressor_stator_losses
+from labothappy.correlations.turbomachinery.loss_models.radial_compressor_losses import radial_compressor_rotor_losses, radial_compressor_stator_losses
 
 import warnings
 warnings.filterwarnings("ignore")

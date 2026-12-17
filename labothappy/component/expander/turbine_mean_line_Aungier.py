@@ -1,7 +1,7 @@
 from labothappy.connector.mass_connector import MassConnector
 from labothappy.connector.work_connector import WorkConnector
 
-from labothappy.correlations.turbomachinery.aungier_axial_turbine import aungier_loss_model
+from labothappy.correlations.turbomachinery.loss_models.aungier_axial_turbine import aungier_loss_model
 from labothappy.component.base_component import BaseComponent
 from labothappy.connector.mass_connector import MassConnector
 from labothappy.toolbox.turbomachinery.mean_line_axial_turbine_mapping import map_plot, map_plot_clean, plot_power_eta_vs_mdot, filter_sparse_by_proximity

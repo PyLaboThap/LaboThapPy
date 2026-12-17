@@ -2,7 +2,7 @@ from labothappy.component.base_component import BaseComponent
 from labothappy.connector.mass_connector import MassConnector
 from labothappy.connector.work_connector import WorkConnector
 
-from labothappy.correlations.turbomachinery.radial_compressor_losses import radial_compressor_rotor_losses, radial_compressor_stator_losses
+from labothappy.correlations.turbomachinery.loss_models.radial_compressor_losses import radial_compressor_rotor_losses, radial_compressor_stator_losses
 
 from CoolProp.CoolProp import PropsSI
 import CoolProp.CoolProp as CP

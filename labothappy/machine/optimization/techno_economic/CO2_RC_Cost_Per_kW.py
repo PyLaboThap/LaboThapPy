@@ -16,7 +16,7 @@ from pyswarms.single import GlobalBestPSO
 from tqdm import tqdm
 from joblib import Parallel, delayed
 
-from labothappy.sizing.turbomachinery.turbine.axial.sizing_1D.mean_line_axial_turbine_loss_model_design_aungier import AxialTurbineMeanLineDesign
+from labothappy.sizing.turbomachinery.turbine.axial.axial_ML_design import AxialTurbineMeanLineDesign
 from labothappy.sizing.turbomachinery.turbine.radial.mean_line_radial_turbine_loss_model_design_parallel import RadialTurbineMeanLineDesign
 from labothappy.sizing.heat_exchanger.shell_and_tube.shell_and_tube_sizing_PSO_parallel import ShellAndTubeSizingOpt
 from labothappy.sizing.heat_exchanger.PCHE.PCHE_PSO import PCHESizingOpt

@@ -15,12 +15,25 @@ sont calculés analytiquement pour satisfaire simultanément :
 Les coefficients M1, M2, M3 (dérivées secondes aux nœuds) sont calculés
 par les formules d'Aungier, puis convertis en bras de contrôle Bézier.
 
+2026-12-17 x (Basile : correction) : M1, M2, M3 sont les dérivées secondes de la
+spline cubique Y(X) à extrémités imposées (clamped) passant par les 3 points
+(formules vérifiées : ce sont les 3 équations de continuité de cette spline).
+Une seule Bézier cubique ne peut pas représenter cette spline : la courbe est
+donc rendue EXACTEMENT par deux Bézier cubiques, une par intervalle [X1, X2] et
+[X2, X3]. Avant : une seule Bézier dont les bras mélangeaient pentes et
+dérivées secondes ; sur l'exemple ci-dessous elle partait à 79.9° (5° demandé),
+arrivait à -59.8° (88° demandé) et manquait (X2, Y2) de 3.2 mm.
+Limites : X strictement croissant (X1 < X2 < X3), angles |alpha| < 90°
+(Y fonction de X) ; la spline peut dépasser entre les nœuds si les pentes
+imposées sont très différentes de celles des cordes.
+
 Segments droits optionnels de longueur L1 (inlet) et L3 (outlet) peuvent
 précéder / suivre la Bézier, dans la direction des tangentes imposées.
 """
 
 from __future__ import annotations
 
+import warnings
 import numpy as np
 import matplotlib.pyplot as plt
 from math import comb
@@ -74,9 +87,8 @@ def _aungier_bezier_ctrl(
 
     M3 = - 3*(Y3-Y2)/(X3-X2)²  +  3*dY3/(X3-X2)  -  M2/2
 
-    Les bras de contrôle intérieurs de la Bézier cubique sont ensuite :
-        P1 = P0 + (X2-X1)/3 * [1, dY1 + M1*(X2-X1)/3]  (approx. linéaire)
-        P2 = P3 - (X3-X2)/3 * [1, dY3 + M3*(X3-X2)/3]
+    La spline est rendue par deux Bézier cubiques (2026-12-17 x), voir
+    plus bas ; avant, une seule Bézier dont les bras étaient faux.
 
     Note : M1, M2, M3 sont les dérivées secondes d(²Y)/dX² aux trois
     nœuds — ils servent à positionner P1 et P2 de façon à honorer
@@ -90,7 +102,9 @@ def _aungier_bezier_ctrl(
 
     Retourne
     --------
-    ctrl : (4, 2) ndarray  [P0, P1, P2, P3]
+    ctrl : (7, 2) ndarray  polygone composite : points 0-3 = Bézier [X1, X2],
+           points 3-6 = Bézier [X2, X3] (point 3 = (X2, Y2) commun)
+    (M1, M2, M3)
     """
     # ── Dérivées secondes aux nœuds (formules Aungier) ────────────────
     M2 = (  6.0 * (Y3 - Y2) / ((X3 - X2) * (X3 - X1))
@@ -105,25 +119,31 @@ def _aungier_bezier_ctrl(
            + 3.0 * dY3       / (X3 - X2)
            - M2 / 2.0 )
 
-    # ── Conversion en points de contrôle Bézier cubique ───────────────
-    # Pour une Bézier cubique B(t) avec t ∈ [0,1] paramétré par X :
-    #   B'(0)  = 3*(P1-P0) / (X3-X1)  →  P1 = P0 + h13/3 * [1, dY1']
-    #   B'(1)  = 3*(P3-P2) / (X3-X1)  →  P2 = P3 - h13/3 * [1, dY3']
-    # où dY1' et dY3' tiennent compte des corrections de courbure M1/M3.
+    # ── Conversion en points de contrôle Bézier (2026-12-17 x) ────────
+    # Sur un intervalle [Xa, Xb] (h = Xb - Xa), un polynôme cubique Y(X) de
+    # pentes Ya', Yb' aux extrémités est exactement la Bézier cubique
+    #   Q0 = (Xa, Ya),  Q1 = Q0 + h/3 * [1, Ya'],
+    #   Q2 = Q3 - h/3 * [1, Yb'],  Q3 = (Xb, Yb)
+    # (X(t) linéaire en t). Pente de la spline au nœud intérieur X2 :
+    #   Y'(X2) = (Y2 - Y1)/h12 + h12*(M1 + 2*M2)/6
+    if not (X1 < X2 < X3):
+        raise ValueError("Bézier d'Aungier : il faut X1 < X2 < X3")
     h12 = X2 - X1
     h23 = X3 - X2
-    h13 = X3 - X1
+    dY2 = (Y2 - Y1) / h12 + h12 * (M1 + 2.0 * M2) / 6.0
 
-    # Pentes corrigées aux extrémités (dérivée première incluant M)
-    dY1_corr = dY1 + M1 * h12 / 3.0
-    dY3_corr = dY3 - M3 * h23 / 3.0
+    def _segment(Xa, Ya, sa, Xb, Yb, sb):
+        h = Xb - Xa
+        Q0 = np.array([Xa, Ya])
+        Q3 = np.array([Xb, Yb])
+        return np.array([Q0, Q0 + h / 3.0 * np.array([1.0, sa]),
+                         Q3 - h / 3.0 * np.array([1.0, sb]), Q3])
 
-    P0 = np.array([X1, Y1])
-    P3 = np.array([X3, Y3])
-    P1 = P0 + (h13 / 3.0) * np.array([1.0, dY1_corr])
-    P2 = P3 - (h13 / 3.0) * np.array([1.0, dY3_corr])
+    seg1 = _segment(X1, Y1, dY1, X2, Y2, dY2)
+    seg2 = _segment(X2, Y2, dY2, X3, Y3, dY3)
 
-    return np.array([P0, P1, P2, P3]), (M1, M2, M3)
+    # Polygone de contrôle composite (7, 2) : seg1 puis seg2 (point X2 commun)
+    return np.vstack([seg1, seg2[1:]]), (M1, M2, M3)
 
 
 # ─────────────────────────────────────────────
@@ -216,12 +236,15 @@ def build_meridional_channel(
     dict :
         "contour"    – (m, 2)   contour complet (L1 + Bézier + L3, clippé si r_out)
         "bezier"     – (m, 2)   partie Bézier seule
-        "ctrl"       – (4, 2)   points de contrôle Bézier
+        "ctrl"       – (7, 2)   points de contrôle des 2 Bézier (point 3 commun)
         "M1","M2","M3"          dérivées secondes aux nœuds (scalaires)
         "seg_inlet"  – (m, 2) | None   segment droit inlet
         "seg_outlet" – (m, 2) | None   segment droit outlet
         "x_out"      – float | None    x à l'intersection r_out
     """
+    # 2026-12-17 x: Y est une fonction de X -> tangente verticale impossible
+    if abs(alpha1_deg) >= 90.0 or abs(alpha3_deg) >= 90.0:
+        raise ValueError("Bézier d'Aungier : |alpha| < 90° requis (Y fonction de X)")
     dY1 = np.tan(np.radians(alpha1_deg))
     dY3 = np.tan(np.radians(alpha3_deg))
 
@@ -232,9 +255,19 @@ def build_meridional_channel(
         X3, Y3, dY3,
     )
 
-    # ── Courbe Bézier ──────────────────────────────────────────────────
-    t_bez  = np.linspace(0.0, 1.0, n_points)
-    bezier = _bezier_order_n(ctrl, t_bez)
+    # ── Courbe Bézier : deux segments cubiques (2026-12-17 x) ──────────
+    n1     = max(2, n_points // 2)
+    t1     = np.linspace(0.0, 1.0, n1)
+    t2     = np.linspace(0.0, 1.0, n_points - n1 + 1)
+    bezier = np.vstack([_bezier_order_n(ctrl[0:4], t1),
+                        _bezier_order_n(ctrl[3:7], t2)[1:]])
+
+    # 2026-12-17 x: une pente imposée proche de 90° fait osciller la spline
+    # (ex. du hub ci-dessous : Y non monotone dès alpha3 ~ 85°, Y < 0 à 88°)
+    dY = np.diff(bezier[:, 1])
+    if np.any(dY > 0) and np.any(dY < 0):
+        warnings.warn("Bézier d'Aungier : contour non monotone en Y (spline qui "
+                      "oscille, pente imposée trop raide ?)")
 
     # ── Segments droits optionnels ─────────────────────────────────────
     n_seg  = max(10, n_points // 20)

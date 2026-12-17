@@ -7,7 +7,7 @@ factor checked in the design passes, 2026-12-17 r).
 Basile: "Reecris le code d'equilibre radial alors, en reprenant le code 1D, et en y ajoutant simplement
 l'equilibre radial ISRE avec le calcul des geometries".
 
-- Performance: the 1D mean-line model with Aungier losses (sizing_1D/mean_line_axial_turbine_loss_model_design_aungier,
+- Performance: the 1D mean-line model with Aungier losses (axial_ML_design,
   class AxialTurbineMeanLineDesign), inherited unchanged: same inputs, parameters, design variables, loss model,
   Dh0 loop on p_ex, PSO (design, design_parallel) and outputs.
 - Spanwise flow: isentropic simple radial equilibrium (ISRE: h0 and s uniform along the span, NASA SP-290 vol. 1,
@@ -54,7 +54,7 @@ import numpy as np
 import CoolProp.CoolProp as CP
 import matplotlib.pyplot as plt
 
-from labothappy.sizing.turbomachinery.turbine.axial.sizing_1D.mean_line_axial_turbine_loss_model_design_aungier import (
+from labothappy.sizing.turbomachinery.turbine.axial.axial_ML_design import (
     AxialTurbineMeanLineDesign as AxialTurbineMeanLine1D)
 from labothappy.correlations.turbomachinery.blade_geometry import (pritchard_section_chord,
     pritchard_section_chord_tmax, mirror, edge_radius_from_blockage, naca65_design, naca65_cascade_section,
@@ -420,7 +420,7 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
 
 if __name__ == "__main__":
 
-    # Examples of the 1D model (sizing_1D/mean_line_axial_turbine_loss_model_design_aungier.py), same inputs and
+    # Examples of the 1D model (axial_ML_design.py), same inputs and
     # parameters, + the parameters of the radial equilibrium and of the blade sections (below)
     case_study = "Salah_Case"   # 'Cuerva', 'Zorlu', 'TCO2_ORC' or 'Salah_Case'
 

@@ -64,7 +64,10 @@ def rotor_passage_losses(beta4, beta5, L_z, r4, r5h, r5s, r5, b4, b5, n_blade_R,
     c = L_z/np.cos(beta_mean)
     
     # Hydraulic length in the rotor
-    L_h = (np.pi/4)*((L_z-b4/2) + (r4 - r5s - b5/2))
+    # T57 (2026-12-17 y): hub radius r5h (was r5s): L_H = pi/4 [(Z_r - b4/2) + (r4 - r5h - b5/2)], Deng et al.
+    # (2018), Appl. Sci. 8(11) 2038, eq. 6 (CETI model, Whitfield & Baines 1990). Mean line: axially from b4/2
+    # to L_z, radially from r4 to the mean exit radius r5h + b5/2 (with r5s the radial term was short by b5).
+    L_h = (np.pi/4)*((L_z-b4/2) + (r4 - r5h - b5/2))
     
     # Mean hydraulic diameter 
     # Inlet: flow area 2 pi r4 b4, wetted perimeter 2 pi r4 + Z b4 (T6, 2026-12-15: was r4**b4)

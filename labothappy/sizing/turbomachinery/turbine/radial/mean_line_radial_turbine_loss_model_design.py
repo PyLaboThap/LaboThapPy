@@ -6,7 +6,7 @@ Created on Thu Aug 21 13:31:47 2025
 """
 
 from labothappy.connector.mass_connector import MassConnector
-from labothappy.correlations.turbomachinery.radial_turbine_losses import nozzle_losses, rotor_losses
+from labothappy.correlations.turbomachinery.loss_models.radial_turbine_losses import nozzle_losses, rotor_losses
 
 from CoolProp.CoolProp import PropsSI
 from scipy.optimize import fsolve, minimize, root, least_squares

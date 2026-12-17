@@ -7,8 +7,8 @@ from CoolProp.CoolProp import PropsSI
 from scipy.optimize import fsolve, minimize, differential_evolution
 import pyswarms as ps
 # 2026-12-17d: inlet guide vane = accelerating cascade: Aungier losses and the stator geometry of turbine A
-from labothappy.correlations.turbomachinery.aungier_axial_turbine import aungier_loss_model
-from labothappy.sizing.turbomachinery.turbine.axial.sizing_1D.mean_line_axial_turbine_loss_model_design_aungier import AxialTurbineMeanLineDesign
+from labothappy.correlations.turbomachinery.loss_models.aungier_axial_turbine import aungier_loss_model
+from labothappy.sizing.turbomachinery.turbine.axial.axial_ML_design import AxialTurbineMeanLineDesign
 
 import CoolProp.CoolProp as CP
 import matplotlib.pyplot as plt
