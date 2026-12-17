@@ -902,9 +902,19 @@ class RadialTurbineMeanLineDesign(object):
         for c in costs:
             if c < 1000:
                 n_valid += 1
-        if self.pso_verbose:
-            tqdm.write(f"Iteration {self.pso_iteration:3d} | best objective {self.pso_best_obj:.5f} | "
-                       f"best of this iteration {best_now:.5f} | successful designs {n_valid}/{len(costs)}")
+        if not self.pso_verbose:
+            return
+        # 2026-12-17l (Basile: "fais pareil pour la turbine C et la radiale", as turbine A in 2026-12-17k):
+        # one status line, overwritten at each iteration (was one printed line per iteration).
+        # design_parallel shows it in the progress bar of the next iteration and prints the last one.
+        self.pso_status_text = (f"Iteration {self.pso_iteration:3d} | best objective {self.pso_best_obj:.5f} | "
+                                f"best of this iteration {best_now:.5f} | successful designs {n_valid}/{len(costs)}")
+        self.pso_status_short = {"best": f"{self.pso_best_obj:.5f}", "successful": f"{n_valid}/{len(costs)}"}
+        if getattr(self, 'pso_bar_mode', False):
+            return
+        width = getattr(self, 'pso_status_len', 0)
+        print("\r" + self.pso_status_text.ljust(width), end="", flush=True)
+        self.pso_status_len = len(self.pso_status_text)
 
     def design(self, n_particles=10, max_iter=50, verbose=True):
         """Sequential PSO (one process). n_particles: swarm size; max_iter: maximum number of PSO
@@ -950,10 +960,14 @@ class RadialTurbineMeanLineDesign(object):
         self.pso_verbose = verbose
         self.pso_iteration = 0
         self.pso_best_obj = np.inf
+        self.pso_bar_mode = False          # 2026-12-17l: status line overwritten in place
+        self.pso_status_len = 0
 
         # One optimize() call (T49, 2026-12-15): repeated optimize(iters=1) calls reset the personal
         # bests; no W_dot raise (Dh0 is converged per particle in design_system).
         optimizer.optimize(objective_wrapper, iters=max_iter, verbose=False)
+        if verbose and self.pso_status_len:
+            print()                        # 2026-12-17l: end the status line
 
         best_pos = optimizer.swarm.best_pos
         self.design_system(best_pos)
@@ -1026,7 +1040,11 @@ class RadialTurbineMeanLineDesign(object):
         
         def objective_wrapper(X):
             X = np.asarray(X, dtype=float)
-            with tqdm_joblib(tqdm(total=len(X), desc="Particles", unit="pt")):
+            # 2026-12-17l: one bar per iteration, removed when the iteration is done (leave=False), with
+            # the status of the previous iteration (was a bar kept on screen at each iteration)
+            with tqdm_joblib(tqdm(total=len(X), desc=f"Turbine iteration {self.pso_iteration + 1}", unit="pt",
+                                  leave=False, ncols=120, dynamic_ncols=False,
+                                  postfix=getattr(self, 'pso_status_short', None))):
                 results = Parallel(n_jobs=n_jobs, backend=backend, batch_size=chunksize)(
                     delayed(_eval_particle)(
                         xi, snapshot["cls"], snapshot["fluid"],
@@ -1052,11 +1070,16 @@ class RadialTurbineMeanLineDesign(object):
         self.pso_verbose = verbose
         self.pso_iteration = 0
         self.pso_best_obj = np.inf
+        self.pso_bar_mode = True           # 2026-12-17l: status in the bar, last one printed at the end
+        self.pso_status_short = None
+        self.pso_status_text = None
 
         # One optimize() call (T49, 2026-12-15): repeated optimize(iters=1) calls reset the personal
         # bests; no W_dot raise (T48: Dh0 is converged per particle in design_system, the guess
         # inputs['W_dot'] stays fixed so that the objective does not change between iterations).
         optimizer.optimize(objective_wrapper, iters=max_iter, verbose=False)
+        if verbose and self.pso_status_text:
+            print(self.pso_status_text)
 
         best_pos = optimizer.swarm.best_pos
     

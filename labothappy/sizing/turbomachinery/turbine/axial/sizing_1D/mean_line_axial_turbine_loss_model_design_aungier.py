@@ -1195,7 +1195,8 @@ class AxialTurbineMeanLineDesign(object):
         if stage.M2_S <= 0.5:
             stage.delta_S = delta_0S
         else:
-            X = 2*stage.M2_S-1
+            # T14 (2026-12-17g): blend f = 1 at M = 0.5 to f = 0 at M = 1; X <= 1 (f < 0 above M = 1)
+            X = min(2*stage.M2_S-1, 1.0)
             stage.delta_S = delta_0S*(1-10*X**3 + 15*X**4 - 6*X**5)
         
         return 
@@ -1207,7 +1208,8 @@ class AxialTurbineMeanLineDesign(object):
         if stage.M3_R <= 0.5:
             stage.delta_R = delta_0R
         else:
-            X = 2*stage.M3_R-1
+            # T14 (2026-12-17g): blend f = 1 at M = 0.5 to f = 0 at M = 1; X <= 1 (f < 0 above M = 1)
+            X = min(2*stage.M3_R-1, 1.0)
             stage.delta_R = delta_0R*(1-10*X**3 + 15*X**4 - 6*X**5)
 
         return 
@@ -1733,6 +1735,8 @@ class AxialTurbineMeanLineDesign(object):
         self.penalty_1 = max(self.r_hub_tip[0] - self.params['r_hub_tip_max'],0)*100
         self.penalty_2 = max(self.params['r_hub_tip_min'] - self.r_hub_tip[-1],0)*100
         
+        self.params['p_rel_tol'] = self.params.get('p_rel_tol', 0.01)
+        
         if abs((self.inputs["p_ex"] - self.stages[-1].get_static_prop('P',2))/self.inputs["p_ex"]) >= self.params['p_rel_tol']:
             self.penalty_3 = abs((self.inputs["p_ex"] - self.stages[-1].get_static_prop('P',2))/self.inputs["p_ex"])*100
             self.Pressure_Deviation = self.inputs["p_ex"] - self.stages[-1].get_static_prop('P',2)
@@ -1789,8 +1793,35 @@ class AxialTurbineMeanLineDesign(object):
         else:
             best_text = (f"{self.pso_best_obj:.5f} (eta_is {self.pso_best_eta:.4f}, "
                          f"penalty {self.pso_best_penalty:.3f})")
-        tqdm.write(f"Iteration {self.pso_iteration:3d} | best objective {best_text} | "
-                   f"best of this iteration {best_now:.5f} | valid designs {n_valid}/{len(costs)}")
+        # 2026-12-17k (Basile: "Enleve aussi le texte qui est printe de l'iteration precedente"): one line,
+        # overwritten at each iteration (was one printed line per iteration). design_parallel shows it in
+        # the progress bar of the next iteration (pso_status_short) and prints the last one at the end.
+        self.pso_status_text = (f"Iteration {self.pso_iteration:3d} | best objective {best_text} | "
+                                f"best of this iteration {best_now:.5f} | valid designs {n_valid}/{len(costs)}")
+        self.pso_status_short = {"best": f"{self.pso_best_obj:.5f}",
+                                 "eta": "-" if self.pso_best_eta is None else f"{self.pso_best_eta:.4f}",
+                                 "valid": f"{n_valid}/{len(costs)}"}
+        if getattr(self, 'pso_bar_mode', False):
+            return
+        width = getattr(self, 'pso_status_len', 0)
+        print("\r" + self.pso_status_text.ljust(width), end="", flush=True)
+        self.pso_status_len = len(self.pso_status_text)
+
+    @staticmethod
+    def fix_equal_bounds(bounds):
+        """
+        2026-12-17j: a design variable can be imposed with lower = upper bound (e.g. M_1st_bounds =
+        [0.3, 0.3], examples Cuerva and Zorlu, was M_1_st = 0.3). pyswarms cannot handle a zero range
+        (the 'periodic' boundary handler divides by it: positions NaN). The upper bound of these
+        dimensions is moved by 1e-9 (relative) for pyswarms, and the objective uses the imposed value.
+        Returns (bounds for pyswarms, mask of the imposed dimensions, imposed values).
+        """
+        lb = np.asarray(bounds[0], dtype=float)
+        ub = np.array(bounds[1], dtype=float)
+        fixed = ub <= lb
+        x_fixed = lb[fixed]
+        ub[fixed] = lb[fixed] + 1e-9*np.maximum(np.abs(lb[fixed]), 1.0)
+        return (lb, ub), fixed, x_fixed
 
     def design(self, verbose=True):
         bounds = (np.array([
@@ -1815,9 +1846,11 @@ class AxialTurbineMeanLineDesign(object):
         if "Omega_choices" in self.params:
             bounds[0][4] = min(self.params['Omega_choices'])
             bounds[1][4] = max(self.params['Omega_choices'])
+        bounds, fixed, x_fixed = self.fix_equal_bounds(bounds)   # 2026-12-17j
 
         def objective_wrapper(x):
             rounded_x = np.copy(x)
+            rounded_x[:, fixed] = x_fixed   # 2026-12-17j: dimensions with lower = upper bound
             costs, wdots = [], []
             etas, penalties = [], []
             for xi in rounded_x:
@@ -1839,7 +1872,7 @@ class AxialTurbineMeanLineDesign(object):
             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
             bounds=bounds,
             ftol=1e-3,
-            ftol_iter=5,
+            ftol_iter=10,
         )
 
         # One optimize() call (T48 / T49, 2026-12-15). The work Dh0 is converged per particle in
@@ -1852,10 +1885,15 @@ class AxialTurbineMeanLineDesign(object):
         self.pso_best_obj = np.inf
         self.pso_best_eta = None
         self.pso_best_penalty = None
+        self.pso_bar_mode = False          # 2026-12-17k: status line overwritten in place
+        self.pso_status_len = 0
 
         optimizer.optimize(objective_wrapper, iters=40, verbose=False)
+        if verbose and self.pso_status_len:
+            print()                        # 2026-12-17k: end the status line
 
-        best_pos = optimizer.swarm.best_pos
+        best_pos = np.copy(optimizer.swarm.best_pos)
+        best_pos[fixed] = x_fixed   # 2026-12-17j
         self.design_system(best_pos)
         self.cost_estimation()
         
@@ -1901,6 +1939,7 @@ class AxialTurbineMeanLineDesign(object):
         if "Omega_choices" in self.params:
             bounds[0][4] = min(self.params['Omega_choices'])
             bounds[1][4] = max(self.params['Omega_choices'])
+        bounds, fixed, x_fixed = self.fix_equal_bounds(bounds)   # 2026-12-17j
 
     
         # snapshot of class + parameters
@@ -1930,8 +1969,13 @@ class AxialTurbineMeanLineDesign(object):
         }
     
         def objective_wrapper(X):
-            X = np.asarray(X, dtype=float)
-            # Reuse the single persistent bar
+            X = np.array(X, dtype=float)
+            X[:, fixed] = x_fixed   # 2026-12-17j: dimensions with lower = upper bound
+            # 2026-12-17j (Basile): one bar per iteration, removed when the iteration is done (was one
+            # bar for the whole run, printed again under each iteration line)
+            pbar = tqdm(total=len(X), desc=f"Turbine iteration {self.pso_iteration + 1}", unit="pt",
+                        leave=False, ncols=120, dynamic_ncols=False,
+                        postfix=getattr(self, 'pso_status_short', None))   # 2026-12-17k: last iteration
             with tqdm_joblib(pbar):
                 results = Parallel(n_jobs=n_jobs, backend=backend, batch_size=chunksize)(
                     delayed(_eval_particle)(
@@ -1940,6 +1984,7 @@ class AxialTurbineMeanLineDesign(object):
                         snapshot["inputs"]
                     ) for xi in X
                 )
+            pbar.close()
             costs, etas, penalties = [], [], []
             for c, w, rec in results:
                 costs.append(c)
@@ -1961,16 +2006,6 @@ class AxialTurbineMeanLineDesign(object):
             ftol=1e-3, ftol_iter=5,
         )
 
-        # ONE persistent bar for the whole optimization
-        pbar = tqdm(
-            total=optimizer.swarm.n_particles * max_iter,
-            desc="Turbine",
-            unit="pt",
-            leave=False,         # REMOVE previous bar when done
-            ncols=100,
-            dynamic_ncols=False
-        )
-
         # One optimize() call (T48 / T49, 2026-12-15). The work Dh0 is converged per particle in
         # design_system, so the objective no longer changes between iterations (no W_dot raise), and
         # repeated optimize(iters=1) calls reset the personal bests. Stop: the best cost changes by
@@ -1981,11 +2016,15 @@ class AxialTurbineMeanLineDesign(object):
         self.pso_best_obj = np.inf
         self.pso_best_eta = None
         self.pso_best_penalty = None
+        self.pso_bar_mode = True           # 2026-12-17k: status in the bar, last one printed at the end
+        self.pso_status_short = None
 
         optimizer.optimize(objective_wrapper, iters=max_iter, verbose=False)
+        if verbose and getattr(self, 'pso_status_text', None):
+            print(self.pso_status_text)
 
-        pbar.close()
-        best_pos = optimizer.swarm.best_pos
+        best_pos = np.copy(optimizer.swarm.best_pos)
+        best_pos[fixed] = x_fixed   # 2026-12-17j
         
         self.allowable_positions.sort(key=lambda x: x[0])
 
@@ -2030,7 +2069,7 @@ class AxialTurbineMeanLineDesign(object):
 
 if __name__ == "__main__":
 
-    case_study = "TCO2_ORC"
+    case_study = "Salah_Case"
     
     Turb = AxialTurbineMeanLineDesign('Cyclopentane')
     
@@ -2056,7 +2095,7 @@ if __name__ == "__main__":
             phi_bounds = [0.4,0.8], # [-]
             R_bounds = [0.4,0.6], # [-]
             r_m_bounds = [0.1, 0.6], # [m]
-            M_1_st = 0.3, # [-]
+            M_1st_bounds = [0.3, 0.3], # [-] : 2026-12-17j, was M_1_st = 0.3 (M_1st is now a design variable)
             damping = 0.2, # [-]
             delta_tip = 0.4*1e-3, # [m] : tip clearance
             N_lw = 0, # [-] : Number of lashing wires
@@ -2088,7 +2127,7 @@ if __name__ == "__main__":
             phi_bounds = [0.4,0.7], # [-]
             R_bounds = [0.45,0.55], # [-]
             r_m_bounds = [0.15, 0.5], # [m]
-            M_1_st = 0.3, # [-]
+            M_1st_bounds = [0.3, 0.3], # [-] : 2026-12-17j, was M_1_st = 0.3 (M_1st is now a design variable)
             damping = 0.2, # [-]
             delta_tip = 0.4*1e-3, # [m] : tip clearance
             N_lw = 0, # [-] : Number of lashing wires
@@ -2149,12 +2188,12 @@ if __name__ == "__main__":
             AR_min = 0.8, # [-]
             r_hub_tip_max = 0.95, # [-]
             r_hub_tip_min = 0.5, # [-]
-            Re_bounds = [1*1e6,7*1e6], # [-]
-            psi_bounds = [1.5,2.5], # [-]
-            phi_bounds = [0.6,0.9], # [-]
+            Re_bounds = [1*1e6,1e7], # [-]
+            psi_bounds = [1,2.5], # [-]
+            phi_bounds = [0.4,1], # [-]
             R_bounds = [0.45,0.55], # [-]
-            r_m_bounds = [0.15, 0.5], # [m]
-            M_1_st = 0.5, #0.3, # [-]
+            r_m_bounds = [0.15, 0.6], # [m]
+            M_1st_bounds = [0.2,0.7], #0.3, # [-]
             damping = 0.2, # [-]
             delta_tip = 0.4*1e-3, # [m] : tip clearance
             N_lw = 0, # [-] : Number of lashing wires

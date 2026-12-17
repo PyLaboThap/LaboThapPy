@@ -48,3 +48,17 @@
 2025-10-27 14:00:32,531 - yfinance - ERROR - 
 1 Failed download:
 2025-10-27 14:00:32,531 - yfinance - ERROR - ['CPIAUCSL']: YFTzMissingError('possibly delisted; no timezone found')
+2026-12-17 12:45:00,331 - pyswarms.backend.generators - ERROR - Bounds and/or init_pos should be of size (6,)
+Traceback (most recent call last):
+  File "C:\Users\basil\anaconda3\Lib\site-packages\pyswarms\backend\generators.py", line 81, in generate_swarm
+    pos = center * np.random.uniform(
+                   ~~~~~~~~~~~~~~~~~^
+        low=min_bounds, high=max_bounds, size=(n_particles, dimensions)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "numpy/random/mtrand.pyx", line 1190, in numpy.random.mtrand.RandomState.uniform
+  File "numpy/random/_common.pyx", line 619, in numpy.random._common.cont
+  File "numpy/random/_common.pyx", line 536, in numpy.random._common.cont_broadcast_2
+  File "../numpy/__init__.cython-30.pxd", line 783, in numpy.PyArray_MultiIterNew3
+ValueError: shape mismatch: objects cannot be broadcast to a single shape.  Mismatch is between arg 0 with shape (50, 6) and arg 1 with shape (50, 5).

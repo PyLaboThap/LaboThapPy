@@ -2,7 +2,7 @@
 
 # --- loading libraries 
 
-from connector.mass_connector import MassConnector
+from labothappy.connector.mass_connector import MassConnector
 from CoolProp.CoolProp import PropsSI
 from scipy.optimize import fsolve, minimize
 
@@ -411,13 +411,15 @@ class AxialCPMLEtaDesign(object):
                 # Determine minimum chord to satisfy minimum Reynolds
                 # by using velocity, density and viscosity at the blade outlet
     
-                self.h_blade[i][0] = self.A_flow[i][0]/(4*np.pi*self.r_m)
-                self.h_blade[i][1] = self.A_flow[i][1]/(4*np.pi*self.r_m)
+                self.h_blade[i][0] = self.A_flow[i][0]/(2*np.pi*self.r_m)   # 2026-12-17a: annulus pi (r_t^2 - r_h^2) = 2 pi r_m h (was 4 pi: half the mass flow)
+                self.h_blade[i][1] = self.A_flow[i][1]/(2*np.pi*self.r_m)   # 2026-12-17a: annulus pi (r_t^2 - r_h^2) = 2 pi r_m h (was 4 pi: half the mass flow)
     
                 cord_min[i][0] = (self.params['Re_min']*self.stages[i].static_states['V'][2])/(self.stages[i].static_states['D'][2]*self.Vel_Tri['vm'])
                 cord_min[i][1] = (self.params['Re_min']*self.stages[i].static_states['V'][3])/(self.stages[i].static_states['D'][3]*self.Vel_Tri['vm'])
         
-                self.AR_max = min(self.h_blade.flatten()/cord_min.flatten()) 
+                # 2026-12-17a: AR capped at params['AR_max'] (default 5, Basile)
+                self.AR_Re = min(self.h_blade.flatten()/cord_min.flatten())
+                self.AR_max = min(self.AR_Re, self.params.get('AR_max', 5))
             
                 self.r_tip.append(self.r_m + self.h_blade[i][0]/2)
                 self.r_hub.append(self.r_m - self.h_blade[i][0]/2)
@@ -486,6 +488,7 @@ if case_study == 'Cuerva':
         Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
         Re_min = 5e5, # [-]
         AR_min = 1, # [-]
+        AR_max = 5, # [-] cap of the first-row aspect ratio (2026-12-17a)
         r_hub_tip_max = 0.95, # [-]
         r_hub_tip_min = 0.6, # [-]
         )
@@ -510,6 +513,7 @@ elif case_study == 'Zorlu':
         Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
         Re_min = 5e5, # [-]
         AR_min = 1, # [-]
+        AR_max = 5, # [-] cap of the first-row aspect ratio (2026-12-17a)
         r_hub_tip_max = 0.95, # [-]
         r_hub_tip_min = 0.6, # [-]
         )

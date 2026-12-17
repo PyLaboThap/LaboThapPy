@@ -5,7 +5,7 @@ Created on Thu Aug 21 13:31:47 2025
 @author: Basile
 """
 
-from connector.mass_connector import MassConnector
+from labothappy.connector.mass_connector import MassConnector
 from CoolProp.CoolProp import PropsSI
 from scipy.optimize import fsolve, minimize, root_scalar
 

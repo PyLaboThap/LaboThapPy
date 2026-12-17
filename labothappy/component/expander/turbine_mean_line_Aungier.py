@@ -830,7 +830,8 @@ class AxialTurbineMeanLine(BaseComponent):
         if stage.M2_S <= 0.5:
             stage.delta_S = delta_0S
         else:
-            X = 2 * stage.M2_S - 1
+            # T14 (2026-12-17g): blend f = 1 at M = 0.5 to f = 0 at M = 1; X <= 1 (f < 0 above M = 1)
+            X = min(2 * stage.M2_S - 1, 1.0)
             stage.delta_S = delta_0S * (1 - 10*X**3 + 15*X**4 - 6*X**5)
 
     def compute_deviation_rotor(self, stage):
@@ -844,7 +845,8 @@ class AxialTurbineMeanLine(BaseComponent):
         if stage.M3_R <= 0.5:
             stage.delta_R = delta_0R
         else:
-            X = 2 * stage.M3_R - 1
+            # T14 (2026-12-17g): blend f = 1 at M = 0.5 to f = 0 at M = 1; X <= 1 (f < 0 above M = 1)
+            X = min(2 * stage.M3_R - 1, 1.0)
             stage.delta_R = delta_0R * (1 - 10*X**3 + 15*X**4 - 6*X**5)
 
     # =========================================================================

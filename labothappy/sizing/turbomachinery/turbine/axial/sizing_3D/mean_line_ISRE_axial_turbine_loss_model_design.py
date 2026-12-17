@@ -2,8 +2,12 @@
 
 # --- loading libraries 
 
-from connector.mass_connector import MassConnector
-from correlations.turbomachinery.aungier_axial_turbine import aungier_loss_model
+from labothappy.connector.mass_connector import MassConnector
+from labothappy.correlations.turbomachinery.aungier_axial_turbine import aungier_loss_model
+# 2026-12-17n: blade sections (Pritchard 85-GT-219 for the turbine rows, NACA 65 / RM L51G31 for the de-swirl stator)
+from labothappy.correlations.turbomachinery.blade_geometry import (pritchard_section_chord,
+    pritchard_section_chord_tmax, mirror,
+    edge_radius_from_blockage, naca65_design, naca65_cascade_section, stack_sections)
 
 from CoolProp.CoolProp import PropsSI
 from scipy.optimize import fsolve, minimize, differential_evolution, least_squares, root
@@ -17,6 +21,7 @@ import pandas as pd
 
 import warnings
 warnings.filterwarnings("ignore")
+import contextlib, io   # 2026-12-17l: silent particles during the PSO
 
 # AbstractStates shared by all stage objects, one pair per fluid (speed-up 2026-12-15)
 shared_AS_C = {}
@@ -118,7 +123,7 @@ class AxialTurbineMeanLineDesign(object):
             self.disc_Vel_Tri_S = {}
             self.disc_Vel_Tri_R = {}
             
-            Vel_Tri_args = ['u', 'psi', 'phi', 'R', 'r', 'vu1', 'v1', 'wu1', 'w1', 'vu2', 'vm', 'v2', 'wu2', 'w2', 'alpha1', 'alpha2', 'beta1', 'beta2']
+            Vel_Tri_args = ['u', 'psi', 'phi', 'R', 'r', 'vu1', 'vm1', 'v1', 'wu1', 'w1', 'vu2', 'vm', 'v2', 'wu2', 'w2', 'alpha1', 'alpha2', 'beta1', 'beta2']
             
             for arg in Vel_Tri_args:
                 self.disc_Vel_Tri_S[arg] = np.zeros(n_disc)
@@ -388,59 +393,86 @@ class AxialTurbineMeanLineDesign(object):
     # ---------------- Speed Profile ------------------------------------------------------------------------
 
     def compute_speed_profile(self, stage, blade_row_type):
-        
-        a = self.Vel_Tri['u']*(1-self.R)
-        
-        if blade_row_type == 'R':
-            
-            r_h = self.r_m - stage.h_blade_R/2
-            
-            for i in range(self.params['n_disc']):
-                r_h = self.r_m - stage.h_blade_R/2
-                stage.disc_Vel_Tri_R['r'][i] = r = r_h + (i+1/2)*stage.h_blade_R/self.params['n_disc']
-                
-                stage.disc_Vel_Tri_R['u'][i] = r*self.Vel_Tri['u']/self.r_m
-                
-                stage.disc_Vel_Tri_R['psi'][i] = self.psi * self.Vel_Tri['u']**2 / stage.disc_Vel_Tri_R['u'][i]**2
-                stage.disc_Vel_Tri_R['R'][i] = 1-a/stage.disc_Vel_Tri_R['u'][i]
-                
-                if i == 0:
-                    fact_1 = 2*(1-stage.disc_Vel_Tri_R['R'][0])**2 * (np.log(self.r_m/r_h) + self.psi/(2*(1-stage.disc_Vel_Tri_R['R'][0]))*(self.r_m/r_h)*(self.r_m/r_h - 1))
-                    stage.disc_Vel_Tri_R['phi'][i] = np.sqrt((self.phi*self.r_m/r_h)**2 + fact_1)
-                else:
-                    fact_1 = 2*(1-stage.disc_Vel_Tri_R['R'][0])**2 * (np.log(r/r_h) + stage.disc_Vel_Tri_R['psi'][i]/(2*(1-stage.disc_Vel_Tri_R['R'][0]))*(r/r_h)*(r/r_h - 1))
-                    # T53 (2026-12-15): (vm/u_h)^2 at this disc; <= 0 means the vortex law gives no
-                    # meridional flow there (was: sqrt of a negative number -> NaN sent to CoolProp)
-                    phi_h_squared = stage.disc_Vel_Tri_R['phi'][0]**2 - fact_1
-                    if phi_h_squared <= 0:
-                        raise ValueError("ISRE: meridional velocity <= 0 on disc " + str(i)
-                                         + " (R row): vortex law infeasible for this design")
-                    stage.disc_Vel_Tri_R['phi'][i] = (r_h/r)*np.sqrt(phi_h_squared)
-        else:
-            
-            for i in range(self.params['n_disc']):
-                r_h = self.r_m - stage.h_blade_S/2
-                stage.disc_Vel_Tri_S['r'][i] = r = r_h + (i+1/2)*stage.h_blade_S/self.params['n_disc']
-                
-                stage.disc_Vel_Tri_S['u'][i] = r*self.Vel_Tri['u']/self.r_m
-                
-                stage.disc_Vel_Tri_S['psi'][i] = self.Vel_Tri['u']**2*self.psi/stage.disc_Vel_Tri_S['u'][i]**2
-                stage.disc_Vel_Tri_S['R'][i] = 1-a/stage.disc_Vel_Tri_S['u'][i]
+        """
+        Disc values of u, psi, R and phi = vm / u at the outlet of a stator ('S'), rotor ('R') or de-swirl
+        stator ('D', vu = 0) row.
+        T51 (2026-12-17h): simple radial equilibrium with h0 and s radially constant (NASA SP-290 vol. 1, 1972,
+        ch. 3 'Velocity diagrams', eq. 3-26 and 3-29): d(vm^2)/dr = -2 (vu/r) d(r vu)/dr. The swirl law of the
+        repeating stage, R(r) = 1 - a/u and psi(r) u^2 = psi u_m^2, gives vu = a + b/r at the stator outlet and
+        vu = a - b/r at the rotor outlet (a = u_m (1 - R_m), b = psi u_m r_m / 2), hence, anchored at the mean
+        radius (vm(r_m) = phi u_m):
+            vm^2(r) = vm_m^2 - 2 [a^2 ln(r / r_m) + sign a b (1/r_m - 1/r)],  sign = +1 (S), -1 (R).
+        Was: the stator law for both rows, disc 0 given the hub value, (1 - R) of disc 0 used as the hub value.
+        De-swirl stator ('D', 2026-12-17i (c)): vu = 0, so a = b = 0 in this law (vm uniform if h0, s uniform).
+        Non-isentropic radial equilibrium (2026-12-17i (d)): with the radial gradients of total enthalpy and
+        entropy kept (NACA Report 955, Wu & Wolfenstein 1950, eq. 14b with Vr = 0:
+        dh0/dr = T ds/dr + vm dvm/dr + (vu/r) d(r vu)/dr), the law above gets + 2 [F(r) - F(r_m)],
+        F = integral of (dh0 - T ds) along r, from stage.RE_F_<row> (set_RE_term, outlet states of the row;
+        T ds = dh - dp/rho). params['radial_equilibrium'] = 'isentropic' drops it (default 'full').
+        """
+        u_m = self.Vel_Tri['u']
+        a = u_m*(1-self.R)
+        b = self.psi*u_m*self.r_m/2
+        vm_m = self.phi*u_m
 
-                if i == 0:
-                    fact_1 = 2*(1-stage.disc_Vel_Tri_S['R'][0])**2 * (np.log(self.r_m/r_h) + self.psi/(2*(1-stage.disc_Vel_Tri_S['R'][0]))*(self.r_m/r_h)*(self.r_m/r_h - 1))
-                    stage.disc_Vel_Tri_S['phi'][i] = np.sqrt((self.phi*self.r_m/r_h)**2 + fact_1)
-                else:
-                    fact_1 = 2*(1-stage.disc_Vel_Tri_S['R'][0])**2 * (np.log(r/r_h) + stage.disc_Vel_Tri_S['psi'][i]/(2*(1-stage.disc_Vel_Tri_S['R'][0]))*(r/r_h)*(r/r_h - 1))
-                    # T53 (2026-12-15): (vm/u_h)^2 at this disc; <= 0 means the vortex law gives no
-                    # meridional flow there (was: sqrt of a negative number -> NaN sent to CoolProp)
-                    phi_h_squared = stage.disc_Vel_Tri_S['phi'][0]**2 - fact_1
-                    if phi_h_squared <= 0:
-                        raise ValueError("ISRE: meridional velocity <= 0 on disc " + str(i)
-                                         + " (S row): vortex law infeasible for this design")
-                    stage.disc_Vel_Tri_S['phi'][i] = (r_h/r)*np.sqrt(phi_h_squared)
-                    
+        if blade_row_type == 'R':
+            V, h, sign = stage.disc_Vel_Tri_R, stage.h_blade_R, -1.0
+        elif blade_row_type == 'D':
+            V, h, sign = stage.disc_Vel_Tri_S, stage.h_blade_S, 0.0
+            a = 0.0
+        else:
+            V, h, sign = stage.disc_Vel_Tri_S, stage.h_blade_S, 1.0
+
+        # (d) non-isentropic term 2 [F(r_i) - F(r_m)] (zero until set_RE_term has run for this row)
+        F = getattr(stage, 'RE_F_' + blade_row_type, None)
+        if F is None or self.params.get('radial_equilibrium', 'full') == 'isentropic':
+            F = np.zeros(self.params['n_disc'])
+
+        r_h = self.r_m - h/2
+        for i in range(self.params['n_disc']):
+            V['r'][i] = r = r_h + (i+1/2)*h/self.params['n_disc']
+            V['u'][i] = u = r*u_m/self.r_m
+            V['psi'][i] = self.psi*u_m**2/u**2
+            V['R'][i] = 1-a/u
+            vm_squared = vm_m**2 - 2*(a**2*np.log(r/self.r_m) + sign*a*b*(1/self.r_m - 1/r)) + 2*F[i]
+            # T53 (2026-12-15): vm^2 <= 0 means the vortex law gives no meridional flow there
+            if vm_squared <= 0:
+                raise ValueError("ISRE: meridional velocity <= 0 on disc " + str(i)
+                                 + " (" + blade_row_type + " row): vortex law infeasible for this design")
+            V['phi'][i] = np.sqrt(vm_squared)/u
+
         return
+
+    def set_RE_term(self, stage, blade_row_type, pos):
+        """
+        2026-12-17i (d): F(r_i) - F(r_m), F = integral of (dh0 - T ds) along r at the row outlet, from the
+        outlet states of the discs computed at the PREVIOUS fixed-point iteration of the row (stored static
+        states at position pos and outlet velocities vu2, vm of the disc triangles; consistent states, unlike
+        the guesses x): h0 = h + (vu^2 + vm^2)/2, T ds = dh - dp/rho between neighbouring discs (Gibbs),
+        trapezoidal; F(r_m) interpolated linearly. Before the first iteration (no states yet): F = 0
+        (isentropic law). Must be called BEFORE the discs are updated with the guesses x.
+        Stored in stage.RE_F_<row> for compute_speed_profile.
+        """
+        V = stage.disc_Vel_Tri_R if blade_row_type == 'R' else stage.disc_Vel_Tri_S
+        h = np.asarray(stage.static_states_disc['H'][pos], dtype=float)
+        p = np.asarray(stage.static_states_disc['P'][pos], dtype=float)
+        rho = np.asarray(stage.static_states_disc['D'][pos], dtype=float)
+        vu = np.asarray(V['vu2'], dtype=float)
+        vm = np.asarray(V['vm'], dtype=float)
+        r = np.asarray(V['r'], dtype=float)
+        if not (np.all(np.isfinite(h)) and np.all(p > 0) and np.all(rho > 0) and np.all(vm > 0)
+                and np.all(np.diff(r) > 0)):
+            setattr(stage, 'RE_F_' + blade_row_type, None)
+            return
+        h0 = h + (vu**2 + vm**2)/2
+        dF = np.diff(h0) - (np.diff(h) - np.diff(p)/((rho[1:] + rho[:-1])/2))
+        F = np.concatenate(([0.0], np.cumsum(dF)))
+        setattr(stage, 'RE_F_' + blade_row_type, F - np.interp(self.r_m, r, F))
+        return
+
+    def _disc_radii(self, h):
+        r_h = self.r_m - h/2
+        return np.array([r_h + (i+1/2)*h/self.params['n_disc'] for i in range(self.params['n_disc'])])
 
     def computeStageVelTriangle(self, stage_index, blade_row_type):
         
@@ -457,7 +489,7 @@ class AxialTurbineMeanLineDesign(object):
         
                 # Inlet Absolute velocities 
                 Vel_Tri['vu1'][i] = self.stages[stage_index].disc_Vel_Tri_S['vu2'][i]
-                Vel_Tri['vm'][i]  = self.stages[stage_index].disc_Vel_Tri_S['vm'][i]
+                Vel_Tri['vm1'][i] = self.stages[stage_index].disc_Vel_Tri_S['vm'][i]   # T51 (2026-12-17h): inlet
                 Vel_Tri['v1'][i]  = self.stages[stage_index].disc_Vel_Tri_S['v2'][i]
 
                 # Inlet Relative velocities 
@@ -495,7 +527,7 @@ class AxialTurbineMeanLineDesign(object):
 
                     # Inlet Absolute velocities 
                     Vel_Tri['vu1'][i] = self.Vel_Tri['vu1']
-                    Vel_Tri['vm'][i]  = vm = self.Vel_Tri['vm']
+                    Vel_Tri['vm1'][i] = self.Vel_Tri['vm']   # T51 (2026-12-17h): inlet
                     Vel_Tri['v1'][i]  = self.Vel_Tri['v1']
     
                     # Inlet Relative velocities 
@@ -506,7 +538,7 @@ class AxialTurbineMeanLineDesign(object):
                     
                     # Inlet Absolute velocities 
                     Vel_Tri['vu1'][i] = self.stages[stage_index-1].disc_Vel_Tri_R['vu2'][i]
-                    Vel_Tri['vm'][i]  = vm = self.stages[stage_index-1].disc_Vel_Tri_R['vm'][i]
+                    Vel_Tri['vm1'][i] = self.stages[stage_index-1].disc_Vel_Tri_R['vm'][i]   # T51 (2026-12-17h): inlet
                     Vel_Tri['v1'][i]  = self.stages[stage_index-1].disc_Vel_Tri_R['v2'][i]
     
                     # Inlet Relative velocities 
@@ -514,6 +546,8 @@ class AxialTurbineMeanLineDesign(object):
                     Vel_Tri['w1'][i]  = self.stages[stage_index-1].disc_Vel_Tri_R['w2'][i]
                 
                 # Outlet Absolute velocities 
+                # T51 (2026-12-17h): outlet vm from the stator law (compute_speed_profile 'S'); was the inlet vm
+                Vel_Tri['vm'][i]  = vm = u*phi
                 Vel_Tri['vu2'][i] = vu2 = u*(2*(1-R) + psi)/2
                 Vel_Tri['v2'][i]  = np.sqrt(vu2**2+vm**2)
     
@@ -836,6 +870,9 @@ class AxialTurbineMeanLineDesign(object):
 
         # 3) Solve the ISRE system
 
+        # 2026-12-17i (d): entropy / total-enthalpy term of the radial equilibrium (previous iteration)
+        self.set_RE_term(stage, 'S', 2)
+
         for i in range(self.params['n_disc']):
 
             stage.update_static_AS_disc(CP.HmassP_INPUTS, h_static_out[i], p_static_out[i], 2, i)
@@ -846,7 +883,7 @@ class AxialTurbineMeanLineDesign(object):
                 
             # 3.2) Compute total inlet state
             hin = stage.static_states_disc['H'][1][i]
-            h0in = hin + (stage.disc_Vel_Tri_S['vu1'][i]**2 + stage.disc_Vel_Tri_S['vm'][i]**2)/2  
+            h0in = hin + (stage.disc_Vel_Tri_S['vu1'][i]**2 + stage.disc_Vel_Tri_S['vm1'][i]**2)/2   # T51 (h): inlet vm  
         
             stage.update_total_AS_disc(CP.HmassSmass_INPUTS, h0in, stage.static_states_disc['S'][1][i], 1, i)            
             
@@ -1054,6 +1091,9 @@ class AxialTurbineMeanLineDesign(object):
 
         # 3) Solve the ISRE system
 
+        # 2026-12-17i (d): entropy / total-enthalpy term of the radial equilibrium (previous iteration)
+        self.set_RE_term(stage, 'R', 3)
+
         for i in range(self.params['n_disc']):
 
             stage.update_static_AS_disc(CP.HmassP_INPUTS, h_static_out[i], p_static_out[i], 3, i)
@@ -1065,7 +1105,7 @@ class AxialTurbineMeanLineDesign(object):
                         
             # 3.2) Compute total inlet state
             hin = stage.static_states_disc['H'][2][i]
-            h0in = hin + (stage.disc_Vel_Tri_R['wu1'][i]**2 + stage.disc_Vel_Tri_R['vm'][i]**2)/2  
+            h0in = hin + (stage.disc_Vel_Tri_R['wu1'][i]**2 + stage.disc_Vel_Tri_R['vm1'][i]**2)/2   # T51 (h): inlet vm (was outlet)  
             
             stage.update_total_AS_disc(CP.HmassSmass_INPUTS, h0in, stage.static_states_disc['S'][2][i], 2, i)   
                  
@@ -1148,7 +1188,8 @@ class AxialTurbineMeanLineDesign(object):
         if stage.M2_S <= 0.5:
             stage.delta_S = delta_0S
         else:
-            X = 2*stage.M2_S-1
+            # T14 (2026-12-17g): blend f = 1 at M = 0.5 to f = 0 at M = 1; X <= 1 (f < 0 above M = 1)
+            X = min(2*stage.M2_S-1, 1.0)
             stage.delta_S = delta_0S*(1-10*X**3 + 15*X**4 - 6*X**5)
 
         return
@@ -1251,7 +1292,7 @@ class AxialTurbineMeanLineDesign(object):
     def set_deswirl_disc_outlet(self, stage):
         """
         Outlet of the last (de-swirl) stator on every disc (T17, 2026-12-16i): no swirl, vu2 = 0, with
-        the meridional velocity of the disc (unchanged through the row, as in computeStageVelTriangle):
+        the outlet meridional velocity V['vm'] of the disc (2026-12-17i: from the radial equilibrium, row 'D'):
         v2 = vm, wu2 = -u, alpha2 = 0. Same triangle as computeVelTriangleLastStage sets.
         """
         V = stage.disc_Vel_Tri_S
@@ -1343,21 +1384,24 @@ class AxialTurbineMeanLineDesign(object):
         stage.eta_is_S = (stage.static_states['H'][1]-stage.static_states['H'][2])/(stage.static_states['H'][1]-hout_s)
 
         # 3) Solve the ISRE system
-            
+
+        # 2026-12-17i (c), (d): outlet vm of the discs from the radial equilibrium with vu = 0 (row 'D'),
+        # with the entropy / total-enthalpy term (previous iteration, set_RE_term).
+        # Was: the repeating-stator law (computeStageVelTriangle), then vu2 = 0 with the inlet vm kept.
+        self.set_RE_term(stage, 'D', 2)
+        self.compute_speed_profile(stage, 'D')
+        V = stage.disc_Vel_Tri_S
+        for i in range(self.params['n_disc']):
+            V['vm'][i] = V['u'][i]*V['phi'][i]
+        self.set_deswirl_disc_outlet(stage)
+
         for i in range(self.params['n_disc']):
     
             stage.update_static_AS_disc(CP.HmassP_INPUTS, h_static_out[i], p_static_out[i], 2, i)
-        
-            # 3.1) Speed Profile along blade
-            self.compute_speed_profile(stage, 'S')
-            self.computeStageVelTriangle(-1, 'S')
-            # T17 (2026-12-16i): computeStageVelTriangle applies the repeating-stator outlet law; the
-            # de-swirl stator has no outlet swirl on any disc
-            self.set_deswirl_disc_outlet(stage)
                 
             # 3.2) Compute total inlet state
             hin = stage.static_states_disc['H'][1][i]
-            h0in = hin + (stage.disc_Vel_Tri_S['vu1'][i]**2 + stage.disc_Vel_Tri_S['vm'][i]**2)/2  
+            h0in = hin + (stage.disc_Vel_Tri_S['vu1'][i]**2 + stage.disc_Vel_Tri_S['vm1'][i]**2)/2   # T51 (h): inlet vm  
         
             stage.update_total_AS_disc(CP.HmassSmass_INPUTS, h0in, stage.static_states_disc['S'][1][i], 1, i)            
                         
@@ -1370,7 +1414,7 @@ class AxialTurbineMeanLineDesign(object):
                 raise ValueError(f"de-swirl stator stall: D_eq = {D_eq_i:.3f} > {self.params.get('D_eq_max', 2.0)}")
 
             # Pressure loss (profile + end wall + secondary)
-            DP_loss = (Yp+Yew+Ys)*(stage.disc_Vel_Tri_S['vm'][i]**2 + stage.disc_Vel_Tri_S['vu1'][i]**2)*stage.static_states_disc['D'][1][i]/2
+            DP_loss = (Yp+Yew+Ys)*(stage.disc_Vel_Tri_S['vm1'][i]**2 + stage.disc_Vel_Tri_S['vu1'][i]**2)*stage.static_states_disc['D'][1][i]/2
             p0_out = stage.total_states_disc['P'][1][i]-DP_loss
             
             # 3.5) Computation of static outlet pressure
@@ -1511,7 +1555,7 @@ class AxialTurbineMeanLineDesign(object):
                 
             # Inlet Absolute velocities 
             Vel_Tri['vu1'][i] = self.stages[-2].disc_Vel_Tri_R['vu2'][i]
-            Vel_Tri['vm'][i]  = vm = self.stages[-2].disc_Vel_Tri_R['vm'][i]
+            Vel_Tri['vm1'][i] = Vel_Tri['vm'][i] = vm = self.stages[-2].disc_Vel_Tri_R['vm'][i]   # T51: inlet vm1
             Vel_Tri['v1'][i]  = self.stages[-2].disc_Vel_Tri_R['v2'][i]
 
             # Inlet Relative velocities 
@@ -1655,7 +1699,7 @@ class AxialTurbineMeanLineDesign(object):
         self.stages[-1].sigma_S = self.deswirl_solidity(
             [self.Vel_Tri_Last_Stage['alpha1']] + list(self.stages[-2].disc_Vel_Tri_R['alpha2']),
             self.Vel_Tri_Last_Stage['alpha2'], self.solidityStator, self.params.get('D_eq_deswirl', 1.7),
-            sigma_max=self.params.get('sigma_deswirl_max', 1.5))   # cap 2026-12-16o
+            sigma_max=self.params.get('sigma_deswirl_max', 2.0))   # cap 2026-12-16o; 2 (2026-12-17i, Basile)
         self.stages[-1].static_states.loc[1] = self.stages[-2].static_states.loc[3]
         self.stages[-1].static_states_disc.loc[1] = self.stages[-2].static_states_disc.loc[3]
                 
@@ -1713,6 +1757,172 @@ class AxialTurbineMeanLineDesign(object):
         
         return
     
+    # ---------------- Blade sections (2026-12-17n) --------------------------------------------------------
+
+    def compute_blade_geometry(self, n_points=40, stack="centroid"):
+        """
+        Blade sections of the final design on every disc radius (2026-12-17n, Basile: "le design 3D utilise
+        l'equilibre radial afin de deriver des geometries d'aubage qui peuvent ensuite etre validees par de la CFD").
+        Call after design() (or design_system(x)); results in self.blade_geometry.
+
+        Repeating stators and rotors: eleven-parameter airfoil of Pritchard (ASME 85-GT-219, 1985;
+        correlations/turbomachinery/blade_geometry/pritchard.py) on the cylinder of each disc radius r_i:
+          - N_B: rounded blade count of the row, pitch s_i = 2 pi r_i / N_B;
+          - inlet blade angle = inlet flow angle of the disc (zero incidence): stator alpha1, rotor beta1 (relative);
+          - throat o_i = s_i sin(beta_g,i), beta_g,i from gauging_angle_salah as in the disc loss model (mean pitch,
+            circular-arc radius of the disc chord and turning): the Ainley-Mathieson outlet-angle correlation of the
+            loss model gives the outlet FLOW angle from this throat;
+          - exit blade (metal) angle from the throat with Pritchard's throat rule o = s cos(beta_out) - 2 R_TE
+            (Fig. 18) solved for beta_out, sign of the outlet flow angle: the deviation flow - metal is the one of
+            the Ainley-Mathieson correlation (taking the flow angle as metal angle with this throat gives no
+            section: the exit half-wedge iteration fails);
+          - a row turning from a negative to a positive angle is built with the opposite angles and mirrored
+            (y -> -y);
+          - R_TE = t_TE / 2 with t_TE of the loss model (stator: stage.t_TE_S; rotor: t_TE_o pitch_R sin(beta_g,i),
+            as in rotor_blade_row_system);
+          - chord = disc chord of the loss model (Re_min); params['blade_match_t_max'] True (default): c_x and c_t
+            (stagger) solved so that t_max / chord = t_blade / chord of the stress check of the row
+            (compute_stator_t_max / compute_rotor_t_max, mean-line value used on every disc); False: c_x solved for
+            the chord with Pritchard's default tangential chord (d(beta)/dx constant);
+          - parameters to give in params (no usable default in Pritchard 1985; scalar or dict {'S': .., 'R': ..}):
+              blade_wedge_in         : inlet half-wedge angle eps_in [deg];
+              blade_LE_blockage      : inlet percent blockage 2 R_LE / (s cos beta_in) 100 [%] (eq. 25);
+              blade_unguided_turning : unguided turning zeta [deg] (the listing default 0.0001 deg fails: the exit
+                                       half-wedge starts at zeta / 2, below its 0.001 deg failure limit).
+        De-swirl stator (last row): NACA 65-(C_l0)10 sections (naca65.py) at the design point of the cascade data
+        of NACA RM L51G31 (Fig. 111): C_l0 from the design turning alpha1 -> alpha2 = 0 at the solidity of the disc
+        sigma_i = chord / s_i, stagger = |alpha1| - alpha_d (sign of alpha1); thickness ratio
+        params['deswirl_t_c'] (default 0.10, the tested 65-010 thickness). Outside the data (|alpha1| outside
+        [30, 70] deg, sigma outside [0.5, 1.5], turning above the tested cambers) the section is not built and the
+        reason is stored.
+        Every section is a dict(r, N_B, section or None, error, ...); sections of a row are stacked on their
+        centroid (stack_sections, 'centroid', 'le' or 'te') in 3D coordinates (X axial, Y, Z; m).
+        """
+        p = self.params
+        for key in ("blade_wedge_in", "blade_LE_blockage", "blade_unguided_turning"):
+            if key not in p:
+                raise KeyError(f"compute_blade_geometry: params['{key}'] is required (no default in Pritchard 1985)")
+        get = lambda key, row, default=None: (p.get(key, default)[row] if isinstance(p.get(key, default), dict)
+                                              else p.get(key, default))
+        n_disc = p['n_disc']
+        geo = {'stages': [], 'deswirl': None}
+
+        for stage in self.stages[:-1]:
+            rows = {}
+            for row in ('S', 'R'):
+                V = stage.disc_Vel_Tri_S if row == 'S' else stage.disc_Vel_Tri_R
+                N_B = int(round(stage.n_blade_S if row == 'S' else stage.n_blade_R))
+                pitch_m = stage.pitch_S if row == 'S' else stage.pitch_R
+                pos = 2 if row == 'S' else 3
+                sections = []
+                for i in range(n_disc):
+                    r = V['r'][i]
+                    if row == 'S':
+                        a_in, a_out = V['alpha1'][i], V['alpha2'][i]
+                        chord = stage.disc_chord_S[i]
+                        M_out = V['v2'][i]/stage.static_states_disc['A'][pos][i]
+                    else:
+                        a_in, a_out = V['beta1'][i], V['beta2'][i]
+                        chord = stage.disc_chord_R[i]
+                        M_out = V['w2'][i]/stage.static_states_disc['A'][pos][i]
+                    R_c = self.curvature_radius(chord, a_out - a_in)
+                    beta_g = self.gauging_angle_salah(a_out, M_out, pitch_m, R_c, row)
+                    s_i = 2*np.pi*r/N_B
+                    throat = s_i*np.sin(beta_g)
+                    t_TE = stage.t_TE_S if row == 'S' else p['t_TE_o']*pitch_m*np.sin(beta_g)
+                    b_in = np.degrees(a_in)
+                    cos_metal = (throat + t_TE)/s_i   # Pritchard: o = s cos(beta_out) - 2 R_TE, R_TE = t_TE / 2
+                    b_out = np.sign(a_out)*np.degrees(np.arccos(cos_metal)) if 0 < cos_metal < 1 else np.nan
+                    entry = dict(r=r, N_B=N_B, chord=chord, throat=throat, R_TE=t_TE/2, beta_in=b_in,
+                                 beta_out_flow=np.degrees(a_out), beta_out=b_out,
+                                 deviation=np.degrees(a_out) - b_out, section=None, error=None)
+                    mirrored = b_in < b_out
+                    entry['mirrored'] = mirrored
+                    if mirrored:
+                        b_in, b_out = -b_in, -b_out
+                    t_max_c = (stage.t_blade_S/stage.chord_S if row == 'S' else stage.t_blade_R/stage.chord_R)
+                    entry['t_max_c_stress'] = t_max_c
+                    try:
+                        R_LE = edge_radius_from_blockage(get('blade_LE_blockage', row), r, N_B, b_in)
+                        kw = dict(throat=throat, zeta=get('blade_unguided_turning', row), n_points=n_points)
+                        if p.get('blade_match_t_max', True):
+                            sec = pritchard_section_chord_tmax(chord, t_max_c, r, N_B, b_in, get('blade_wedge_in', row),
+                                                               b_out, R_LE, t_TE/2, **kw)
+                        else:
+                            sec = pritchard_section_chord(chord, r, N_B, b_in, get('blade_wedge_in', row), b_out, R_LE,
+                                                          t_TE/2, **kw)
+                        entry['section'] = mirror(sec) if mirrored else sec
+                        entry['R_LE'] = R_LE
+                    except Exception as e:
+                        entry['error'] = f"{type(e).__name__}: {e}"
+                    sections.append(entry)
+                rows[row] = sections
+            geo['stages'].append(rows)
+
+        # de-swirl stator: NACA 65 at the RM L51G31 design point
+        stage = self.stages[-1]
+        V = stage.disc_Vel_Tri_S
+        N_B = int(round(stage.n_blade_S))
+        t_c = p.get('deswirl_t_c', 0.10)
+        sections = []
+        for i in range(n_disc):
+            r = V['r'][i]
+            s_i = 2*np.pi*r/N_B
+            sigma_i = stage.chord_S/s_i
+            b1, b2 = np.degrees(V['alpha1'][i]), np.degrees(V['alpha2'][i])
+            entry = dict(r=r, N_B=N_B, chord=stage.chord_S, sigma=sigma_i, beta_in=b1, beta_out=b2, t_c=t_c,
+                         section=None, error=None)
+            try:
+                d = naca65_design(b1, b2, sigma_i)
+                entry.update(Cl0=d['Cl0'], alpha_d=d['alpha_d'], stagger=d['stagger'])
+                entry['section'] = naca65_cascade_section(d['Cl0'], d['stagger'], stage.chord_S, t_c=t_c, n=2*n_points)
+            except Exception as e:
+                entry['error'] = f"{type(e).__name__}: {e}"
+            sections.append(entry)
+        geo['deswirl'] = sections
+
+        # stacking (valid sections only)
+        def stack_row(entries):
+            ok = [e for e in entries if e['section'] is not None]
+            return stack_sections([e['section'] for e in ok], [e['r'] for e in ok], stack) if ok else []
+        for rows in geo['stages']:
+            rows['S_3D'] = stack_row(rows['S'])
+            rows['R_3D'] = stack_row(rows['R'])
+        geo['deswirl_3D'] = stack_row(geo['deswirl'])
+
+        self.blade_geometry = geo
+        return geo
+
+    def plot_blade_sections(self, stage_index=0, fontsize=12):
+        """Sections of the stator and rotor of a stage (hub to tip discs) and of the de-swirl stator, on their
+        cylinders (x axial, y tangential), after compute_blade_geometry (2026-12-17n)."""
+        geo = getattr(self, 'blade_geometry', None)
+        if geo is None:
+            raise RuntimeError("call compute_blade_geometry() first")
+        rows = [('Stator ' + str(stage_index + 1), geo['stages'][stage_index]['S']),
+                ('Rotor ' + str(stage_index + 1), geo['stages'][stage_index]['R']),
+                ('De-swirl stator', geo['deswirl'])]
+        fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+        for ax, (title, entries) in zip(axes, rows):
+            for k, e in enumerate(entries):
+                if e['section'] is None:
+                    continue
+                for side in ('ss', 'ps'):
+                    x, y = e['section'][side]
+                    ax.plot(np.asarray(x)*1e3, np.asarray(y)*1e3, lw=1, color=plt.cm.viridis(k/max(len(entries) - 1, 1)),
+                            label=f"r = {e['r']*1e3:.1f} mm" if side == 'ss' else None)
+            if any(e['section'] is not None for e in entries):
+                ax.legend(fontsize=fontsize - 3)
+            ax.set_title(title + f" ({sum(e['section'] is not None for e in entries)}/{len(entries)} sections)",
+                         fontsize=fontsize)
+            ax.set_xlabel("x [mm]", fontsize=fontsize)
+            ax.set_ylabel("r theta [mm]", fontsize=fontsize)
+            ax.axis('equal')
+            ax.grid(True)
+        plt.tight_layout()
+        plt.show()
+        return fig
+
     def design_system(self, x):
         """
         Design for the particle x with a work consistent with the imposed pressures (T48 option b,
@@ -2012,8 +2222,13 @@ class AxialTurbineMeanLineDesign(object):
         else:
             best_text = (f"{self.pso_best_obj:.5f} (eta_is {self.pso_best_eta:.4f}, "
                          f"penalty {self.pso_best_penalty:.3f})")
-        print(f"Iteration {self.pso_iteration:3d} | best objective {best_text} | "
-              f"best of this iteration {best_now:.5f} | valid designs {n_valid}/{len(costs)}", flush=True)
+        # 2026-12-17l (Basile: "fais pareil pour la turbine C et la radiale", as turbine A in 2026-12-17k):
+        # one status line, overwritten at each iteration (was one printed line per iteration).
+        self.pso_status_text = (f"Iteration {self.pso_iteration:3d} | best objective {best_text} | "
+                                f"best of this iteration {best_now:.5f} | valid designs {n_valid}/{len(costs)}")
+        width = getattr(self, 'pso_status_len', 0)
+        print("\r" + self.pso_status_text.ljust(width), end="", flush=True)
+        self.pso_status_len = len(self.pso_status_text)
 
     def design(self, verbose=True):
         bounds = (np.array([
@@ -2034,7 +2249,11 @@ class AxialTurbineMeanLineDesign(object):
         def objective_wrapper(x):
             costs, etas, penalties = [], [], []
             for xi in x:
-                c = self.design_system(xi)
+                # 2026-12-17l: the messages of a rejected particle ("Error in stages", "Error in last
+                # stage") are not printed during the PSO (they broke the status line); the rejected
+                # particles are counted in "valid designs"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    c = self.design_system(xi)
                 costs.append(c)
                 # eta_is and penalty of this particle, for the display
                 if c < 10000:
@@ -2065,10 +2284,13 @@ class AxialTurbineMeanLineDesign(object):
         self.pso_best_obj = np.inf
         self.pso_best_eta = None
         self.pso_best_penalty = None
+        self.pso_status_len = 0            # 2026-12-17l: status line overwritten in place
 
         # One optimize() call (T49, 2026-12-15): repeated optimize(iters=1) calls reset the
         # personal bests of the particles.
         optimizer.optimize(objective_wrapper, iters=20, verbose=False)
+        if verbose and self.pso_status_len:
+            print()                        # 2026-12-17l: end the status line
         self.best_pos = optimizer.swarm.best_pos
 
         self.design_system(self.best_pos)
@@ -2087,7 +2309,7 @@ class AxialTurbineMeanLineDesign(object):
         return 
 
 if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when executed, not on import
-    case_study = "TCO2_ORC"
+    case_study = "Salah_Case"
 
     if case_study == 'Cuerva':
 
@@ -2164,8 +2386,8 @@ if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when execu
             # 2026-12-15 'o': was [3e6, 9e6]; after T50 + T19 + T54 the chords set by Re were too short
             # for the gas-bending check (0 valid design in 40 random ones; 13 with [9e6, 3e7])
             Re_bounds = [9*1e6,3*1e7], # [-]
-            psi_bounds = [1.5,2.5], # [-]
-            phi_bounds = [0.4,0.6], # [-] 
+            psi_bounds = [1,2.5], # [-] : 2026-12-17m (Basile), was [1.5,2.5]: 0/40 valid designs with the full radial equilibrium
+            phi_bounds = [0.4,1], # [-] : 2026-12-17m (Basile), was [0.4,0.6]; same bounds as Salah_Case and turbine A
             R_bounds = [0.45,0.55], # [-]
             M_1_st_bounds = [0.3, 0.5], # [-]
             damping = 0.2, # [-]
@@ -2196,8 +2418,8 @@ if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when execu
             r_hub_tip_max = 0.95, # [-]
             r_hub_tip_min = 0.6, # [-]
             Re_bounds = [3*1e6,9*1e6], # [-]
-            psi_bounds = [1.5,2.5], # [-]
-            phi_bounds = [0.4,0.6], # [-] 
+            psi_bounds = [1,2.5], # [-]
+            phi_bounds = [0.4,1], # [-] 
             R_bounds = [0.45,0.55], # [-]
             M_1_st_bounds = [0.3, 0.5], # [-]
             damping = 0.2, # [-]

@@ -6,6 +6,9 @@ from labothappy.connector.mass_connector import MassConnector
 from CoolProp.CoolProp import PropsSI
 from scipy.optimize import fsolve, minimize, differential_evolution
 import pyswarms as ps
+# 2026-12-17d: inlet guide vane = accelerating cascade: Aungier losses and the stator geometry of turbine A
+from labothappy.correlations.turbomachinery.aungier_axial_turbine import aungier_loss_model
+from labothappy.sizing.turbomachinery.turbine.axial.sizing_1D.mean_line_axial_turbine_loss_model_design_aungier import AxialTurbineMeanLineDesign
 
 import CoolProp.CoolProp as CP
 import matplotlib.pyplot as plt
@@ -99,10 +102,12 @@ class AxialCPMLLossCorrDesign(object):
             self.static_states['P'][position] = self.AS.p()            
             self.static_states['D'][position] = self.AS.rhomass()            
 
+            # 2026-12-17d: static speed of sound in static_states (was written in total_states['A'], read nowhere
+            # until the IGV Mach numbers)
             try:
-                self.total_states['A'][position] = self.AS.speed_sound()            
+                self.static_states['A'][position] = self.AS.speed_sound()            
             except:
-                self.total_states['A'][position] = -1
+                self.static_states['A'][position] = -1
     
             self.static_states['V'][position] = self.AS.viscosity()            
 
@@ -334,7 +339,7 @@ class AxialCPMLLossCorrDesign(object):
             
             # 2) Compute A_flow and h_blade based on r_m guess
             stage.A_flow_S = self.inputs['mdot']/(stage.static_states['D'][2]*self.Vel_Tri['vm'])
-            stage.h_blade_S = stage.A_flow_S/(4*np.pi*self.r_m)
+            stage.h_blade_S = stage.A_flow_S/(2*np.pi*self.r_m)   # 2026-12-17a: annulus pi (r_t^2 - r_h^2) = 2 pi r_m h (was 4 pi: half the mass flow)
             
             # 3) Compute cord based on h_blade and AR
             stage.chord_S = stage.h_blade_S/stage.AR_S
@@ -379,13 +384,16 @@ class AxialCPMLLossCorrDesign(object):
             
             # 2) Compute A_flow and h_blade based on r_m guess
             stage.A_flow_R = self.inputs['mdot']/(stage.static_states['D'][1]*self.Vel_Tri['vm'])
-            stage.h_blade_R = stage.A_flow_R/(4*np.pi*self.r_m)
+            stage.h_blade_R = stage.A_flow_R/(2*np.pi*self.r_m)   # 2026-12-17a: annulus pi (r_t^2 - r_h^2) = 2 pi r_m h (was 4 pi: half the mass flow)
             
             # 3) If first stage : Compute max AR allowed in the compressor to estimate good AR for all stages
             
             if stage == self.stages[0]:
                 chord_min = (self.params['Re_min']*stage.static_states['V'][1])/(stage.static_states['D'][1]*self.Vel_Tri['vm'])
-                self.AR_max = stage.h_blade_R/chord_min
+                # 2026-12-17a: first-row AR capped at params['AR_max'] (default 5, Basile); the Re_min
+                # chord alone gave AR up to 9 (chords ~5 mm in every row, 100-500 blades per row).
+                self.AR_Re = stage.h_blade_R/chord_min
+                self.AR_max = min(self.AR_Re, self.params.get('AR_max', 5))
                 
                 self.AR = np.linspace(self.AR_max, self.params['AR_min'],self.nStages*2)
     
@@ -435,6 +443,101 @@ class AxialCPMLLossCorrDesign(object):
     
         return
             
+    def computeIGV(self):
+        """
+        Inlet guide vane (IGV) upstream of the first rotor (2026-12-17d, Basile: "un aubage directeur a l'entree";
+        losses "Aungier turbine", geometry "Zweifel + AR 1re rangee").
+
+        Flow: axial inlet (total state p0_su, T0_su, velocity vm, alpha0 = 0) -> outlet with the pre-swirl of
+        the repeating stage (vu1 = vu3, alpha1 = alpha3), same axial velocity vm, h0 constant (adiabatic, no work).
+        The IGV accelerates the flow (turbine-like cascade): Lieblein's D_eq does not apply. Losses from
+        aungier_loss_model (profile + secondary + trailing edge, no tip clearance), total-pressure loss
+        coefficient Y = (p0_in - p0_out) / (p0_out - p_out), as the turbine-A stator.
+        Geometry (outlet station):
+          - height h = A / (2 pi r_m), A = mdot / (rho_out vm);
+          - aspect ratio AR = min(h / chord_min, params['AR_max']) with chord_min from params['Re_min'] (as the
+            first rotor), chord c = h / AR;
+          - solidity c/s from Zweifel: 2 cos(a1) sin|a1 - a0| / cos(a0) / params['Zweifel'] (a0 = 0);
+          - turbine-A stator methods: circular-arc radius of curvature, Salah gauging angle, thickness from the
+            gas-bending stress (Saravanamuttoo, t >= 0.1 c), t_TE = max(t_TE_o o, t_TE_min).
+        Outlet state by fixed point on the outlet static state (the losses depend on it).
+        Result in self.IGV (a stage object: state 1 = inlet, state 2 = outlet; geometry in the '_S' attributes)
+        and in the static state 1 of the first stage (rotor inlet).
+        """
+        igv = self.stage(self.fluid)
+        h01 = self.h0_su
+        s01 = self.s0_su
+        vm = self.Vel_Tri['vm']
+        vu_out = self.Vel_Tri['vu1']
+        alpha_out = self.Vel_Tri['alpha1']    # = alpha3 [rad], from the axial direction
+        v_out = np.sqrt(vm**2 + vu_out**2)
+
+        # 1) Inlet: total state given, static state with the axial velocity vm
+        igv.update_total_AS(CP.HmassSmass_INPUTS, h01, s01, 1)
+        igv.update_static_AS(CP.HmassSmass_INPUTS, h01 - vm**2/2, s01, 1)
+        igv.M1_S = vm/igv.static_states['A'][1]
+
+        # 2) Outlet static state: first guess isentropic, then fixed point with the losses
+        h_out = h01 - v_out**2/2
+        igv.update_static_AS(CP.HmassSmass_INPUTS, h_out, s01, 2)
+        p0_in = igv.total_states['P'][1]
+        p_out_old = 0.0
+        for iteration in range(50):
+            rho_out = igv.static_states['D'][2]
+
+            # Geometry at the outlet station
+            igv.A_flow_S = self.inputs['mdot']/(rho_out*vm)
+            igv.h_blade_S = igv.A_flow_S/(2*np.pi*self.r_m)
+            chord_min = self.params['Re_min']*igv.static_states['V'][2]/(rho_out*vm)
+            igv.AR_S = min(igv.h_blade_S/chord_min, self.params.get('AR_max', 5))
+            igv.chord_S = igv.h_blade_S/igv.AR_S
+            igv.solidity_S = 2*np.cos(alpha_out)*np.sin(abs(alpha_out))/self.params['Zweifel']
+            igv.pitch_S = igv.chord_S/igv.solidity_S
+            igv.n_blade_S = 2*np.pi*self.r_m/igv.pitch_S          # continuous inside the fixed point
+
+            # Thickness from the gas-bending stress (turbine-A stator method, inlet a0 = 0 -> outlet a1)
+            vel_tri_igv = {'vu1': 0.0, 'vu2': vu_out, 'alpha1': 0.0, 'alpha2': alpha_out}
+            AxialTurbineMeanLineDesign.compute_stator_t_max(self, igv, vel_tri_igv)
+
+            # Blade shape for the loss model (turbine-A stator methods)
+            igv.R_c_S = AxialTurbineMeanLineDesign.curvature_radius(igv.chord_S, alpha_out)
+            igv.M2_S = v_out/igv.static_states['A'][2]
+            igv.beta_g_S = AxialTurbineMeanLineDesign.gauging_angle_salah(self, alpha_out, igv.M2_S, igv.pitch_S,
+                                                                          igv.R_c_S, 'S')
+            igv.o_S = np.sin(igv.beta_g_S)*igv.pitch_S
+            igv.t_TE_S = max(self.params.get('t_TE_o', 0.05)*igv.o_S, self.params.get('t_TE_min', 5e-4))
+
+            # Aungier losses (inlet angle 0 = axial, no tip clearance)
+            igv.Y_vec_S = aungier_loss_model(0.0, alpha_out, igv.beta_g_S*180/np.pi, 0.0, igv.chord_S,
+                                             0, self.params.get('D_lw', 0), self.params.get('e_blade', 2e-6),
+                                             igv.h_blade_S, igv.static_states['V'][2], igv.M1_S, igv.M2_S,
+                                             self.params.get('N_lw', 0), igv.R_c_S, rho_out, igv.pitch_S,
+                                             igv.t_blade_S, igv.t_TE_S, vm, v_out, 1)
+            Y = igv.Y_vec_S['Y_tot']
+
+            # Outlet total pressure from Y, then outlet static state (h0 constant)
+            p_out = igv.static_states['P'][2]
+            p0_out = (p0_in + Y*p_out)/(1 + Y)
+            igv.update_total_AS(CP.HmassP_INPUTS, h01, p0_out, 2)
+            igv.update_static_AS(CP.HmassSmass_INPUTS, h_out, igv.total_states['S'][2], 2)
+
+            p_out_new = igv.static_states['P'][2]
+            if abs(p_out_new - p_out_old) < 1e-9*p_out_new:
+                break
+            p_out_old = p_out_new
+        else:
+            raise ValueError("IGV: outlet state not converged")
+
+        igv.n_blade_S = round(igv.n_blade_S)
+        igv.r_tip_S = self.r_m + igv.h_blade_S/2
+        igv.r_hub_S = self.r_m - igv.h_blade_S/2
+        igv.r_hub_tip_S = igv.r_hub_S/igv.r_tip_S
+        self.IGV = igv
+
+        # First rotor inlet = IGV outlet (static state; the rotor builds its relative total state from it)
+        self.stages[0].update_static_AS(CP.HmassSmass_INPUTS, h_out, igv.total_states['S'][2], 1)
+        return
+
     def computeRepeatingStages(self):
         
         for i in range(int(self.nStages)):
@@ -462,6 +565,67 @@ class AxialCPMLLossCorrDesign(object):
     # ---------------- Main Method ------------------------------------------------------------------------
     
     def design_system(self, x):
+        """
+        Design of the compressor for the particle x = [psi, phi, R, r_m], with a work consistent with the
+        imposed pressures (2026-12-17b, Basile: "une boucle sur Dh0 pour atteindre p_ex, comme T48b pour la
+        turbine A").
+
+        The pressures p0_su and p_ex are imposed. inputs['W_dot'] [W] is only the FIRST GUESS of the work:
+        the work per unit mass Dh0 [J/kg] (which sets u and the stage work) is iterated until the computed
+        outlet static pressure (last stator outlet) equals p_ex within the relative tolerance
+        params['p_match_tol'] (default 1e-3, below the 5e-2 of the pressure penalty).
+        - pass 1: Dh0 = inputs['W_dot'] / mdot, number of stages from round(Dh0 / Dh0Stage);
+        - pass 2: Dh0 + (p_ex - p_out) / rho_out (work of the missing compression, v dp);
+        - next passes: secant steps on p_out(Dh0).
+        The number of stages of pass 1 is kept in the next passes (round() is not continuous).
+        Returns the objective of the last pass (with its pressure penalty if not converged).
+        """
+        tol = self.params.get('p_match_tol', 1e-3)
+        max_passes = 10
+        p_ex = self.inputs['p_ex']
+
+        # Pass 1: first guess of the work, number of stages free
+        self.Dh0_pass = self.inputs['W_dot']/self.inputs['mdot']
+        self.nStages_frozen = None
+        obj = self.design_system_one_pass(x)
+        self.n_Dh0_passes = 1
+
+        if obj < 10000:
+            self.nStages_frozen = self.nStages
+            Dh0_old = self.Dh0_pass
+            p_out_old = self.stages[-1].static_states['P'][3]
+
+            # Pass 2: add the work of the missing compression (v dp at the outlet)
+            rho_out = self.stages[-1].static_states['D'][3]
+            self.Dh0_pass = Dh0_old + (p_ex - p_out_old)/rho_out
+            converged = abs(p_out_old - p_ex)/p_ex < tol
+
+            while not converged and self.n_Dh0_passes < max_passes:
+                if self.Dh0_pass <= 0:
+                    obj = 10000
+                    break
+                obj = self.design_system_one_pass(x)
+                self.n_Dh0_passes += 1
+                if obj >= 10000:
+                    break
+                p_out = self.stages[-1].static_states['P'][3]
+                converged = abs(p_out - p_ex)/p_ex < tol
+                if converged:
+                    break
+
+                # Secant step on p_out(Dh0)
+                slope = (p_out - p_out_old)/(self.Dh0_pass - Dh0_old)
+                if slope == 0:
+                    break
+                Dh0_old = self.Dh0_pass
+                p_out_old = p_out
+                self.Dh0_pass = self.Dh0_pass - (p_out - p_ex)/slope
+
+        self.Dh0 = self.Dh0_pass
+        return obj
+
+    def design_system_one_pass(self, x):
+        """One design pass with the work per unit mass self.Dh0_pass [J/kg] (set by design_system)."""
         
         self.penalty = -1
 
@@ -483,12 +647,17 @@ class AxialCPMLLossCorrDesign(object):
         
         "------------- 1) Isentropic Expansion Calculation -----------------------------------------------" 
         s_in = self.stages[0].total_states['S'][1]
+        # 2026-12-17c: inlet total enthalpy kept here: the first rotor overwrites stages[0].total_states
+        # (state 1 then holds its RELATIVE total enthalpy)
+        self.h0_su = self.stages[0].total_states['H'][1]
+        self.s0_su = s_in   # inlet entropy (2026-12-17d: stages[0] static S[1] is the IGV outlet)
         self.AS.update(CP.PSmass_INPUTS, self.inputs['p_ex'], s_in)
         
         h_is_ex = self.AS.hmass()
         Dh0s = self.stages[0].total_states['H'][1] - h_is_ex
         
-        Dh0 = self.inputs['W_dot']/self.inputs['mdot']
+        # Work per unit mass of this pass, set by design_system (2026-12-17b)
+        Dh0 = self.Dh0_pass
         
         self.eta_is = Dh0/Dh0s
         
@@ -514,7 +683,11 @@ class AxialCPMLLossCorrDesign(object):
         
         # Compute required number of stages based on assumed u
         Dh0Stage = self.psi * self.Vel_Tri['u']**2
-        self.nStages = int(round(Dh0/Dh0Stage))
+        # Number of stages: from the first pass, then kept (2026-12-17b); at least one stage
+        if self.nStages_frozen is None:
+            self.nStages = max(1, int(round(Dh0/Dh0Stage)))
+        else:
+            self.nStages = self.nStages_frozen
         
         for i in range(self.nStages-1):
             self.stages.append(self.stage(self.fluid))
@@ -538,10 +711,10 @@ class AxialCPMLLossCorrDesign(object):
 
         "------------- 6) Iterate on r_m and compute repeating stages ------------------------" 
 
-        h_in = self.stages[0].total_states['H'][1] - (self.Vel_Tri['vm']**2)/2
-        self.stages[0].update_static_AS(CP.HmassSmass_INPUTS, h_in, s_in, 1)
-        
+        # 2026-12-17d: inlet guide vane from the axial inlet to the pre-swirl vu1 = vu3 of the first rotor; it sets
+        # the rotor inlet state. Was: rotor inlet static h01 - vm^2/2 at s01 (axial flow) used with vu1 = vu3.
         try:
+            self.computeIGV()
             self.computeRepeatingStages()        
         except:
             print("Error in stages")
@@ -567,34 +740,40 @@ class AxialCPMLLossCorrDesign(object):
 
         "------------- 8) Compute main outputs -------------------------------------------------------------" 
         
-        hin = self.stages[0].total_states['H'][1]
-        hout = self.stages[-1].static_states['H'][3]
+        # 2026-12-17c: true inlet total enthalpy h01 (was stages[0].total_states H[1], overwritten by the first
+        # rotor with its relative total enthalpy) and TOTAL outlet enthalpy h03 of the last stator (was the static
+        # h3: the outlet kinetic energy was not counted as work).
+        # W = mdot (h03 - h01), eta_ts = (h3s - h01) / (h03 - h01), h3s = h(p3 static, s01).
+        hin = self.h0_su
+        hout_total = self.stages[-1].total_states['H'][3]
         
-        self.AS.update(CP.PSmass_INPUTS, self.stages[-1].static_states['P'][3], self.stages[0].static_states['S'][1])
+        # 2026-12-17d: isentropic outlet at the INLET entropy s01 (stages[0] static S[1] is now the IGV outlet)
+        self.AS.update(CP.PSmass_INPUTS, self.stages[-1].static_states['P'][3], self.s0_su)
 
         hout_s = self.AS.hmass()
         
-        self.W_dot = self.inputs['mdot']*(hout-hin)
+        self.W_dot = self.inputs['mdot']*(hout_total-hin)
                 
-        self.eta_is = (hout_s - hin)/(hout - hin)
+        self.eta_is = (hout_s - hin)/(hout_total - hin)   # total-to-static
 
-        penalty_1 = max(self.r_hub_tip[0] - self.params['r_hub_tip_min'],0)*100
-        penalty_2 = max(self.params['r_hub_tip_max'] - self.r_hub_tip[-1],0)*100
+        # 2026-12-17a: first row htr >= r_hub_tip_min, last row htr <= r_hub_tip_max (were inverted:
+        # the PSO was pushed to htr_last >= 0.95, i.e. very short last blades and many blades).
+        # 2026-12-17d: the first row of the machine is the IGV
+        penalty_1 = max(self.params['r_hub_tip_min'] - self.IGV.r_hub_tip_S,0)*100
+        penalty_2 = max(self.r_hub_tip[-1] - self.params['r_hub_tip_max'],0)*100
         
-        if abs((self.inputs["p_ex"] - self.stages[-1].static_states['P'][2])/self.inputs["p_ex"]) >= 5e-2:
-            penalty_3 = abs((self.inputs["p_ex"] - self.stages[-1].static_states['P'][2])/self.inputs["p_ex"])*10
-            self.Pressure_Deviation = self.inputs["p_ex"] - self.stages[-1].static_states['P'][2]
+        # 2026-12-17b: outlet = last STATOR outlet (state 3, as W_dot and eta_is); was state 2 (last rotor outlet)
+        if abs((self.inputs["p_ex"] - self.stages[-1].static_states['P'][3])/self.inputs["p_ex"]) >= 5e-2:
+            penalty_3 = abs((self.inputs["p_ex"] - self.stages[-1].static_states['P'][3])/self.inputs["p_ex"])*10
+            self.Pressure_Deviation = self.inputs["p_ex"] - self.stages[-1].static_states['P'][3]
         else:
             penalty_3 = 0
-            self.Pressure_Deviation = self.inputs["p_ex"] - self.stages[-1].static_states['P'][2]
+            self.Pressure_Deviation = self.inputs["p_ex"] - self.stages[-1].static_states['P'][3]
 
         self.penalty = penalty_1 + penalty_2 + penalty_3
 
+        # 2026-12-17b: inputs['W_dot'] is no longer raised here: it is only the first guess of the Dh0 loop
         if self.eta_is > 0 and self.eta_is <= 1:
-            if self.penalty == 0:
-                if self.W_dot > self.inputs['W_dot']:
-                    self.inputs['W_dot'] = self.W_dot
-                    
             obj = -self.eta_is + self.penalty
             # print(f"opt 'success' : {obj}")
         else:
@@ -618,46 +797,39 @@ class AxialCPMLLossCorrDesign(object):
             self.params['r_m_bounds'][1],
         ]))
         
+        # Display of the best cost at each iteration (one optimize() call, 2026-12-17f)
+        self.pso_iteration = 0
+        self.pso_best_cost = np.inf
+
         def objective_wrapper(x):
             # Round inputs if needed for discrete steps
             rounded_x = np.copy(x)
             # (Optional rounding logic goes here)
-            return np.array([self.design_system(xi) for xi in rounded_x])
+            costs = np.array([self.design_system(xi) for xi in rounded_x])
+            self.pso_iteration += 1
+            self.pso_best_cost = min(self.pso_best_cost, np.min(costs))
+            print(f"[{self.pso_iteration}] Best cost: {self.pso_best_cost:.6f}")
+            return costs
         
         # Initialize the optimizer
+        # 2026-12-17f: stop when the best cost changes by less than ftol (relative) during ftol_iter iterations
+        # (pyswarms), at most 60 iterations. Zorlu, 10 seeds (tmp/compressor_pso_2026-12-17/compare_pso.py):
+        # eta 0.8261 mean (0.8214-0.8291), 1055 evaluations; former loop 0.8225 (0.8181-0.8258), 480 evaluations;
+        # 100 iterations 0.8285.
         optimizer = ps.single.GlobalBestPSO(
             n_particles=50,
             dimensions=4,
             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-            bounds=bounds
+            bounds=bounds,
+            ftol=1e-4,
+            ftol_iter=10,
         )
         
         self.allowable_positions = []
         
-        # Custom stopping logic
-        patience = 5
-        tol = 1e-3
-        max_iter = 20
-        no_improve_counter = 0
-        best_cost = np.inf
-        
-        for i in range(max_iter):
-            # One iteration step
-            optimizer.optimize(objective_wrapper, iters=1, verbose=False)
-        
-            current_best = optimizer.swarm.best_cost
-        
-            if current_best < best_cost - tol:
-                best_cost = current_best
-                no_improve_counter = 0
-            else:
-                no_improve_counter += 1
-        
-            print(f"[{i+1}] Best cost: {best_cost:.6f}")
-        
-            if no_improve_counter >= patience:
-                print("Stopping early due to stagnation.")
-                break
+        # One optimize() call (2026-12-17f, as turbine A T49): repeated optimize(iters=1) calls reset the personal
+        # bests (pyswarms sets pbest_cost to inf at each call), so the cognitive term c1 had no effect.
+        optimizer.optimize(objective_wrapper, iters=60, verbose=False)
              
         best_pos = optimizer.swarm.best_pos
              
@@ -691,9 +863,15 @@ if case_study == 'Cuerva':
         )
 
     Comp.set_parameters(
-        Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
+        Zweifel = 0.8, # [-] IGV solidity only (2026-12-17d); compressor rows: solidity from D_eq (2026-12-16r)
         Re_min = 5e5, # [-]
         AR_min = 1, # [-]
+        AR_max = 5, # [-] cap of the first-row aspect ratio (2026-12-17a)
+        N_lw = 0, # [-] IGV (2026-12-17d, values of the turbine A examples): number of lashing wires
+        D_lw = 0, # [m] IGV: diameter of lashing wires
+        e_blade = 0.002*1e-3, # [m] IGV: blade roughness
+        t_TE_o = 0.05, # [-] IGV: trailing edge to throat opening ratio
+        t_TE_min = 5*1e-4, # [m] IGV: minimum trailing edge thickness
         r_hub_tip_max = 0.95, # [-]
         r_hub_tip_min = 0.6, # [-]
         r_m_bounds = [0.05,0.2], # [m]
@@ -716,9 +894,15 @@ elif case_study == 'Zorlu':
         )
     
     Comp.set_parameters(
-        Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
+        Zweifel = 0.8, # [-] IGV solidity only (2026-12-17d); compressor rows: solidity from D_eq (2026-12-16r)
         Re_min = 5e5, # [-]
         AR_min = 1, # [-]
+        AR_max = 5, # [-] cap of the first-row aspect ratio (2026-12-17a)
+        N_lw = 0, # [-] IGV (2026-12-17d, values of the turbine A examples): number of lashing wires
+        D_lw = 0, # [m] IGV: diameter of lashing wires
+        e_blade = 0.002*1e-3, # [m] IGV: blade roughness
+        t_TE_o = 0.05, # [-] IGV: trailing edge to throat opening ratio
+        t_TE_min = 5*1e-4, # [m] IGV: minimum trailing edge thickness
         r_hub_tip_max = 0.95, # [-]
         r_hub_tip_min = 0.6, # [-]
         r_m_bounds = [0.05,0.2], # [m]

@@ -235,12 +235,20 @@ def secondary_losses(alpha1_pr, alpha2_pr, beta1, b_z, c, e, h, mu2, M1_pr, M2_p
     w2         : outlet flow speed in the rotating coordinate system [m/s]
     """
     
-    "1) Lift Coefficient"
-    C_L = 2*(1/tand(alpha1_pr)+1/tand(alpha2_pr))*s/c
+    # 2026-12-17e (T8, T8b, T8c): Ainley loading parameter as in Salah 2023 (thesis) eq. 3.105-3.107 / 3.125, written
+    # with the angles of this file (from the TANGENT, signed: cot a' = tan a from axial):
+    #   cot a_m' = (cot a1' + cot a2')/2   (vector mean; Salah: tan a_m = (tan a2 - tan a1)/2 with magnitudes)
+    #   C_L = 2 (s/c) |cot a2' - cot a1'| sin a_m'   (Salah: 2 (s/c)(tan a1 + tan a2) cos a_m)
+    #   Z = (C_L c/s)^2 sin^2 a2' / sin^3 a_m'   (Salah: (C_L/(s/c))^2 cos^2 a2 / cos^3 a_m)
+    # Was: a_m' without '90 -' (angle from axial used as an angle from tangent), C_L without sin a_m' and with
+    # the sum of the cotangents (= the turning only for a same-sign inlet).
+    "1) Mean flow angle (from tangent)"
+    alpha_m_pr = 90 - 180*np.arctan((1/tand(alpha1_pr)+1/tand(alpha2_pr))/2)/np.pi
 
-    "2) Ainley Loading Parameter"
-    alpha_m_pr = 180*np.arctan((1/tand(alpha1_pr)+1/tand(alpha2_pr))/2)/np.pi # 90 -
+    "2) Lift Coefficient"
+    C_L = 2*abs(1/tand(alpha2_pr) - 1/tand(alpha1_pr))*s/c*sind(alpha_m_pr)
 
+    "3) Ainley Loading Parameter"
     Z = (C_L*c/s)**2 * sind(alpha2_pr)**2 / sind(alpha_m_pr)**3
 
     # if __name__ == "__main__":
@@ -386,11 +394,15 @@ def aungier_loss_model(alpha1_pr, alpha2_pr, beta_g, beta1, c, delta, D_lw, e, h
     Ys = secondary_losses(alpha1_pr, alpha2_pr, beta1, b_z, c, e, h, mu2, M1_pr, M2_pr, rho2, s, w2)
     
     "1.3 Blade Clearance Losses"
-    # 1) Lift Coefficient
-    C_L = 2*(1/tand(alpha1_pr)+1/tand(alpha2_pr))*s/c
-
-    # 2) Ainley Loading Parameter
+    # 2026-12-17e (T8b, T8c): same Z as the secondary loss (Salah 2023 eq. 3.107, 3.109): C_L with the turning
+    # |cot a2' - cot a1'| and the factor sin a_m' (was the sum of the cotangents, no sin a_m')
+    # 1) Mean flow angle (from tangent)
     alpha_m_pr = 90 - 180*np.arctan((1/tand(alpha1_pr)+1/tand(alpha2_pr))/2)/np.pi
+
+    # 2) Lift Coefficient
+    C_L = 2*abs(1/tand(alpha2_pr) - 1/tand(alpha1_pr))*s/c*sind(alpha_m_pr)
+
+    # 3) Ainley Loading Parameter
     Z = (C_L*c/s)**2 * sind(alpha2_pr)**2 / sind(alpha_m_pr)**3
     
     Ycl = 0.47*Z*(c/h)*(delta/c)**0.78
