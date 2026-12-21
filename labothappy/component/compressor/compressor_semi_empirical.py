@@ -114,10 +114,11 @@ class CompressorSE(BaseComponent):
     def get_required_inputs(self):
         # Define the required inputs for the component
         # If the mode is 'N_rot', the rotational speed of the compressor is required while the mass flow rate is calculated
-        if self.params['mode'] == 'N_rot':
+        mode = self.params.get('mode', 'N_rot') # 'N_rot' is the default mode
+        if mode == 'N_rot':
             return ['P_su', 'h_su', 'P_ex', 'N_rot', 'T_amb', 'fluid']
         # If the mode is 'm_dot', the mass flow rate is required while the rotational speed of the compressor is calculated
-        elif self.params['mode'] == 'm_dot':
+        elif mode == 'm_dot':
             return ['P_su', 'h_su', 'P_ex', 'm_dot', 'T_amb', 'fluid']
 
     def get_required_parameters(self):
@@ -145,9 +146,11 @@ class CompressorSE(BaseComponent):
     
     def solve(self):
         """Solve the compressor model."""
-        # Check if the component is calculable and parametrized
-        self.check_calculable()
+        self.solved = False # Reset the flag so that a failed solve cannot keep the status of a previous one
+
+        # Check if the component is parametrized (sets the default parameters) and calculable
         self.check_parametrized()
+        self.check_calculable()
 
         if not (self.calculable and self.parametrized):
             self.solved = False
@@ -165,7 +168,7 @@ class CompressorSE(BaseComponent):
             print('----Warning the compressor inlet stream is not in vapor phase---')
 
         x_m_guess = [1.1, 0.99, 1.3, 1, 1.15] # guesses on the filling factor to provide suitable initial point for the iteration
-        x_T_guess = [0.9, 0.8, 0.7, 0.2] # For the iteration on the T_w
+        x_T_guess = [0.9, 0.8, 0.7, 0.2] # Weights between the cold and hot temperatures for the guess on T_w
         stop = 0 # Stop condition
         j = 0 # Index for the iteration on the T_w
 
@@ -177,7 +180,7 @@ class CompressorSE(BaseComponent):
                     while not stop and k < len(x_m_guess):
                         # Guesses for the initial values
                         self.AS.update(CoolProp.PSmass_INPUTS, self.ex.p, self.su.s)
-                        T_w_guess = x_T_guess[j]*self.AS.T()+5 # Guess on the wall temperature
+                        T_w_guess = x_T_guess[j]*min(self.su.T, self.inputs['T_amb']) + (1-x_T_guess[j])*max(self.inputs['T_amb'], self.AS.T()) # Guess on the wall temperature
                         m_dot_guess = x_m_guess[k]*self.params['V_s']*self.inputs['N_rot']/60*self.su.D # Guess on the mass flow rate
                         h_ex2_guess = self.AS.hmass() + 50000 # Guess on the enthalpy at the ex2
                         P_ex2_guess = 0.9*self.ex.p # Guess on the pressure at the ex2
@@ -186,12 +189,13 @@ class CompressorSE(BaseComponent):
                         x = [T_w_guess, m_dot_guess, h_ex2_guess, P_ex2_guess]
                         #--------------------------------------------------------------------------
                         try:
-                            fsolve(self.system, x, args = args)
+                            x_sol = fsolve(self.system, x, args = args)
+                            self.system(x_sol) # Evaluate the model at the solution (the last call of fsolve can be another point)
                             res_norm = np.linalg.norm(self.res)
                         except:
                             res_norm = 1e6
                     
-                        if res_norm < 1e-3:
+                        if res_norm < 1e-5:
                             stop = 1 # Stop the loop if the convergence is reached
                         k = k + 1
                     j = j + 1
@@ -206,7 +210,7 @@ class CompressorSE(BaseComponent):
                 while not stop and j < len(x_T_guess):
                     # Guesses for the initial values
                     self.AS.update(CoolProp.PSmass_INPUTS, self.ex.p, self.su.s)
-                    T_w_guess = x_T_guess[j]*self.AS.T()+5 # Guess on the wall temperature
+                    T_w_guess = x_T_guess[j]*min(self.su.T, self.inputs['T_amb']) + (1-x_T_guess[j])*max(self.inputs['T_amb'], self.AS.T()) # Guess on the wall temperature
                     h_ex2_guess = self.AS.hmass() + 50000 # Guess on the enthalpy at the ex2
                     P_ex2_guess = 0.9*self.ex.p # Guess on the pressure at the ex2
                     #---------------------------------------------------------------------
@@ -214,12 +218,13 @@ class CompressorSE(BaseComponent):
                     x = [T_w_guess, h_ex2_guess, P_ex2_guess]
                     #--------------------------------------------------------------------------
                     try:
-                        fsolve(self.system, x, args = args)
+                        x_sol = fsolve(self.system, x, args = args)
+                        self.system(x_sol) # Evaluate the model at the solution (the last call of fsolve can be another point)
                         res_norm = np.linalg.norm(self.res)
                     except:
                         res_norm = 1e6
                 
-                    if res_norm < 1e-3:
+                    if res_norm < 1e-5:
                         stop = 1
                     j = j + 1
 
@@ -233,6 +238,8 @@ class CompressorSE(BaseComponent):
             self.update_connectors() # Update the connectors with the calculated values
             self.charge = ((self.su.D+self.ex.D)/2)*self.params["V"]
             self.solved = True
+        elif self.print_flag:
+            print("CompressorSE did not converge. The connectors were not updated.")
 
 
     def system(self, x):
@@ -281,25 +288,19 @@ class CompressorSE(BaseComponent):
         x_ex2_bis = self.AS.Q()
         s_thr = s_ex2_bis
 
-        if x_ex2_bis > 0 and x_ex2_bis < 1:
-            # Two-phase
-            self.AS.update(CoolProp.PQ_INPUTS, P_ex2, 0)
-            T_ex2_bis = self.AS.T()
-            cv_leak = self.AS.cvmass()
-            cp_leak = self.AS.cpmass()
-        else:
-            # Single-phase
-            T_ex2_bis = self.AS.T()
-            cv_leak = self.AS.cvmass()
-            cp_leak = self.AS.cpmass()
-        
-        gamma_ex = cp_leak/cv_leak
+        # Real-gas isentropic exponent (k = rho*c^2/P), used in the critical pressure of the leakage and exhaust nozzles.
+        # cp/cv is only equal to this exponent for an ideal gas
+        if x_ex2_bis > 0 and x_ex2_bis < 1: # Two-phase: saturated vapour properties
+            self.AS.update(CoolProp.PQ_INPUTS, P_ex2, 1)
+        gamma_ex = self.AS.rhomass()*self.AS.speed_sound()**2/P_ex2
+        if abs(gamma_ex-1) < 1e-6: # The critical pressure formula is singular at 1 (its limit is exp(-0.5))
+            gamma_ex = 1 + 1e-6
         P_thr_crit = P_ex2*(2/(gamma_ex+1))**(gamma_ex/(gamma_ex-1))
         P_thr = max(P_thr_crit, P_su1)
         self.AS.update(CoolProp.PSmass_INPUTS, P_thr, s_thr)
         rho_thr = self.AS.rhomass()
         h_thr = self.AS.hmass()
-        C_thr = min(300, np.sqrt(2*(h_ex2_bis-h_thr)))
+        C_thr = np.sqrt(max(0, 2*(h_ex2_bis-h_thr))) # No leakage if P_ex2 < P_su1 (only during the iterations)
         V_dot_leak = self.params['A_leak']*C_thr
         m_dot_leak = V_dot_leak*rho_thr
 
@@ -340,12 +341,12 @@ class CompressorSE(BaseComponent):
         "6. Pressure drops: ex2->ex1"
         h_ex1 = h_ex2 #Isenthalpic valve
         if self.params['d_ex'] == 0: # If the pressure drop is neglected
-            h_ex1_bis = h_ex2
-            self.AS.update(CoolProp.HmassP_INPUTS, h_ex1_bis, P_ex)
+            self.AS.update(CoolProp.HmassP_INPUTS, h_ex1, P_ex)
             T_ex1 = self.AS.T()
+            res_ex1 = (P_ex2-P_ex)/P_ex # Imposes P_ex2 = P_ex
         else:
             A_ex = np.pi*(self.params['d_ex']/2)**2
-            P_crit_ex = P_ex*(2/(gamma_ex+1))**(gamma_ex/(gamma_ex-1))
+            P_crit_ex = P_ex2*(2/(gamma_ex+1))**(gamma_ex/(gamma_ex-1))
             P_thr_ex = max(P_crit_ex, P_ex)
             self.AS.update(CoolProp.PSmass_INPUTS, P_thr_ex, s_ex2_bis)
             h_thr_ex = self.AS.hmass()
@@ -356,6 +357,7 @@ class CompressorSE(BaseComponent):
             h_ex1_bis = h_thr_ex + (C_ex**2)/2
             self.AS.update(CoolProp.HmassP_INPUTS, h_ex1_bis, P_ex)
             T_ex1 = self.AS.T()
+            res_ex1 = (h_ex1_bis-h_ex1)/h_ex1 # Imposes the energy balance on the nozzle
 
         #------------------------------------------------------------------------           
         "7. Cooling at exit: ex1 -> ex "
@@ -380,12 +382,19 @@ class CompressorSE(BaseComponent):
         
         #------------------------------------------------------------------------
         "8. Energy balance"
-        # Fictious enveloppe heat balance
-        self.Q_dot_amb = self.params['AU_amb']*(self.T_w-self.inputs['T_amb'])
         # Compression work and power
         W_dot_in = m_dot_in*w_in
         self.W_dot_loss = self.params['alpha']*W_dot_in + self.params['W_dot_loss_0'] + self.params['C_loss']*(self.N_rot/60)*2*np.pi
         self.W_dot_cp = W_dot_in + self.W_dot_loss
+        # Fictious enveloppe heat balance
+        if self.params['AU_amb'] == 0 and self.params['AU_su_n'] == 0 and self.params['AU_ex_n'] == 0:
+            # No heat transfer with the wall: T_w is undetermined and fixed to T_amb. The losses are rejected to the ambient
+            self.Q_dot_amb = self.W_dot_loss
+            res_wall = (self.T_w-self.inputs['T_amb'])/self.inputs['T_amb']
+        else:
+            self.Q_dot_amb = self.params['AU_amb']*(self.T_w-self.inputs['T_amb'])
+            # Normalised by the internal power, as the losses can be null
+            res_wall = (self.W_dot_loss - Q_dot_ex - Q_dot_su - self.Q_dot_amb)/max(abs(W_dot_in), 1e-3)
         
         "9. Performances"
         # Isentropic efficiency
@@ -408,11 +417,12 @@ class CompressorSE(BaseComponent):
         self.epsilon_v_PT = m_dot_in/m_dot_th
         
         "10. Residue"
-        self.resE = abs((self.W_dot_loss - Q_dot_ex - Q_dot_su - self.Q_dot_amb)/(self.W_dot_loss))
-        self.res_h_ex1 = abs(h_ex1_bis-h_ex1)/h_ex1
-        self.res_h_ex2 = abs((h_ex2_bis-h_ex2)/h_ex2)
+        # The residuals are signed: fsolve looks for a change of sign, abs() would make them non-smooth at the solution
+        self.resE = res_wall
+        self.res_h_ex1 = res_ex1
+        self.res_h_ex2 = (h_ex2_bis-h_ex2)/h_ex2
         if self.params['mode'] == 'N_rot':
-            self.res_Nrot = abs((self.inputs['N_rot']-self.N_rot_bis)/self.inputs['N_rot'])
+            self.res_Nrot = (self.inputs['N_rot']-self.N_rot_bis)/self.inputs['N_rot']
             self.res = [self.resE, self.res_h_ex1, self.res_h_ex2, self.res_Nrot]
         if self.params['mode'] == 'm_dot':
             self.res = [self.resE, self.res_h_ex1, self.res_h_ex2]
