@@ -51,73 +51,7 @@ def pump_0D_design(Omega, Q, h_1, h_2, v_1, v_2, p_1, p_2, rho_1):
 
 case_study = 'TCO2'
 
-if case_study == 'Cuerva':
-    # Working fluid
-    fluid = 'Cyclopentane'
-
-    # Rotating speed
-    Omega_pp = 3000 # RPM
-    Omega_pp_Hz = Omega_pp/60 # Hz
-    Omega_pp_rads = Omega_pp_Hz*(2*np.pi) # rad/s
-
-    # ORC pump assumptions for heights and velocities
-    h_1 = 0 # m
-    h_2 = 0 # m
-
-    v_1 = 0 # m/s
-    v_2 = 0 # m/s
-
-    # Static pressures
-    p_1 = 53.2*1e3 # Pa
-    p_2 = 1330*1e3 # Pa
-
-    # Temperatures and densities
-    T_1 = 30 + 273.15 # K
-    T_2 = 30.8 + 273.15 # K
-
-    rho_1 = PropsSI('D', 'P', p_1, 'T', T_1, fluid) # kg/m^3
-    rho_2 = PropsSI('D', 'P', p_2, 'T', T_2, fluid) # kg/m^3
-
-    # Flowrate
-    m_dot = 46.18 # kg/s
-    Q = m_dot/rho_1 # m^3/s
-
-    Omega_s,D_s,D,geom = pump_0D_design(Omega_pp_rads, Q, h_1, h_2, v_1, v_2, p_1, p_2, rho_1)
-
-elif case_study == "Zorlu":
-    # Working fluid
-    fluid = 'Cyclopentane'
-
-    # Rotating speed
-    Omega_pp = 3000 # RPM
-    Omega_pp_Hz = Omega_pp/60 # Hz
-    Omega_pp_rads = Omega_pp_Hz*(2*np.pi) # rad/s
-
-    # ORC pump assumptions for heights and velocities
-    h_1 = 0 # m
-    h_2 = 0 # m
-
-    v_1 = 0 # m/s
-    v_2 = 0 # m/s
-
-    # Static pressures
-    p_1 = 56.82*1e3 # Pa
-    p_2 = 917.8*1e3 # Pa
-
-    # Temperatures and densities
-    T_1 = 31.7 + 273.15 # K
-    T_2 = 32.24 + 273.15 # K
-
-    rho_1 = PropsSI('D', 'P', p_1, 'T', T_1, fluid) # kg/m^3
-    rho_2 = PropsSI('D', 'P', p_2, 'T', T_2, fluid) # kg/m^3
-
-    # Flowrate
-    m_dot = 34.51 # kg/s
-    Q = m_dot/rho_1 # m^3/s
-
-    Omega_s,D_s,D,geom = pump_0D_design(Omega_pp_rads, Q, h_1, h_2, v_1, v_2, p_1, p_2, rho_1)
-  
-elif case_study == "Torrecid":
+if case_study == "Torrecid":
     # Working fluid
     fluid = 'Cyclopentane'
 

@@ -97,7 +97,7 @@ def profile_losses(alpha1_pr, alpha2_pr, beta_g, beta1, c, e, mu2, M1_pr, M2_pr,
         Km = 1
     elif M2_pr <= 1:
         Km = 1 + (1.65*(M2_pr-0.6) + 240*(M2_pr-0.6)**2)*(s/R_c)**(3*M2_pr - 0.6)
-#        Km = 1 + (1.65*(M2_pr-0.6) + 240*(M2_pr-0.6)**2)*(s/R_c)**(3*M2_pr - 0.6)
+#        Km = 1 + (1.65*(M2_pr-0.6) + 240*(M2_pr-0.06)**2)*(s/R_c)**(3*M2_pr - 0.6)
     else:
         Km = 1
     

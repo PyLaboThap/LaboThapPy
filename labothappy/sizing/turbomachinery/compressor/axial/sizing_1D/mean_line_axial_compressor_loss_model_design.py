@@ -847,24 +847,28 @@ class AxialCPMLLossCorrDesign(object):
         
         return
 
-case_study = "Zorlu"
+# 2026-12-22 (Basile): Cuerva and Zorlu examples removed; CO2 case of compressor_0D_design.py
+# (100 kg/s, 45 bar / 26.4 C -> 160 bar). W_dot = mdot (h(160 bar, 150 C) - h(45 bar, 26.4 C)) =
+# 8.765 MW, outlet temperature of the 0D case. Re_min 1e7: dense CO2 (~110 kg/m^3), 5e5 gave chords
+# below 1 mm and no valid design (IGV 't_req is too high').
+case_study = "CO2"
 
-if case_study == 'Cuerva':
+if case_study == 'CO2':
 
-    Comp = AxialCPMLLossCorrDesign('Cyclopentane')
+    Comp = AxialCPMLLossCorrDesign('CO2')
 
     Comp.set_inputs(
-        mdot = 53.52, # kg/s
-        W_dot = 3150*1e3, # W
-        p0_su = 1009*1e3, # Pa
-        T0_su = 273.15 + 182.3, # K
-        p_ex = 2493*1e3, # Pa
+        mdot = 100, # kg/s
+        W_dot = 8.765*1e6, # W : first guess, the work is iterated on p_ex (2026-12-17b)
+        p0_su = 45*1e5, # Pa
+        T0_su = 273.15 + 26.4, # K
+        p_ex = 160*1e5, # Pa
         Mmax = 0.8 # [-]
         )
 
     Comp.set_parameters(
         Zweifel = 0.8, # [-] IGV solidity only (2026-12-17d); compressor rows: solidity from D_eq (2026-12-16r)
-        Re_min = 5e5, # [-]
+        Re_min = 1e7, # [-] (dense CO2, see above)
         AR_min = 1, # [-]
         AR_max = 5, # [-] cap of the first-row aspect ratio (2026-12-17a)
         N_lw = 0, # [-] IGV (2026-12-17d, values of the turbine A examples): number of lashing wires
@@ -874,38 +878,7 @@ if case_study == 'Cuerva':
         t_TE_min = 5*1e-4, # [m] IGV: minimum trailing edge thickness
         r_hub_tip_max = 0.95, # [-]
         r_hub_tip_min = 0.6, # [-]
-        r_m_bounds = [0.05,0.2], # [m]
-        psi_bounds = [0.3,0.7], # [-] (2026-12-16r, Basile; was [0.7, 1.4]: rotor stall)
-        phi_bounds = [0.2,0.8], # [-] 
-        R_bounds = [0.49,0.51], # [-]
-        )
-
-elif case_study == 'Zorlu':
-
-    Comp = AxialCPMLLossCorrDesign('Cyclopentane')    
-
-    Comp.set_inputs(
-        mdot = 19.24, # kg/s
-        W_dot = 1187*1e3, # W
-        p0_su = 468.4*1e3, # Pa
-        T0_su = 273.15 + 138.3, # K
-        p_ex = 1149*1e3, # Pa
-        Mmax = 0.8 # [-]
-        )
-    
-    Comp.set_parameters(
-        Zweifel = 0.8, # [-] IGV solidity only (2026-12-17d); compressor rows: solidity from D_eq (2026-12-16r)
-        Re_min = 5e5, # [-]
-        AR_min = 1, # [-]
-        AR_max = 5, # [-] cap of the first-row aspect ratio (2026-12-17a)
-        N_lw = 0, # [-] IGV (2026-12-17d, values of the turbine A examples): number of lashing wires
-        D_lw = 0, # [m] IGV: diameter of lashing wires
-        e_blade = 0.002*1e-3, # [m] IGV: blade roughness
-        t_TE_o = 0.05, # [-] IGV: trailing edge to throat opening ratio
-        t_TE_min = 5*1e-4, # [m] IGV: minimum trailing edge thickness
-        r_hub_tip_max = 0.95, # [-]
-        r_hub_tip_min = 0.6, # [-]
-        r_m_bounds = [0.05,0.2], # [m]
+        r_m_bounds = [0.02,0.1], # [m] (CO2: r_m ~ 0.05 m)
         psi_bounds = [0.3,0.7], # [-] (2026-12-16r, Basile; was [0.7, 1.4]: rotor stall)
         phi_bounds = [0.2,0.8], # [-] 
         R_bounds = [0.49,0.51], # [-]

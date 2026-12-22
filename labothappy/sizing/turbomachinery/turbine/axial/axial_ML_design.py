@@ -2124,71 +2124,7 @@ if __name__ == "__main__":
     
     Turb = AxialTurbineMeanLineDesign('Cyclopentane')
     
-    if case_study == 'Cuerva':
-    
-        Turb = AxialTurbineMeanLineDesign('Cyclopentane')
-        
-        Turb.set_inputs(
-            mdot = 46.18, # kg/s
-            W_dot = 4500*1e3, # W
-            p0_su = 1230*1e3, # Pa
-            T0_su = 273.15 + 158, # K
-            p_ex = 78300, # Pa
-            )
-        
-        Turb.set_parameters(
-            Zweifel = 0.8, # [-]
-            AR_min = 0.8, # [-]
-            r_hub_tip_max = 0.95, # [-]
-            r_hub_tip_min = 0.6, # [-]
-            Re_bounds = [3*1e5,1.5*1e6], # [-] : 2026-12-17 t, was [1e5, 1e6] (AR up to ~13, chords 2-5 mm): ~0.8 < AR < 5 at the first stage
-            psi_bounds = [1,2.5], # [-]
-            phi_bounds = [0.4,0.8], # [-]
-            R_bounds = [0.4,0.6], # [-]
-            r_m_bounds = [0.1, 0.6], # [m]
-            M_1st_bounds = [0.3, 0.7], # [-] : 2026-12-17 t, was [0.3, 0.3] (28-48 stages with cyclopentane); M_max 0.9 still rejects
-            damping = 0.2, # [-]
-            delta_tip = 0.4*1e-3, # [m] : tip clearance
-            N_lw = 0, # [-] : Number of lashing wires
-            D_lw = 0, # [m] : Diameter of lashing wires
-            e_blade = 0.002*1e-3, # [m] : blade roughness
-            t_TE_o = 0.05, # [-] : trailing edge to throat opening ratio
-            t_TE_min = 5*1e-4, # [m]
-            )
-    
-    elif case_study == 'Zorlu':
-        
-        Turb = AxialTurbineMeanLineDesign('Cyclopentane')
-    
-        Turb.set_inputs(
-            mdot = 34.51, # kg/s
-            W_dot = 2506000, # W
-            p0_su = 767800, # Pa
-            T0_su = 273.15 + 131, # K
-            p_ex = 82000, # Pa
-            )
-        
-        Turb.set_parameters(
-            Zweifel = 0.8, # [-]
-            AR_min = 0.8, # [-]
-            r_hub_tip_max = 0.95, # [-]
-            r_hub_tip_min = 0.6, # [-]
-            Re_bounds = [3*1e5,1.5*1e6], # [-] : 2026-12-17 t, was [1e5, 1e6] (AR up to ~13, chords 2-5 mm): ~0.8 < AR < 5 at the first stage
-            psi_bounds = [1,2.5], # [-]
-            phi_bounds = [0.4,0.7], # [-]
-            R_bounds = [0.45,0.55], # [-]
-            r_m_bounds = [0.15, 0.5], # [m]
-            M_1st_bounds = [0.3, 0.7], # [-] : 2026-12-17 t, was [0.3, 0.3] (28-48 stages with cyclopentane); M_max 0.9 still rejects
-            damping = 0.2, # [-]
-            delta_tip = 0.4*1e-3, # [m] : tip clearance
-            N_lw = 0, # [-] : Number of lashing wires
-            D_lw = 0, # [m] : Diameter of lashing wires
-            e_blade = 0.002*1e-3, # [m] : blade roughness
-            t_TE_o = 0.05, # [-] : trailing edge to throat opening ratio
-            t_TE_min = 5*1e-4, # [m]
-            )
-        
-    elif case_study == 'TCO2_ORC':
+    if case_study == 'TCO2_ORC':
     
         Turb = AxialTurbineMeanLineDesign('CO2')
 

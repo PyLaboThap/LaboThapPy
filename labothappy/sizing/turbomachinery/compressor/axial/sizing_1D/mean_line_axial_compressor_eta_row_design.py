@@ -466,52 +466,31 @@ class AxialCPMLEtaDesign(object):
 
         return
 
-case_study = "Zorlu"
+# 2026-12-22 (Basile): Cuerva and Zorlu examples removed; CO2 case of compressor_0D_design.py
+# (100 kg/s, 45 bar / 26.4 C -> 160 bar). W_dot = mdot (h(160 bar, 150 C) - h(45 bar, 26.4 C)) =
+# 8.765 MW, outlet temperature of the 0D case. Re_min 1e7: dense CO2 (~110 kg/m^3), 5e5 gave chords
+# below 1 mm and no valid design (IGV 't_req is too high').
+case_study = "CO2"
 
-if case_study == 'Cuerva':
+if case_study == 'CO2':
 
-    Comp = AxialCPMLEtaDesign('Cyclopentane')
-    
-    Comp.set_inputs(
-        mdot = 53.52, # kg/s
-        W_dot = 3150*1e3, # W
-        p0_su = 1009*1e3, # Pa
-        T0_su = 273.15 + 182.3, # K
-        p_ex = 2493*1e3, # Pa
-        psi = 0.4, # [-] (2026-12-16r: was 1, D_eq = 1.7 unreachable) # 0.25
-        phi = 0.65, # [-] (2026-12-16r: was 0.35, stator inlet 65 deg: D_eq = 1.7 unreachable)
-        R = 0.5, # [-] # 0.875
-        Mmax = 0.8 # [-]
-        )
-    
-    Comp.set_parameters(
-        Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
-        Re_min = 5e5, # [-]
-        AR_min = 1, # [-]
-        AR_max = 5, # [-] cap of the first-row aspect ratio (2026-12-17a)
-        r_hub_tip_max = 0.95, # [-]
-        r_hub_tip_min = 0.6, # [-]
-        )
-
-elif case_study == 'Zorlu':
-    
-    Comp = AxialCPMLEtaDesign('Cyclopentane')
+    Comp = AxialCPMLEtaDesign('CO2')
 
     Comp.set_inputs(
-        mdot = 19.24, # kg/s
-        W_dot_req = 1187*1e3, # W
-        p0_su = 468.4*1e3, # Pa
-        T0_su = 273.15 + 138.3, # K
-        p_ex = 1149*1e3, # Pa
+        mdot = 100, # kg/s
+        W_dot_req = 8.765*1e6, # W : imposed work (sets eta_is)
+        p0_su = 45*1e5, # Pa
+        T0_su = 273.15 + 26.4, # K
+        p_ex = 160*1e5, # Pa
         psi = 0.4, # [-] (2026-12-16r: was 1, D_eq = 1.7 unreachable)
         phi = 0.65, # [-] (2026-12-16r: was 0.35, stator inlet 65 deg: D_eq = 1.7 unreachable)
         R = 0.5, # [-]
         Mmax = 0.8 # [-]
         )
-    
+
     Comp.set_parameters(
         Zweifel = 0.8, # [-] unused by the compressor since 2026-12-16r (solidity from D_eq)
-        Re_min = 5e5, # [-]
+        Re_min = 1e7, # [-] (dense CO2, see above)
         AR_min = 1, # [-]
         AR_max = 5, # [-] cap of the first-row aspect ratio (2026-12-17a)
         r_hub_tip_max = 0.95, # [-]

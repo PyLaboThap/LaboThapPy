@@ -444,55 +444,7 @@ class AxialTurbineMeanLineDesign(object):
 if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when executed, not on import
     case_study = "TCO2_ORC"
 
-    if case_study == 'Cuerva':
-
-        Turb = AxialTurbineMeanLineDesign('Cyclopentane')
-    
-        Turb.set_inputs(
-            mdot = 46.18, # kg/s
-            W_dot = 4257000, # W  (T34, 2026-12-15: was W_dot_req)
-            p0_su = 1230000, # Pa
-            T0_su = 273.15 + 158, # K
-            p_ex = 78300, # Pa
-            psi = 1, # [-]
-            phi = 0.6, # [-]
-            R = 0.5, # [-]
-            Mmax = 0.8 # [-]
-            )
-    
-        Turb.set_parameters(
-            Zweifel = 0.8, # [-]
-            Re_min = 5e5, # [-]
-            AR_min = 1, # [-]
-            r_hub_tip_max = 0.95, # [-]
-            r_hub_tip_min = 0.6, # [-]
-            )
-
-    elif case_study == 'Zorlu':
-    
-        Turb = AxialTurbineMeanLineDesign('Cyclopentane')
-
-        Turb.set_inputs(
-            mdot = 34.51, # kg/s
-            W_dot = 2506000, # W  (T34, 2026-12-15: was W_dot_req)
-            p0_su = 767800, # Pa
-            T0_su = 273.15 + 131, # K
-            p_ex = 82000, # Pa
-            psi = 1, # [-]
-            phi = 0.6, # [-]
-            R = 0.5, # [-]
-            Mmax = 0.8 # [-]
-            )
-    
-        Turb.set_parameters(
-            Zweifel = 0.8, # [-]
-            Re_min = 5e5, # [-]
-            AR_min = 1, # [-]
-            r_hub_tip_max = 0.95, # [-]
-            r_hub_tip_min = 0.6, # [-]
-            )
-    
-    elif case_study == 'TCO2_ORC':
+    if case_study == 'TCO2_ORC':
 
         Turb = AxialTurbineMeanLineDesign('CO2')
 

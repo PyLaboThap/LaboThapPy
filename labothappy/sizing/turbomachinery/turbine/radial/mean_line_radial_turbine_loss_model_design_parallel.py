@@ -360,9 +360,12 @@ class RadialTurbineMeanLineDesign(object):
             beta_5t = np.arctan(r5t*np.tan(self.Vel_Tri_R['beta5'])/r5)
             
             # From Aungier rules for preliminary design 
-            self.params['t4'] = t4 = 0.04*r4
-            self.params['t5h'] = t5h = 0.04*r4
-            self.params['t5t'] = t5t = 0.04*r4
+            # T32 (2026-12-22): rotor blade thickness as in Aqel 2023 (PhD thesis, Brunel),
+            # sec. 5.5.2, eq. 5.45-5.47 (after Atkinson 1998 / White 2015): t4 = 0.04 r4 at the
+            # inlet, outlet thinner at the shroud than at the hub. Was t5h = t5t = 0.04 r4.
+            self.params['t4'] = t4 = 0.04*r4     # Aqel eq. 5.45
+            self.params['t5h'] = t5h = 0.02*r4   # Aqel eq. 5.46 (outlet hub)
+            self.params['t5t'] = t5t = 0.01*r4   # Aqel eq. 5.47 (outlet shroud / tip)
             
             self.params['b4'] = b4 = self.A4/(2*np.pi*r4 - self.n_blades_R*t4)
             self.params['b5'] = b5 = (r5t - r5h)
@@ -403,7 +406,8 @@ class RadialTurbineMeanLineDesign(object):
             f2 = (self.A5 - np.pi*(r5t**2 - r5h**2)*(1.0 - BK5))/self.A5
             f3 = ((r5**2) - 0.5*(r5t**2 + r5h**2))/r5**2
             
-            return np.sum(np.array([f1, f2, f3])**2)
+            # 2026-12-22: residual vector for least_squares (was the sum of squares for L-BFGS-B)
+            return np.array([f1, f2, f3])
 
         x0 = [self.static_states['H'][3]*1e-5, self.params['r5t_guess'], self.params['r4_guess']]
 
@@ -425,8 +429,20 @@ class RadialTurbineMeanLineDesign(object):
             (0.011, 1),
         ]
 
-        self.sol_rotor = minimize(system_rotor, x0, method='L-BFGS-B', bounds=bounds,
-                        options={'ftol': self.solver_tol, 'gtol': self.solver_tol})
+        # 2026-12-22 (Basile: "Passe a least square"): least_squares (trust region reflective) on
+        # the 3 residuals f1, f2, f3. Was minimize(L-BFGS-B) on their sum of squares: it often
+        # stopped with 'ABNORMAL' (line search) at a residual ~5e-14, i.e. success = False on a
+        # converged rotor, and the design was rejected at random.
+        lower = [b[0] for b in bounds]
+        upper = [b[1] for b in bounds]
+        x0 = np.clip(x0, lower, upper)   # least_squares refuses a first guess outside the bounds
+        self.sol_rotor = least_squares(system_rotor, x0, bounds=(lower, upper), method='trf',
+                                       xtol=self.solver_tol, ftol=self.solver_tol,
+                                       gtol=self.solver_tol)
+        # states of the solution (the last call can be a finite-difference point)
+        system_rotor(self.sol_rotor.x)
+        # convergence measure as before: sum of the squared relative residuals [-]
+        self.rotor_residual = np.sum(self.sol_rotor.fun**2)
         
         self.losses['Dh_R_incidence'] = self.rotor_losses['Dh_inc']
         self.losses['Dh_R_passage'] = self.rotor_losses['Dh_p']
@@ -525,11 +541,13 @@ class RadialTurbineMeanLineDesign(object):
             
             self.M_th = v_th/a_th
             
-            f1 = ((h3 - h3_new)/h3_new)**2
-            f2 = ((p3 - self.static_states['P'][2])/self.static_states['P'][2])**2
-            f3 = ((rho_th - self.AS.rhomass())/self.AS.rhomass())**2
+            # 2026-12-22: relative residuals returned as a vector for least_squares (were squared
+            # and summed for L-BFGS-B)
+            f1 = (h3 - h3_new)/h3_new
+            f2 = (p3 - self.static_states['P'][2])/self.static_states['P'][2]
+            f3 = (rho_th - self.AS.rhomass())/self.AS.rhomass()
             
-            return np.sum(np.array([f1, f2, f3]))
+            return np.array([f1, f2, f3])
 
         # Initial guess
         # x0 = [self.static_states['H'][3] * 1e-5, self.static_states['P'][3] * 1e-5 * 1.5,  self.static_states['D'][3] * 1e-2, self.n_blades_R + 3]
@@ -551,9 +569,19 @@ class RadialTurbineMeanLineDesign(object):
             ]
             
         # T56: 3 unknowns (h3, s3, rho_th) for 3 equations, n_S fixed
-        self.sol_stator1 = minimize(system_MB_stator, x0, method='L-BFGS-B', bounds=bounds,
-                       options={'ftol': self.solver_tol, 'gtol': self.solver_tol})
-        # states of the solution (the last call of minimize can be a finite-difference point)
+        # 2026-12-22 (Basile: "Passe a least square"): least_squares (trust region reflective) on
+        # the 3 relative residuals, as the rotor. Was minimize(L-BFGS-B) on their sum of squares
+        # (stops with 'ABNORMAL' on converged solutions: success = False, design rejected).
+        # Tolerances 1e-14 (were 1e-10, 2026-12-22): ftol is a relative reduction of the cost;
+        # with 1e-10 it stopped at relative residuals ~5e-6 (L-BFGS-B reached a sum of squares
+        # ~1e-14).
+        lower = [b[0] for b in bounds]
+        upper = [b[1] for b in bounds]
+        x0 = np.clip(x0, lower, upper)   # least_squares refuses a first guess outside the bounds
+        self.sol_stator1 = least_squares(system_MB_stator, x0, bounds=(lower, upper),
+                                         method='trf', xtol=1e-14, ftol=1e-14,
+                                         gtol=1e-14)
+        # states of the solution (the last call can be a finite-difference point)
         system_MB_stator(self.sol_stator1.x)
         
         # # Check result
@@ -787,9 +815,10 @@ class RadialTurbineMeanLineDesign(object):
         # T56 (2026-12-16g): stator closure residual < solver_fun_tol and subsonic throat M_th < 1
         # (was the 'success' check only).
         fun_tol = self.params.get('solver_fun_tol', 1e-8)
-        rotor_ok = self.sol_rotor.fun < fun_tol
+        rotor_ok = self.rotor_residual < fun_tol   # 2026-12-22: least_squares (vector fun)
         rho2_error = abs(self.sol_stator2.fun[0])/self.sol_stator2.x[0]
-        self.stator_residual = self.sol_stator1.fun
+        # 2026-12-22: least_squares (vector fun): sum of the squared relative residuals [-]
+        self.stator_residual = np.sum(np.asarray(self.sol_stator1.fun)**2)
         stator_ok = self.stator_residual < fun_tol and self.M_th < 1
         self.solver_residuals_ok = rotor_ok and rho2_error < 1e-6 and stator_ok
         # 2026-12-16h: Mach limit (relative rotor Mach numbers, rotor outlet, stator throat)
