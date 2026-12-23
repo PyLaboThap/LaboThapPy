@@ -81,6 +81,8 @@ class BaseComponent:
         self.guesses = {}
         self.print_flag = 1
 
+        self.charge = None
+
     def set_inputs(self, **kwargs):
         """Set inputs directly through a dictionary and update connector properties."""
         self.inputs.update(kwargs)
@@ -331,6 +333,17 @@ class BaseComponent:
     def get_required_parameters(self):
         # This method should be overridden in derived classes
         return []
+
+    def get_charge_parameters(self):
+        # Parameters needed only for the charge. Override in derived classes
+        return []
+
+    def charge_enabled(self):
+        return all(self.params.get(p) is not None for p in self.get_charge_parameters())
+
+    def compute_charge(self):
+        # Post-processing of the solved state. Override in derived classes
+        raise NotImplementedError(f"{self.__class__.__name__} has no charge model.")
     
     def get_required_guesses(self):
 

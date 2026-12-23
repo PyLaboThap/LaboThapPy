@@ -67,7 +67,9 @@ class CompressorSE(BaseComponent):
 
         V_s: Swept volume. [m^3]
 
-        V: Internal volume [m^3] (optional)
+    **Charge parameters** (optional, the charge is only computed if they are all given):
+
+        V_int: Internal volume of the compressor. [m^3]
 
     **Inputs**:
 
@@ -97,6 +99,8 @@ class CompressorSE(BaseComponent):
         m_dot: Mass flow rate [kg/s] or N_rot: Rotational speed [rpm]
         
         epsilon_v: Volumetric efficiency. [-]
+
+        charge: Refrigerant charge in the compressor, based on the mean of the suction and exhaust densities. None if V is not given. [kg]
 
     **Notes**:
 
@@ -134,19 +138,28 @@ class CompressorSE(BaseComponent):
             'C_loss': 0, # Torque losses neglected
             'rv_in': 2.5,  # Default volume ratio
             'V_s': 0.0001,  # Default swept volume
-            'V': 1.5e-2, # Default internal volume
             'mode': 'N_rot'  # Default mode
         }
 
         # Ensure all required parameters are set, assigning default values if missing (neglecting the effect associated)
         for param, default in default_values.items():
             self.params.setdefault(param, default)
-        
+
         return list(default_values.keys())  # Return the list of required parameters
-    
+
+    def get_charge_parameters(self):
+        # No default value: the charge is only computed if the internal volume is given
+        return ['V_int']
+
+    def compute_charge(self):
+        """Refrigerant charge [kg] from the mean of the suction and exhaust densities."""
+        self.charge = ((self.su.D + self.ex.D)/2)*self.params['V_int']
+        return self.charge
+
     def solve(self):
         """Solve the compressor model."""
         self.solved = False # Reset the flag so that a failed solve cannot keep the status of a previous one
+        self.charge = None # Same for the charge of a previous solve
 
         # Check if the component is parametrized (sets the default parameters) and calculable
         self.check_parametrized()
@@ -236,7 +249,8 @@ class CompressorSE(BaseComponent):
                 
         if self.convergence: # If the calculation converged
             self.update_connectors() # Update the connectors with the calculated values
-            self.charge = ((self.su.D+self.ex.D)/2)*self.params["V"]
+            if self.charge_enabled(): # Only if the charge parameters are given
+                self.compute_charge()
             self.solved = True
         elif self.print_flag:
             print("CompressorSE did not converge. The connectors were not updated.")
@@ -453,7 +467,8 @@ class CompressorSE(BaseComponent):
         print(f"  - epsilon_is: {self.epsilon_is} [-]")
         print(f"  - m_dot: {self.m_dot} [kg/s]")
         print(f"  - epsilon_v: {self.epsilon_v} [-]")
-        print(f"  - charge: {self.charge} [kg]")
+        if self.charge is not None:
+            print(f"  - charge: {self.charge} [kg]")
         print("=========================")
 
     def print_states_connectors(self):
