@@ -81,6 +81,8 @@ class BaseComponent:
         self.guesses = {}
         self.print_flag = 1
 
+        self.charge = None
+
     def set_inputs(self, **kwargs):
         """Set inputs directly through a dictionary and update connector properties."""
         self.inputs.update(kwargs)
@@ -162,11 +164,17 @@ class BaseComponent:
             'DNI':       lambda val:val,
             'Theta':     lambda val:val,
             'v_wind':    lambda val:val,
+
+            # Charge
+            'charge':     lambda val:val,
+            'level':     lambda val:val,
         }
 
         unknown_keys = []  # To collect any keys that do not match the input methods
 
-        for key, value in self.inputs.items():
+        # Only apply the inputs of this call: self.inputs also holds values read back from the
+        # connectors by sync_inputs, which would overwrite the new state with the previous one
+        for key, value in kwargs.items():
             method = input_methods.get(key)
             if method:
                 try:
@@ -325,6 +333,17 @@ class BaseComponent:
     def get_required_parameters(self):
         # This method should be overridden in derived classes
         return []
+
+    def get_charge_parameters(self):
+        # Parameters needed only for the charge. Override in derived classes
+        return []
+
+    def charge_enabled(self):
+        return all(self.params.get(p) is not None for p in self.get_charge_parameters())
+
+    def compute_charge(self):
+        # Post-processing of the solved state. Override in derived classes
+        raise NotImplementedError(f"{self.__class__.__name__} has no charge model.")
     
     def get_required_guesses(self):
 
