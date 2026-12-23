@@ -5,7 +5,7 @@ celui de Aqel relativement simple [...] et a cote, on fait une version avec une 
 geometrie, qui calcule aussi la volute et quantifie ses pertes").
 
 RadialTurbineGeometryDesign is a subclass of RadialTurbineMeanLineDesign
-(mean_line_radial_turbine_loss_model_design_parallel.py: the Aqel 2023 model, isentropic volute,
+(mean_line_radial_turbine_loss_model_design.py: the Aqel 2023 model, isentropic volute,
 no geometry). It adds:
   - rotor meridional channel (Bezier patch of Casey & Robinson GT2008-50561), after the design;
   - rotor camberline (blade angle and wrap angle on that channel), after the design;
@@ -19,7 +19,7 @@ Planned next: profiled stator vanes (T29: theta_n = 0 in the mean-line model).
 
 # Mean-line model of Aqel 2023 (parent class)
 from labothappy.sizing.turbomachinery.turbine.radial import (
-    mean_line_radial_turbine_loss_model_design_parallel as aqel_model)
+    radial_ML_design as aqel_model)
 RadialTurbineMeanLineDesign = aqel_model.RadialTurbineMeanLineDesign
 # Bezier meridional channel of the rotor (Casey & Robinson GT2008-50561 patch)
 from labothappy.correlations.turbomachinery import bezier_blade_construction_Aungier as bezier_CR
@@ -134,20 +134,28 @@ class RadialTurbineGeometryDesign(RadialTurbineMeanLineDesign):
 
     # ---------------- Design: geometry of the final design --------------------------------------
 
-    def design(self, n_particles=10, max_iter=50, verbose=True):
-        """Mean-line PSO design (serial), then rotor channel and camberline of the final
-        design."""
-        best_pos = super().design(n_particles=n_particles, max_iter=max_iter, verbose=verbose)
+    def design_point(self, psi, phi, xhi, r5_r4_ratio, r5h_r5t_ratio):
+        """One design without optimisation (see the mean-line model), then rotor channel and camberline."""
+        eta = super().design_point(psi, phi, xhi, r5_r4_ratio, r5h_r5t_ratio)
         self.volute_check()
         self.rotor_meridional_channel()
         self.rotor_camberline()
-        return best_pos
+        return eta
 
-    def design_parallel(self, n_jobs=-1, backend="loky", chunksize="auto", n_particles=20,
+    # def design(self, n_particles=10, max_iter=50, verbose=True):
+    #     """Mean-line PSO design (serial), then rotor channel and camberline of the final
+    #     design."""
+    #     best_pos = super().design(n_particles=n_particles, max_iter=max_iter, verbose=verbose)
+    #     self.volute_check()
+    #     self.rotor_meridional_channel()
+    #     self.rotor_camberline()
+    #     return best_pos
+
+    def design(self, n_jobs=-1, backend="loky", chunksize="auto", n_particles=20,
                         max_iter=50, verbose=True):
         """Mean-line PSO design (parallel), then rotor channel and camberline of the final
         design."""
-        best_pos = super().design_parallel(n_jobs=n_jobs, backend=backend, chunksize=chunksize,
+        best_pos = super().design(n_jobs=n_jobs, backend=backend, chunksize=chunksize,
                                            n_particles=n_particles, max_iter=max_iter,
                                            verbose=verbose)
         self.volute_check()
@@ -168,6 +176,9 @@ class RadialTurbineGeometryDesign(RadialTurbineMeanLineDesign):
         chord): argument, else params['channel_sf'], default 0.3. sf is a free choice (no source); on the CO2
         example, sf = 0.3 gives a mean-line length = L_H of the passage loss (Deng et al. 2018 eq. 6, ratio
         0.99), sf = 0.5 1.08; sf = 0.7 gave invalid channels (hub at z < 0, shroud below r5t).
+        Shroud inlet arm (2026-12-23): limited to the radial drop available, sf <= (r4 - r5t)/L, L = distance
+        between the shroud corners. Above it the arm ends below r5t and the shroud dips under r5t, then rises
+        (r5t/r4 close to 1). Value used in self.channel['sf_shroud_in'] (= sf when the limit is not active).
         Checks (self.channel_ok, reasons in self.channel_issues, warning if not ok):
           - hub and shroud: z non-decreasing (no point behind the inlet) and r non-increasing along the curve;
           - hub and shroud do not cross (shroud - hub on the same side of the mean line all along).
@@ -175,17 +186,20 @@ class RadialTurbineGeometryDesign(RadialTurbineMeanLineDesign):
         on the straight quasi-orthogonals.
         Results in self.channel (dict): 'hub', 'shroud', 'mean' (n, 2) arrays (z, r) [m]; 'ctrl_hub',
         'ctrl_shroud'; 'L_hub', 'L_shroud', 'L_mean' [m]; 'R_min_hub', 'R_min_shroud' [m]; 'area' (n,) [m2];
-        'sf'; 'ok'; 'issues'.
+        'sf'; 'sf_shroud_in'; 'ok'; 'issues'.
         """
         if sf is None:
             sf = self.params.get('channel_sf', 0.3)
         r4, b4, r5h, r5t, Lz = (self.params[k] for k in ('r4', 'b4', 'r5h', 'r5t', 'Lz'))
 
+        # 2026-12-23: shroud inlet arm not longer than the radial drop r4 - r5t (exact monotony limit)
+        sf_shroud_in = min(sf, max(r4 - r5t, 0.0)/np.hypot(Lz - b4, r4 - r5t))
+
         patch = bezier_CR.make_patch("rotor",
             LE_hub=bezier_CR.make_corner(0.0, r4), LE_shroud=bezier_CR.make_corner(b4, r4),
             TE_hub=bezier_CR.make_corner(Lz, r5h), TE_shroud=bezier_CR.make_corner(Lz, r5t),
             tan_LE_hub=-np.pi/2, tan_LE_shroud=-np.pi/2, tan_TE_hub=0.0, tan_TE_shroud=0.0,
-            sf_hub=(sf, 0.5, sf), sf_shroud=(sf, sf))
+            sf_hub=(sf, 0.5, sf), sf_shroud=(sf_shroud_in, sf))
         hub, shroud = bezier_CR.discretise_patch(patch, n_points)
         mean = 0.5*(hub + shroud)
 
@@ -219,7 +233,7 @@ class RadialTurbineGeometryDesign(RadialTurbineMeanLineDesign):
                         'ctrl_hub': patch['ctrl_hub'], 'ctrl_shroud': patch['ctrl_shroud'],
                         'L_hub': length(hub), 'L_shroud': length(shroud), 'L_mean': length(mean),
                         'R_min_hub': min_radius(hub), 'R_min_shroud': min_radius(shroud),
-                        'area': area, 'sf': sf, 'ok': not issues, 'issues': issues}
+                        'area': area, 'sf': sf, 'sf_shroud_in': sf_shroud_in, 'ok': not issues, 'issues': issues}
         self.channel_ok = not issues
         self.channel_issues = issues
         if issues:
@@ -351,7 +365,119 @@ class RadialTurbineGeometryDesign(RadialTurbineMeanLineDesign):
             ax.legend(fontsize=8)
         return axs
 
+    # ---------------- Axial view (2026-12-23) ---------------------------------------------------------------
+
+    def axial_view_geometry(self):
+        """
+        2026-12-23 (Basile: view of the turbine along its axis): outlines of the final design in the plane
+        normal to the axis, seen from the rotor OUTLET (z towards the reader), rotation counterclockwise.
+        No new sizing: only the dimensions of the design.
+          - stator: straight chord at gamma_S, thickness t2 / tmaxS at 0.4 c / t3 (as stator_vane_geometry);
+          - rotor: channel and wrap angle of rotor_meridional_channel and rotor_camberline; tip thickness from
+            t4 to t5t, linear along the shroud (simplification);
+          - volute: circular sections of inner radius r2, volute_section_radius. Its straight inlet duct (length
+            and inner wall) is only illustrative; the scroll is drawn up to the duct. None if volute_Ks = 0.
+        Angular positions between volute, stator and rotor: arbitrary.
+        Returns a dict of (n, 2) arrays (x, y) [m]: 'vanes' and 'blades', 'tips' (lists, one per blade),
+        'scroll', 'duct_out', 'duct_in' (or None).
+        """
+        if not hasattr(self, 'camber'):
+            self.rotor_camberline()
+        p, ch, cb = self.params, self.channel, self.camber
+
+        def polar(r, theta):
+            return np.column_stack((r*np.cos(theta), r*np.sin(theta)))
+
+        def copies(xy, n):
+            out = []
+            for a in 2*np.pi*np.arange(n)/n:
+                c, s = np.cos(a), np.sin(a)
+                out.append(xy @ np.array([[c, s], [-s, c]]))
+            return out
+
+        # Stator vane: trailing edge at (r3, 0), leading edge upstream (theta < 0: swirl > 0)
+        c, g = p['chord_S'], p['gamma_S']
+        along, normal = np.array([np.cos(g), -np.sin(g)]), np.array([np.sin(g), np.cos(g)])
+        d = np.array([0.0, 0.6, 1.0])*c                                   # from the trailing edge
+        half = 0.5*np.array([p['t3'], p['tmaxS'], p['t2']])
+        axis = np.array([p['r3'], 0.0]) + d[:, None]*along
+        vane = np.vstack((axis + half[:, None]*normal, (axis - half[:, None]*normal)[::-1]))
+
+        # Rotor blade: surface between shroud and hub, and its tip (shroud edge with the thickness)
+        r_s, r_h = ch['shroud'][:, 1], ch['hub'][:, 1]
+        blade = np.vstack((polar(r_s, cb['theta_shroud']), polar(r_h, cb['theta_hub'])[::-1]))
+        t = p['t4'] + (p['t5t'] - p['t4'])*cb['s']
+        dth = 0.5*t/np.cos(cb['beta_shroud'])/r_s                         # tangential half thickness
+        tip = np.vstack((polar(r_s, cb['theta_shroud'] + dth), polar(r_s, cb['theta_shroud'] - dth)[::-1]))
+
+        out = {'vanes': copies(vane, int(round(self.n_blades_S))),
+               'blades': copies(blade, int(round(self.n_blades_R))),
+               'tips': copies(tip, int(round(self.n_blades_R))),
+               'scroll': None, 'duct_out': None, 'duct_in': None}
+
+        if getattr(self, 'volute', None):
+            # The section decreases in the flow direction: azimuth a from the inlet = 2 pi - theta
+            r2, R_i = p['r2'], self.volute['R_inlet']
+            a = np.linspace(0.0, 2*np.pi, 2001)
+            scroll = polar(r2 + 2*self.volute_section_radius(2*np.pi - a), a)
+            in_duct = (a > 1.5*np.pi) & (scroll[:, 0] >= r2)              # last part, reached by the duct
+            end = np.argmax(in_duct) if in_duct.any() else len(a) - 1
+            y_tongue = scroll[end, 1]
+            y_in = min(y_tongue, 0.0) - 2*R_i
+            out['scroll'] = scroll[:end + 1]
+            out['duct_out'] = np.array([[r2 + 2*R_i, y_in], [r2 + 2*R_i, 0.0]])
+            out['duct_in'] = np.array([[r2, y_in], [r2, y_tongue]])
+        return out
+
+    def plot_axial_view(self, ax=None):
+        """2026-12-23: view of the turbine along its axis, from the rotor outlet [mm] (axial_view_geometry)."""
+        g = self.axial_view_geometry()
+        p = self.params
+        if ax is None:
+            fig, ax = plt.subplots(figsize=(8, 8))
+        mm = 1e3
+        a = np.linspace(0, 2*np.pi, 361)
+
+        ax.fill(p['r4']*mm*np.cos(a), p['r4']*mm*np.sin(a), facecolor="0.95", edgecolor="none")   # hub surface
+        for key, face, edge, lw in (('blades', "#cfe0f5", "none", 0), ('tips', "#1f5fa8", "#1f5fa8", 0.5),
+                                    ('vanes', "0.45", "0.2", 0.5)):
+            for xy in g[key]:
+                ax.fill(xy[:, 0]*mm, xy[:, 1]*mm, facecolor=face, edgecolor=edge, lw=lw)
+        for xy in g['blades']:                                            # trailing edges, r5t to r5h
+            te = xy[len(xy)//2 - 1:len(xy)//2 + 1]
+            ax.plot(te[:, 0]*mm, te[:, 1]*mm, color="#1f5fa8", lw=1.5)
+
+        for r in (p['r4'], p['r5t']):
+            ax.plot(r*mm*np.cos(a), r*mm*np.sin(a), color="#1f5fa8", lw=0.7, ls=":")
+        ax.fill(p['r5h']*mm*np.cos(a), p['r5h']*mm*np.sin(a), facecolor="0.88", edgecolor="0.3", lw=0.8)
+
+        if g['scroll'] is not None:
+            for key in ('scroll', 'duct_out', 'duct_in'):
+                ax.plot(g[key][:, 0]*mm, g[key][:, 1]*mm, "k-", lw=1.8)
+            x, y = g['duct_out'][0, 0] - self.volute['R_inlet'], g['duct_out'][0, 1]
+            ax.annotate("", xy=(x*mm, (y + 1.3*self.volute['R_inlet'])*mm), xytext=(x*mm, y*mm),
+                        arrowprops=dict(arrowstyle="-|>", color="k", lw=1.5))
+
+        # Direction of rotation, on the hub
+        r = 0.6*p['r5h']*mm
+        b = np.radians(np.linspace(-60, 200, 60))
+        ax.plot(r*np.cos(b), r*np.sin(b), color="0.3", lw=1.3)
+        ax.annotate("", xy=(r*np.cos(b[-1] + 0.2), r*np.sin(b[-1] + 0.2)), xytext=(r*np.cos(b[-1]), r*np.sin(b[-1])),
+                    arrowprops=dict(arrowstyle="-|>", color="0.3", lw=1.3))
+
+        ax.plot([], [], "s", color="0.45", label=f"stator, {len(g['vanes'])} vanes (r2 = {p['r2']*mm:.0f}, r3 = {p['r3']*mm:.0f} mm)")
+        ax.plot([], [], "s", color="#1f5fa8", label=f"rotor, {len(g['blades'])} blades (r4 = {p['r4']*mm:.0f}, r5t = {p['r5t']*mm:.0f} mm)")
+        if g['scroll'] is not None:
+            ax.plot([], [], "k-", lw=1.8, label=f"volute (inlet diameter {2*self.volute['R_inlet']*mm:.0f} mm)")
+        ax.set_xlabel("x [mm]")
+        ax.set_ylabel("y [mm]")
+        ax.set_title("Axial view, from the rotor outlet")
+        ax.set_aspect("equal")
+        ax.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.08), ncol=3, frameon=False)
+        return ax
+
 if __name__ == "__main__":
+    
     # Same CO2 example as the mean-line model
     Turb = RadialTurbineGeometryDesign('CO2')
 
@@ -364,11 +490,14 @@ if __name__ == "__main__":
         )
 
     Turb.set_parameters(
-        r5_r4_bounds = [0.3,0.7], # [-] : r5/r4 ratio
-        psi_bounds = [0.5, 1.5],
-        phi_bounds = [0.3, 0.6],
-        xhi_bounds = [0.3, 0.6],
-        r5h_r5t_bounds = [0.3, 0.4], # [-] : hub_tip ratio at the exit
+        # 2026-12-23: design ranges of Aqel 2023 (PhD thesis, Brunel), Table 6.5. Were psi 0.5-1.5, phi 0.3-0.6,
+        # xhi 0.3-0.6, r5h/r5t 0.3-0.4, no limit on r5t/r4
+        psi_bounds = [0.85, 1.0], # [-] : Dh0/u4^2
+        phi_bounds = [0.2, 0.3], # [-] : vm5/u4
+        xhi_bounds = [1.0, 1.5], # [-] : vm5/vm4
+        r5_r4_bounds = [0.3, 0.7], # [-] : r5/r4 ratio
+        r5h_r5t_bounds = [0.4, 0.7], # [-] : hub_tip ratio at the exit
+        r5t_r4_max = 0.7, # [-] : largest rotor outlet tip radius / inlet radius (optional)
 
         S_b4_ratio = 1.05, # flow path length / blade height: 1 to 2, 1.05 max for CO2
         t_TE_c_S_max = 0.02, # [-]
@@ -383,8 +512,9 @@ if __name__ == "__main__":
         volute_Ks = 0.1741, # [-] : volute loss coefficient (Bian et al. 2021, original volute)
         )
 
-    Turb.design_parallel(max_iter=3, n_jobs=-1)
+    Turb.design(max_iter=50, n_jobs=-1)
 
     Turb.plot_rotor_meridional_channel()
     Turb.plot_rotor_camberline()
+    Turb.plot_axial_view()
     plt.show()

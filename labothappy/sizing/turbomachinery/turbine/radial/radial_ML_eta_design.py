@@ -276,31 +276,36 @@ class RadialTurbineMeanLineDesign(object):
         
         "------------- 5) Find eta_blade_row and stator sizing ------------------------------------"         
         
-        def find_eta_blade(x):
-            self.eta_blade_row_stator = x[0]
-            self.eta_blade_row_rotor = x[1]
-            
-            self.computeStator()
-    
+        # 2026-12-23: one blade-row efficiency, the same for the stator and the rotor, found from the
+        # outlet pressure p_ex. Was two unknowns for this single equation: the split depended on the
+        # first guess of the solver (0.81 / 1.00 in the example).
+        self.design_issue = None
+
+        def outlet_pressure_error(eta_row):
+            self.eta_blade_row_stator = self.eta_blade_row_rotor = eta_row
             self.computeStator()
             self.computeRotor()
-    
-            pn_comp = self.static_states['P'][5]
+            return self.static_states['P'][5]/self.inputs['p_ex'] - 1
 
-            return (self.inputs["p_ex"] - pn_comp)**2
-        
         try:
-            self.sol = minimize(find_eta_blade, [1,1], bounds=[(self.eta_is-0.1, 1), (self.eta_is-0.1, 1)], tol = 1e-4)
-        except Exception:
-            obj = 1000
-            print(f"-------------------------")
-            print(f"eta_is : {obj}")
-            return obj
-    
+            self.sol = root_scalar(outlet_pressure_error, bracket=(self.eta_is - 0.1, 1.0), method='brentq')
+            outlet_pressure_error(self.sol.root)   # states of the solution
+        except Exception as error:
+            self.design_issue = f"no blade-row efficiency gives the outlet pressure p_ex ({error})"
+            return 1000
+
+        # 2026-12-23: the rotor must expand the flow (positive reaction): p4 > p5
+        if self.static_states['P'][4] <= self.static_states['P'][5]:
+            self.design_issue = (f"negative reaction: rotor inlet pressure {self.static_states['P'][4]/1e5:.1f} bar"
+                                 f" <= outlet pressure {self.static_states['P'][5]/1e5:.1f} bar"
+                                 " (reduce phi/xhi = vm4/u4 or psi)")
+            return 1000
+
         self.exit_loss = self.inputs['mdot']*(self.Vel_Tri_R['v5']**2)/2        
         
         self.params['b4'] = self.inputs['mdot']/(2*np.pi*self.static_states['D'][4]*self.params['r4']*self.Vel_Tri_R['vm4'])
-        self.params['b5'] = self.inputs['mdot']/(2*np.pi*self.static_states['D'][4]*self.params['r5']*self.Vel_Tri_R['vm5'])
+        # 2026-12-23: density at the rotor outlet 5 (was the rotor inlet 4)
+        self.params['b5'] = self.inputs['mdot']/(2*np.pi*self.static_states['D'][5]*self.params['r5']*self.Vel_Tri_R['vm5'])
         self.params['b3'] = self.params['b4']
         
         self.AS.update(CP.PSmass_INPUTS, self.inputs['p_ex'], self.static_states['S'][1])
@@ -317,7 +322,7 @@ class RadialTurbineMeanLineDesign(object):
         p_rel_tol = self.params.get('p_rel_tol', 1e-3)
         p_ex = self.inputs['p_ex']
         self.p_out_rel_error = abs(self.static_states['P'][5] - p_ex)/p_ex
-        if self.sol.success and self.p_out_rel_error < p_rel_tol:
+        if self.sol.converged and self.p_out_rel_error < p_rel_tol:
             obj = -self.eta_is
         else:
             obj = 1000
@@ -334,14 +339,15 @@ class RadialTurbineMeanLineDesign(object):
         for every design, so the PSO objective was flat.
         Design choices: inputs 'psi' (work coefficient Dh0/u4^2), 'phi' (flow coefficient vm5/u4),
         'xhi' (meridional velocity ratio vm5/vm4) [-] and parameter 'r5_r4_ratio' [-].
-        Raises RuntimeError when the blade-row efficiencies cannot match the outlet pressure p_ex
-        (design_system returns 1000). Returns the total-to-static efficiency [-].
+        Raises RuntimeError when no blade-row efficiency (same value for the stator and the rotor)
+        gives the outlet pressure p_ex, or when the reaction is negative (design_system returns 1000).
+        Returns the total-to-static efficiency [-].
         """
         x = [self.inputs['psi'], self.inputs['phi'], self.inputs['xhi'], self.params['r5_r4_ratio']]
         obj = self.design_system(x)
         if obj >= 1000:
-            raise RuntimeError("radial turbine design failed: the blade-row efficiencies do not "
-                               "give the outlet pressure p_ex")
+            raise RuntimeError("radial turbine design failed: "
+                               + (self.design_issue or "outlet pressure p_ex not reached"))
 
         print(f"Parameters (psi, phi, xhi, r5/r4): {x}")
         print(f"Blade-row efficiencies (stator, rotor): {self.eta_blade_row_stator:.4f}, "
@@ -361,8 +367,8 @@ if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when execu
         T0_su = 273.15 + 121, # K
         p_ex = 39.8*1e5, # Pa
         psi = 1.0, # [-] : work coefficient (design choice)
-        phi = 0.5, # [-] : flow coefficient (design choice)
-        xhi = 0.4, # [-] : vm5/vm4 (design choice)
+        phi = 0.3, # [-] : flow coefficient (design choice)
+        xhi = 0.55, # [-] : vm5/vm4 (design choice)
         )
 
     Turb.set_parameters(

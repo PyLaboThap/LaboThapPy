@@ -355,48 +355,32 @@ def pick_speeds(d, n=5):
     idx = np.linspace(0, len(speeds)-1, n).round().astype(int)
     return speeds[idx].tolist()
 
-def plot_power_eta_vs_mdot(df_map, speeds=None, max_lines=5, figsize=(7.5, 5), dpi=200):
-    # Keep only converged, finite values
-    d = df_map.copy()
+def plot_power_eta_vs_mdot(df_map, speeds=None, max_lines=5, figsize=(14, 5), dpi=150):
+    """Shaft power (left) and isentropic efficiency (right) against the mass flow at some speeds [rpm] (default:
+    max_lines speeds spread over the map, same colours as map_plot_speed). Returns fig, (ax_power, ax_eta)."""
+    d = df_map
     if "converged" in d.columns:
         d = d[d["converged"] == True]
-    cols_needed = {"m_dot", "N_rot", "W_dot", "eta_is"}
-    d = d[list(cols_needed & set(d.columns))].replace([np.inf, -np.inf], np.nan).dropna()
+    d = d[["m_dot", "N_rot", "W_dot", "eta_is"]].replace([np.inf, -np.inf], np.nan).dropna()
     if d.empty:
         raise ValueError("No valid rows in df_map to plot (check converged/W_dot/eta_is).")
+    Ns = np.sort(d["N_rot"].unique())
+    if speeds is None:
+        speeds = sorted({Ns[np.abs(Ns - w).argmin()] for w in np.linspace(Ns[0], Ns[-1], max_lines)})
 
-    # Choose which speeds to plot
-    chosen = speeds if speeds is not None else pick_speeds(d, n=max_lines)
-
-    # --- Plot W_dot = f(m_dot)
-    fig1, ax1 = plt.subplots(figsize=figsize, dpi=dpi)
-    for N in chosen:
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=figsize, dpi=dpi, constrained_layout=True)
+    for N, col in zip(speeds, plt.get_cmap("viridis")(np.linspace(0, 0.9, len(speeds)))):
         g = d[d["N_rot"] == N].sort_values("m_dot")
-        if g.empty: 
-            continue
-        ax1.plot(g["m_dot"], g["W_dot"], lw=1.6, label=f"{N:.0f} rpm")
-    ax1.set_xlabel(r"Mass flow, $\dot m$ [kg/s]")
-    ax1.set_ylabel(r"Shaft power, $\dot W$ [W]")
-    ax1.set_title(r"$\dot W$ vs $\dot m$ at selected iso-speeds")
-    ax1.grid(True, ls=":", alpha=0.5)
-    ax1.legend(title="Iso-speed", ncol=min(4, len(chosen)), frameon=False)
-    fig1.tight_layout()
-
-    # --- Plot eta = f(m_dot)
-    fig2, ax2 = plt.subplots(figsize=figsize, dpi=dpi)
-    for N in chosen:
-        g = d[d["N_rot"] == N].sort_values("m_dot")
-        if g.empty:
-            continue
-        ax2.plot(g["m_dot"], g["eta_is"], lw=1.6, label=f"{N:.0f} rpm")
-    ax2.set_xlabel(r"Mass flow, $\dot m$ [kg/s]")
-    ax2.set_ylabel(r"Isentropic efficiency, $\eta$ [-]")
-    ax2.set_title(r"$\eta$ vs $\dot m$ at selected iso-speeds")
-    ax2.grid(True, ls=":", alpha=0.5)
-    ax2.legend(title="Iso-speed", ncol=min(4, len(chosen)), frameon=False)
-    fig2.tight_layout()
-
-    return (fig1, ax1), (fig2, ax2)
+        ax1.plot(g["m_dot"], g["W_dot"]/1e6, color=col, lw=2, label=f"{N:.0f} rpm")
+        ax2.plot(g["m_dot"], g["eta_is"], color=col, lw=2)
+    ax1.set_ylabel("Shaft power [MW]")
+    ax2.set_ylabel("Isentropic efficiency [-]")
+    for ax in (ax1, ax2):
+        ax.set_xlabel("Mass flow [kg/s]")
+        ax.grid(True, alpha=0.3)
+        ax.spines[["top", "right"]].set_visible(False)
+    ax1.legend(frameon=False, fontsize=8)      # same speeds on both plots
+    return fig, (ax1, ax2)
 
 # --- Filter sparse points by proximity in (RP, m_dot) -------------------------
 def filter_sparse_by_proximity(
@@ -462,3 +446,84 @@ def filter_sparse_by_proximity(
         return df_filtered, kept_mask_global
     return df_filtered
 
+
+# --- Efficiency on (pressure ratio, speed) + mass flow lines (2026-12-23) --------------------------------------
+def map_plot_speed(df, design_point=None, n_speeds=5, levels=None, figsize=(14, 5.5), dpi=150):
+    """
+    Turbine map in axes where every point is unique. In the (mass flow, pressure ratio) axes of map_plot the
+    speed lines of a turbine lie on top of each other close to choking: one location has several efficiencies and
+    the contours look noisy.
+      left : contours of the total-to-static efficiency on (pressure ratio, speed)
+      right: mass flow against the pressure ratio at some speeds (flat part = choking)
+
+    df           : map of generate_map_processes at ONE inlet state (columns m_dot, N_rot, P_su, P_ex_calc, eta_is)
+    design_point : dict(P_su=, P_ex=, N_rot=, m_dot=) [Pa, Pa, rpm, kg/s], drawn on both plots (optional)
+    n_speeds     : number of speed lines of the right plot, spread over the map
+    levels       : efficiency levels (default: closer to each other near the maximum)
+    No value is extrapolated: only the computed range of each speed line is drawn.
+    Returns fig, (ax_eta, ax_flow).
+    """
+    from scipy.interpolate import PchipInterpolator
+
+    d = df[df["converged"] == True] if "converged" in df.columns else df
+    d = d.replace([np.inf, -np.inf], np.nan).dropna(subset=["m_dot", "N_rot", "P_su", "P_ex_calc", "eta_is"])
+    for c in ("P_su", "T_su"):
+        if c in d.columns and d[c].nunique() > 1:
+            raise ValueError(f"map_plot_speed: the map has several {c}, select one inlet state first")
+    d = d.assign(RP=d["P_su"]/d["P_ex_calc"])
+
+    # Speed lines: at least 4 points, increasing pressure ratio
+    lines = {}
+    for N, g in d.groupby("N_rot"):
+        g = g.sort_values("RP").drop_duplicates("RP")
+        if len(g) >= 4:
+            lines[float(N)] = g
+    if len(lines) < 2:
+        raise ValueError("map_plot_speed: at least 2 speed lines with 4 converged points are needed")
+
+    Ns = np.array(sorted(lines))
+
+    # Grid that follows the computed range of each line
+    t = np.linspace(0, 1, 200)
+    X, Y, Z = (np.empty((len(Ns), t.size)) for _ in range(3))
+    for i, N in enumerate(Ns):
+        rp, eta = lines[N]["RP"].to_numpy(float), lines[N]["eta_is"].to_numpy(float)
+        X[i] = rp[0] + t*(rp[-1] - rp[0])
+        Y[i] = N
+        Z[i] = PchipInterpolator(rp, eta)(np.clip(X[i], rp[0], rp[-1]))
+
+    best = d.loc[d["eta_is"].idxmax()]
+    if levels is None:
+        top = np.floor(best["eta_is"]*200)/200
+        levels = top - np.array([0.4, 0.3, 0.2, 0.15, 0.1, 0.07, 0.05, 0.04, 0.03, 0.02, 0.01, 0.005, 0.0])
+    levels = np.unique(np.round(np.asarray(levels, float), 6))
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=figsize, dpi=dpi, constrained_layout=True)
+
+    # Left: efficiency
+    colors = plt.get_cmap("viridis")(np.linspace(0, 1, len(levels) + 1))
+    cf = ax1.contourf(X, Y, Z, levels=levels, colors=colors, extend="both")
+    cs = ax1.contour(X, Y, Z, levels=levels, colors="k", linewidths=0.5, alpha=0.6)
+    ax1.clabel(cs, fmt="%.3g", fontsize=7)
+    fig.colorbar(cf, ax=ax1, label="Isentropic efficiency [-]", ticks=levels, format="%.3g")
+    ax1.plot(best["RP"], best["N_rot"], "*", ms=14, mfc="w", mec="k", ls="none", label="Best efficiency")
+    ax1.set_ylabel("Speed [rpm]")
+
+    # Right: mass flow lines
+    chosen = sorted({Ns[np.abs(Ns - w).argmin()] for w in np.linspace(Ns[0], Ns[-1], n_speeds)})
+    shades = plt.get_cmap("viridis")(np.linspace(0, 0.9, len(chosen)))
+    for N, col in zip(chosen, shades):
+        ax2.plot(lines[N]["RP"], lines[N]["m_dot"], color=col, lw=2, label=f"{N:.0f} rpm")
+    ax2.set_ylabel("Mass flow [kg/s]")
+    ax2.grid(True, alpha=0.3)
+
+    if design_point is not None:
+        rp = design_point["P_su"]/design_point["P_ex"]
+        ax1.plot(rp, design_point["N_rot"], "o", ms=8, mfc="w", mec="k", ls="none", label="Design point")
+        ax2.plot(rp, design_point["m_dot"], "o", ms=8, mfc="w", mec="k", ls="none")   # named in the left legend
+    for ax in (ax1, ax2):
+        ax.set_xlabel("Pressure ratio [-]")
+        ax.spines[["top", "right"]].set_visible(False)
+    ax1.legend(loc="lower right", fontsize=8)
+    ax2.legend(loc="lower right", frameon=False, fontsize=8)
+    return fig, (ax1, ax2)

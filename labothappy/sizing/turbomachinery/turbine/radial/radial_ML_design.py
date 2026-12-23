@@ -8,11 +8,10 @@ Created on Thu Aug 21 13:31:47 2025
 from labothappy.connector.mass_connector import MassConnector
 from labothappy.correlations.turbomachinery.loss_models.radial_turbine_losses import nozzle_losses, rotor_losses
 # T42 (2026-12-14): Anderson acceleration of the stator / rotor fixed point (axial Aungier model)
-from labothappy.sizing.turbomachinery.turbine.axial import axial_ML_design as aungier_axial   # 2026-12-17 v (file moved)
-AndersonMixer = aungier_axial.AxialTurbineMeanLineDesign.AndersonMixer
+from labothappy.toolbox.helper_function.anderson_mixer import AndersonMixer
 
 from CoolProp.CoolProp import PropsSI
-from scipy.optimize import fsolve, minimize, root, least_squares
+from scipy.optimize import fsolve, minimize, root, least_squares, brentq
 
 import CoolProp.CoolProp as CP
 import matplotlib.pyplot as plt
@@ -215,10 +214,10 @@ class RadialTurbineMeanLineDesign(object):
 
 
         return {
-            "type": "Axial Turbine",
+            "type": "Radial Turbine",
             "mdot_rated": self.inputs['mdot'],
-            "Wdot_rated": self.inputs['W_dot'],
-            "N_rot_rated": self.Omega,
+            "Wdot_rated": self.W_dot,   # 2026-12-23: solved power [W] (was the first guess)
+            "N_rot_rated": self.Omega*60/(2*np.pi),   # 2026-12-23: [rpm] (was rad/s)
             "total_to_static_efficiency": self.eta_is,
             "total_to_total_efficiency": self.eta_is_tt,   # 2026-12-22
             "DP_rated": round(self.inputs['p0_su']/self.inputs['p_ex'],2),
@@ -231,6 +230,9 @@ class RadialTurbineMeanLineDesign(object):
             'cl_a': self.params['cl_a'],
             'cl_r': self.params['cl_r'],
             
+            'gamma_S': self.params['gamma_S'],   # [rad], from radial
+            'o_S': self.params['o_S'],
+            'r_th': self.params['r_th'],
             'r2': self.params['r2'],
             'r3': self.params['r3'],
             'r4': self.params['r4'],
@@ -271,7 +273,7 @@ class RadialTurbineMeanLineDesign(object):
     # ---------------- Blade row ----------------------------------------------------------------------
      
     # T43 (2026-12-14): designRotor and designStator copied from
-    # mean_line_radial_turbine_loss_model_design.py (adiabatic stator h03 = h02). Solver
+    # the former serial file (adiabatic stator h03 = h02). Solver
     # tolerance self.solver_tol (params 'solver_tol', default 1e-10 as in that file: with
     # 1e-6 the L-BFGS-B solves stop early and the work jumps between Dh0 passes).
     # The previous stator of this file had no energy
@@ -410,7 +412,9 @@ class RadialTurbineMeanLineDesign(object):
             # 2026-12-22: residual vector for least_squares (was the sum of squares for L-BFGS-B)
             return np.array([f1, f2, f3])
 
-        x0 = [self.static_states['H'][3]*1e-5, self.params['r5t_guess'], self.params['r4_guess']]
+        x0 = getattr(self, '_x_rotor', None)
+        if x0 is None:
+            x0 = [self.static_states['H'][3]*1e-5, self.params['r5t_guess'], self.params['r4_guess']]
 
         # T31 (2026-12-16): lower bound of h5 = isentropic outlet h(p_ex, s4) (h5 = h5_is + losses),
         # raised to the saturated vapour when p_ex is below the critical pressure (the rotor losses
@@ -442,6 +446,7 @@ class RadialTurbineMeanLineDesign(object):
                                        gtol=self.solver_tol)
         # states of the solution (the last call can be a finite-difference point)
         system_rotor(self.sol_rotor.x)
+        self._x_rotor = self.sol_rotor.x
         # convergence measure as before: sum of the squared relative residuals [-]
         self.rotor_residual = np.sum(self.sol_rotor.fun**2)
         
@@ -453,6 +458,40 @@ class RadialTurbineMeanLineDesign(object):
                 
         return
         
+    def stator_vane_geometry(self, gamma):
+        """
+        Two adjacent stator vanes with a straight chord (theta_n = 0, Aqel 2023 Table 5.1) at the
+        setting angle gamma [rad], measured from the RADIAL direction at the trailing edge
+        (2026-12-23). Construction of Aqel 2023 sec. 5.5.4, after Aungier 2006.
+        Uses params r3, chord_S, t2, t3, tmaxS [m] and n_blades_S.
+        Returns: o  = throat opening [m]: distance from the trailing edge of one vane to the chord
+                      of the next one, minus the half thicknesses of both vanes
+                 r_th = radius of the middle of the throat [m]
+                 r2   = leading edge radius [m]
+                 beta2 = vane angle at the leading edge, from the local radial direction [rad]
+        Vane thickness: t2 at the leading edge, tmax at d/c = 0.4, t3 at the trailing edge (Aqel
+        Table 5.1), linear in between (simplification: Aungier's thickness law not available).
+        """
+        r3, c = self.params['r3'], self.params['chord_S']
+        t2, t3, tmax = self.params['t2'], self.params['t3'], self.params['tmaxS']
+        pitch_angle = 2*np.pi/self.n_blades_S
+
+        # Trailing edge of the vane at (r3, 0); chord direction towards its leading edge
+        ux, uy = np.cos(gamma), np.sin(gamma)
+        # Trailing edge of the neighbour facing the chord
+        xn, yn = r3*np.cos(pitch_angle), r3*np.sin(pitch_angle)
+        # Closest chord point: distance l from the trailing edge (0 <= l <= c)
+        l = min(max((xn - r3)*ux + yn*uy, 0.0), c)
+        xf, yf = r3 + l*ux, l*uy
+        x_c = 1 - l/c       # position from the leading edge [-]
+        t_foot = np.interp(x_c, [0.0, 0.4, 1.0], [t2, tmax, t3])
+        o = np.hypot(xn - xf, yn - yf) - t_foot/2 - t3/2
+        r_th = np.hypot(0.5*(xn + xf), 0.5*(yn + yf))
+
+        r2 = np.sqrt(r3**2 + c**2 + 2*r3*c*np.cos(gamma))
+        beta2 = np.arcsin(r3*np.sin(gamma)/r2)   # sine rule (centre, trailing edge, leading edge)
+        return o, r_th, r2, beta2
+
     def designStator(self):
 
         "1) -------- (2) Volute Outlet ------------------------"
@@ -482,8 +521,8 @@ class RadialTurbineMeanLineDesign(object):
             # Params : From Aungier's rule
                      
             S3_c_ratio = 0.6
-            theta_n = 0*np.pi/180 # deflection
-            # d_c_ratio = 0.4 
+            # deflection theta_n = 0: straight vanes (stator_vane_geometry)
+            # d_c_ratio = 0.4 (in stator_vane_geometry)
             t2_c_ratio = 0.012
             t3_c_ratio = 0.025
             tmax_c_ratio = 0.06
@@ -494,7 +533,7 @@ class RadialTurbineMeanLineDesign(object):
             # d = d_c_ratio*c
             self.params['t2'] = t2_c_ratio*c
             self.params['t3'] = t3_c_ratio*c
-            self.params['tmaxS'] = tmax = tmax_c_ratio*c
+            self.params['tmaxS'] = tmax_c_ratio*c
             
             self.update_static_AS(CP.HmassSmass_INPUTS, h3, s3, 3)
 
@@ -526,13 +565,34 @@ class RadialTurbineMeanLineDesign(object):
         
             "3) -------- (2-3) Stator Throat ------------------------"
 
-            r_th = self.params['r3'] + c/2*np.sin(self.Vel_Tri_S['alpha3']-theta_n/2)          
+            # 2026-12-23: setting angle gamma_S [rad, from radial] such that the opening between two
+            # adjacent vanes is the required one, o_th = S3 cos(alpha_th) (Aqel 2023 eq. 5.60-5.65);
+            # r_th comes from the same construction. Was r_th = r3 + c/2 sin(alpha3), but alpha3 is
+            # measured from the radial direction.
+            def alpha_throat(r_th):
+                return np.arctan((self.params['r3']/r_th)*(rho_th/self.static_states['D'][2])*np.tan(alpha3))
 
-            # r_th, rho_th
-            alpha_th = np.arctan((self.params['r3']/r_th)*(rho_th/self.static_states['D'][2])*np.tan(self.Vel_Tri_S['alpha3']))
-            # T56 (2): throat opening and area normal to the flow (Aqel 2023 eq. 5.61-5.62); was the
-            # full annulus (2 pi r_th - n_s t_max) b3, i.e. the radial velocity only
+            def opening_error(gamma):
+                o, r_th, _, _ = self.stator_vane_geometry(gamma)
+                return (o - S3*np.cos(alpha_throat(r_th)))/S3
+
+            gamma_max = np.radians(89.0)
+            
+            if opening_error(0.0)*opening_error(gamma_max) > 0:
+                raise ValueError("stator: no setting angle gives the required throat opening")
+                
+            gamma_S = brentq(opening_error, 0.0, gamma_max, xtol=1e-13, rtol=1e-13)
+            _, r_th, r2, beta2 = self.stator_vane_geometry(gamma_S)
+            alpha_th = alpha_throat(r_th)
             o_th = S3*np.cos(alpha_th)
+
+            self.params['gamma_S'] = gamma_S
+            self.params['r_th'] = r_th
+            self.params['o_S'] = o_th
+            self.params['r2'] = r2
+            self.params['beta2_S'] = beta2
+
+            # T56 (2): throat area normal to the flow (Aqel 2023 eq. 5.61-5.62)
             A_th = n_s*o_th*self.params['b3']
             v_th = self.inputs['mdot']/(rho_th*A_th)
             
@@ -554,7 +614,9 @@ class RadialTurbineMeanLineDesign(object):
 
         # Initial guess
         # x0 = [self.static_states['H'][3] * 1e-5, self.static_states['P'][3] * 1e-5 * 1.5,  self.static_states['D'][3] * 1e-2, self.n_blades_R + 3]
-        x0 = [self.static_states['H'][3] * 1e-5, self.total_states['S'][1] * 1e-3,  self.static_states['D'][3] * 1e-2]
+        x0 = getattr(self, '_x_stator', None)
+        if x0 is None:
+            x0 = [self.static_states['H'][3] * 1e-5, self.total_states['S'][1] * 1e-3,  self.static_states['D'][3] * 1e-2]
         
         # Bounds (in minimize, you need a sequence of (low, high) tuples)
         
@@ -586,6 +648,7 @@ class RadialTurbineMeanLineDesign(object):
                                          gtol=1e-14)
         # states of the solution (the last call can be a finite-difference point)
         system_MB_stator(self.sol_stator1.x)
+        self._x_stator = self.sol_stator1.x
         
         # # Check result
         # if sol.success:
@@ -598,21 +661,12 @@ class RadialTurbineMeanLineDesign(object):
         
         "4) -------- (2) Stator Inlet ------------------------"
         
-        # blade angles based on Aungier's function for the blade shape
-        a = 0.5*self.params['chord_S'] # Assumption as throat assumed at the middle of the blade
-        b = self.params['tmaxS']
-        c = self.params['chord_S']
-        
-        xhi2 = (180/np.pi) * np.arctan(4*b/(4*a - c))
-        xhi3 = (180/np.pi) * np.arctan(4*b/(3*c - 4*a))
-
-        # Minimize incidence
-        fact = 3.6*np.sqrt(10*self.params['t2']/self.params['chord_S']) + abs(xhi3 - xhi2)/3.4
-        i_opt = fact*np.sqrt(self.params['chord_S']/self.params['pitch_S']) - abs(xhi3 - xhi2)/2
-        alpha_opt = (xhi2 - i_opt * np.sign(xhi3 - xhi2))*np.pi/180
-        
-        self.Vel_Tri_S['alpha2'] = alpha_opt
-        self.params['r2'] = self.params['r3'] + self.params['chord_S']*np.sin((self.Vel_Tri_S['alpha3']+self.Vel_Tri_S['alpha2'])/2) 
+        # 2026-12-23: r2 and the vane angle beta2 come from the vane construction (setting angle
+        # included), and the flow is aligned with the vane: alpha2 = beta2. Aqel eq. 5.67-5.68 gives
+        # alpha2 = beta2 - i* sign(beta3 - beta2), beta = camberline angles: with theta_n = 0 the sign
+        # is that of 0, so no incidence correction (|i*| = 1.6 deg). Was: angles computed with tmax
+        # as camber and relative to the chord, sign given by the round-off (11.9, 13.5 or 15.1 deg).
+        self.Vel_Tri_S['alpha2'] = self.params['beta2_S']
         self.params['b2'] = self.params['b3']
 
         def stator_inlet_calc(x):
@@ -646,6 +700,15 @@ class RadialTurbineMeanLineDesign(object):
 
         return
      
+    def design_point(self, psi, phi, xhi, r5_r4_ratio, r5h_r5t_ratio):
+        """One design, without optimisation (2026-12-23, replaces the serial file
+        mean_line_radial_turbine_loss_model_design.py). psi = Dh0/u4^2, phi = vm5/u4, xhi = vm5/vm4, radius
+        ratios r5/r4 and r5h/r5t [-]. inputs['W_dot'] is only the first guess of the power.
+        Raises RuntimeError with the reason when the design is rejected. Returns eta_is (total-to-static)."""
+        if self.design_system([psi, phi, xhi, r5_r4_ratio, r5h_r5t_ratio]) >= 1000:
+            raise RuntimeError(f"radial turbine design rejected: {self.reject_reason}")
+        return self.eta_is
+
     def design_system(self, x):
         """Objective of the optimizer for the design variables x (imposed pressures).
 
@@ -655,9 +718,26 @@ class RadialTurbineMeanLineDesign(object):
         inputs['W_dot'] / inputs['mdot'] (kept fixed during the PSO since 2026-12-15). A design
         whose balance does not converge is rejected (obj = 1000).
         Optional parameters: 'Dh0_rel_tol' (default 5e-4), 'Dh0_max_iter' (default 20),
-        'solver_tol' (tolerance of the rotor / stator solvers, default 1e-10).
+        'solver_tol' (tolerance of the rotor / stator solvers, default 1e-10), 'r5t_r4_max' (largest r5t/r4,
+        default: no limit). Reason of a rejection: self.reject_reason.
         Results: self.W_dot [W], self.eta_is (total-to-static), self.Dh0_converged.
         """
+        # 2026-12-23: solutions of the previous pass, first guesses of the next one (faster, same solution). Reset
+        # here: the result does not depend on the previous design.
+        self._x_rotor = self._x_stator = self._x_FP = None
+        self.reject_reason = None
+        self.Dh0_converged = False
+
+        # 2026-12-23: optional limit on r5t/r4 (sharp turn of the shroud, not seen by the losses), known before the
+        # solve: r5^2 = (r5t^2 + r5h^2)/2
+        r5t_r4_max = self.params.get('r5t_r4_max')
+        if r5t_r4_max is not None:
+            r5t_r4 = x[3]*np.sqrt(2/(1 + x[4]**2))
+            if r5t_r4 > r5t_r4_max:
+                self.W_dot = 0
+                self.reject_reason = f"r5t/r4 = {r5t_r4:.3f} > r5t_r4_max = {r5t_r4_max}"
+                return 1000
+
         # First guess of the specific work [J/kg]: current power guess / mass flow
         self.Dh0 = self.inputs['W_dot']/self.inputs['mdot']
         rel_tol = self.params.get('Dh0_rel_tol', 5e-4)
@@ -683,6 +763,12 @@ class RadialTurbineMeanLineDesign(object):
                     # 2026-12-16h: or a Mach number above M_max
                     # T25 (2026-12-16): rotor / stator-inlet solve of the final pass not converged
                     self.W_dot = 0
+                    if not self.solver_residuals_ok:
+                        self.reject_reason = (f"solve not converged or choked throat (M_th = {self.M_th:.3f}, residuals "
+                                              f"rotor {self.rotor_residual:.1e}, stator {self.stator_residual:.1e})")
+                    else:
+                        self.reject_reason = (f"Mach number above M_max: {self.M_max_where} = {self.M_max_design:.3f} > "
+                                              f"{self.params.get('M_max', 0.9)}")
                     return 1000
                 return obj
 
@@ -690,6 +776,7 @@ class RadialTurbineMeanLineDesign(object):
             self.Dh0 = Dh0_actual
 
         # Energy balance not converged: design rejected
+        self.reject_reason = f"rotor energy balance not converged in {max_iter} iterations"
         self.W_dot = 0
         return 1000
 
@@ -757,7 +844,9 @@ class RadialTurbineMeanLineDesign(object):
             mixer = AndersonMixer(m=2, beta=0.5, damping=self.params['damping'])
 
             # Initial guess: inlet total state (as before)
-            x_in = np.array([self.total_states['H'][0], self.total_states['P'][0]])*1e-5
+            x_in = getattr(self, '_x_FP', None)
+            if x_in is None:
+                x_in = np.array([self.total_states['H'][0], self.total_states['P'][0]])*1e-5
             converged = False
 
             for it in range(max_iter):
@@ -779,16 +868,20 @@ class RadialTurbineMeanLineDesign(object):
             self.FP_iterations = it + 1
             self.FP_residual = res
             if not converged:
+                self.reject_reason = f"stator / rotor coupling not converged in {max_iter} iterations"
                 return 1000   # coupling not converged: design rejected
+            self._x_FP = x_in
             
             self.designRotor()
         
         except TimeoutError:
+            self.reject_reason = f"more than {max_seconds} s for one pass"
             obj = 1000
             # print(f"Fail time: {obj}")
             return obj
     
-        except Exception:
+        except Exception as error:
+            self.reject_reason = f"{type(error).__name__}: {error}"
             obj = 1000
             # print(f"Fail err: {obj}")
             return obj
@@ -805,6 +898,7 @@ class RadialTurbineMeanLineDesign(object):
         self.hout_s = self.AS.hmass()
         
         self.Omega = self.Vel_Tri_R['u4']/self.params['r4']
+        self.params['Omega'] = self.Vel_Tri_R['u4']/self.params['r4'] * 60 / (2*np.pi)
         self.W_dot = self.inputs['mdot']*(hin-hout_total)   # T3: W = mdot (h01 - h05)
                 
         # T3: total-to-static efficiency eta_ts = (h01 - h05)/(h01 - h5s)
@@ -838,13 +932,13 @@ class RadialTurbineMeanLineDesign(object):
         if self.sol_rotor.success and self.sol_stator1.success and self.sol_stator2.success:
             if self.static_states['S'][4] <= self.static_states['S'][0] or self.static_states['S'][4] <= self.static_states['S'][2] or self.static_states['S'][2] <= self.static_states['S'][0]:
                 obj = 1000
-                # print(f"Fail entrop: {obj}")
+                self.reject_reason = "entropy decreases along the turbine"
                 return obj  
             else:
                 obj = -self.eta_is
         else:
             obj = 1000
-            # print(f"Fail sol: {obj}")
+            self.reject_reason = "rotor or stator solver failed"
             return obj        
         
         # print(f"obj : {obj}")
@@ -961,7 +1055,7 @@ class RadialTurbineMeanLineDesign(object):
             return
         # 2026-12-17l (Basile: "fais pareil pour la turbine C et la radiale", as turbine A in 2026-12-17k):
         # one status line, overwritten at each iteration (was one printed line per iteration).
-        # design_parallel shows it in the progress bar of the next iteration and prints the last one.
+        # design shows it in the progress bar of the next iteration and prints the last one.
         self.pso_status_text = (f"Iteration {self.pso_iteration:3d} | best objective {self.pso_best_obj:.5f} | "
                                 f"best of this iteration {best_now:.5f} | successful designs {n_valid}/{len(costs)}")
         self.pso_status_short = {"best": f"{self.pso_best_obj:.5f}", "successful": f"{n_valid}/{len(costs)}"}
@@ -971,85 +1065,12 @@ class RadialTurbineMeanLineDesign(object):
         print("\r" + self.pso_status_text.ljust(width), end="", flush=True)
         self.pso_status_len = len(self.pso_status_text)
 
-    def design(self, n_particles=10, max_iter=50, verbose=True):
-        """Sequential PSO (one process). n_particles: swarm size; max_iter: maximum number of PSO
-        iterations (2026-12-16: was fixed to 2 inside the function, a test value; now an argument
-        with the default of design_parallel). Stop earlier when the best cost changes by less
-        than ftol = 1e-3 (relative) during 3 iterations."""
-        bounds = (np.array([
-            self.params['psi_bounds'][0],
-            self.params['phi_bounds'][0],
-            self.params['xhi_bounds'][0],
-            self.params['r5_r4_bounds'][0],
-            self.params['r5h_r5t_bounds'][0],
-        ]),
-        np.array([
-            self.params['psi_bounds'][1],
-            self.params['phi_bounds'][1],
-            self.params['xhi_bounds'][1],
-            self.params['r5_r4_bounds'][1],
-            self.params['r5h_r5t_bounds'][1],
-        ]))
-    
-        def objective_wrapper(x):
-            rounded_x = np.copy(x)
-            costs, wdots = [], []
-            for xi in rounded_x:
-                c = self.design_system(xi)
-                costs.append(c)
-            self.report_pso_iteration(costs)
-            return np.asarray(costs, dtype=float)
-    
-        # Stop: the best cost changes by less than ftol (relative) during ftol_iter = 3 iterations
-        # (former patience), or max_iter iterations.
-        optimizer = ps.single.GlobalBestPSO(
-            n_particles=n_particles,
-            dimensions=5,
-            options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-            bounds=bounds,
-            ftol=1e-3,
-            ftol_iter=3,
-        )
-
-        # Display of the objective at each iteration (report_pso_iteration)
-        self.pso_verbose = verbose
-        self.pso_iteration = 0
-        self.pso_best_obj = np.inf
-        self.pso_bar_mode = False          # 2026-12-17l: status line overwritten in place
-        self.pso_status_len = 0
-
-        # One optimize() call (T49, 2026-12-15): repeated optimize(iters=1) calls reset the personal
-        # bests; no W_dot raise (Dh0 is converged per particle in design_system).
-        optimizer.optimize(objective_wrapper, iters=max_iter, verbose=False)
-        if verbose and self.pso_status_len:
-            print()                        # 2026-12-17l: end the status line
-
-        best_pos = optimizer.swarm.best_pos
-        self.design_system(best_pos)
-    
-        self.cost_estimation()
-        
-        if __name__ == "__main__":
-            print(f"Work Coef : {self.inputs['psi']}")
-            print(f"Flow Coef : {self.inputs['phi']}")
-            print(f"Xhi : {self.inputs['xhi']}")
-            print(f"r5_r4_ratio : {self.params['r5_r4_ratio']}")
-            print(f"r5h_r5t_ratio  : {self.params['r5h_r5t_ratio']}")
-        
-            print(f"P_in : {self.total_states['P'][0]} [Pa]")
-            print(f"P_out: {self.static_states['P'][4]} [Pa]")
-            print(f"Omega: {self.Omega} [RPM]")
-            print(f"eta_is: {self.eta_is}")
-            print(f"W_dot : {self.W_dot} [W]")
-            
-            print(f"r4 : {self.params['r4']} [m]")
-            print(f"r5 : {self.params['r5']} [m]")
-            
-        return best_pos
-
-    def design_parallel(self, n_jobs=-1, backend="loky", chunksize="auto", n_particles = 20, max_iter=50,
-                        verbose=True):
+    def design(self, n_jobs=-1, backend="loky", chunksize="auto", n_particles = 30, max_iter=50,
+                        verbose=True, patience = None):
         os.environ["PYTHONWARNINGS"] = "ignore" 
+        
+        if patience is None:
+            patience = max_iter
         
         bounds = (np.array([
             self.params['psi_bounds'][0],
@@ -1118,7 +1139,7 @@ class RadialTurbineMeanLineDesign(object):
             n_particles=n_particles, dimensions=dimensions,
             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
             bounds=bounds,
-            ftol=1e-3, ftol_iter=3,
+            ftol=1e-3, ftol_iter=patience,
         )
 
         # Display of the objective at each iteration (report_pso_iteration)
@@ -1152,7 +1173,7 @@ class RadialTurbineMeanLineDesign(object):
         
             print(f"P_in : {self.total_states['P'][0]} [Pa]")
             print(f"P_out: {self.static_states['P'][4]} [Pa]")
-            print(f"Omega: {self.Omega} [RPM]")
+            print(f"Omega: {self.Omega*60/(2*np.pi)} [RPM]")
             print(f"eta_is: {self.eta_is}")
             print(f"W_dot : {self.W_dot} [W]")
             
@@ -1173,11 +1194,14 @@ if __name__ == "__main__":
         )
     
     Turb.set_parameters(
-        r5_r4_bounds = [0.3,0.7], # [-] : r5/r4 ratio
-        psi_bounds = [0.5, 1.5],
-        phi_bounds = [0.3, 0.6],
-        xhi_bounds = [0.3, 0.6],
-        r5h_r5t_bounds = [0.3, 0.4], # [-] : hub_tip ratio at the exit
+        # 2026-12-23: design ranges of Aqel 2023 (PhD thesis, Brunel), Table 6.5. Were psi 0.5-1.5, phi 0.3-0.6,
+        # xhi 0.3-0.6, r5h/r5t 0.3-0.4, no limit on r5t/r4
+        psi_bounds = [0.85, 1.0], # [-] : Dh0/u4^2
+        phi_bounds = [0.2, 0.3], # [-] : vm5/u4
+        xhi_bounds = [1.0, 1.5], # [-] : vm5/vm4
+        r5_r4_bounds = [0.3, 0.7], # [-] : r5/r4 ratio
+        r5h_r5t_bounds = [0.4, 0.7], # [-] : hub_tip ratio at the exit
+        r5t_r4_max = 0.7, # [-] : largest rotor outlet tip radius / inlet radius (optional)
         
         S_b4_ratio = 1.05, # flow path length to blade height ratio -> from 1 to 2 depending on the app, 1.05 max for CO2
         t_TE_c_S_max = 0.02, # [-]
@@ -1190,5 +1214,5 @@ if __name__ == "__main__":
         r4_guess = 0.22, # [m]
         )
         
-    Turb.design_parallel(max_iter=3, n_jobs=-1)
+    Turb.design(max_iter=50, n_jobs=-1, patience = 10)
 

@@ -5,7 +5,7 @@
 from labothappy.connector.mass_connector import MassConnector
 from labothappy.correlations.turbomachinery.loss_models.aungier_axial_turbine import aungier_loss_model
 
-from labothappy.component.expander.turbine_mean_line_Aungier import AxialTurbineMeanLine
+from labothappy.toolbox.helper_function.anderson_mixer import AndersonMixer
 from CoolProp.CoolProp import PropsSI
 from scipy.optimize import brentq, root_scalar
 import pyswarms as ps
@@ -33,7 +33,7 @@ from joblib.parallel import BatchCompletionCallBack
 _SOLVER = None
 # 2026-12-17 w (Basile: "Corrige le cache solver"): the worker solver is cached per process, but
 # rebuilt when the case changes (class, fluid, parameters or inputs). Was built on the first call
-# only: the loky workers are reused between design_parallel calls of one session, so a second case
+# only: the loky workers are reused between design calls of one session, so a second case
 # ran with the fluid and parameters of the first one.
 import pickle
 _SOLVER_KEY = None
@@ -294,73 +294,6 @@ class AxialTurbineMeanLineDesign(object):
         def get_static_prop(self, prop, position):
             value = self.static_states[prop][position-1]
             return value
-    
-    # --- Anderson acceleration helper -------------------------------------------
-    
-    class AndersonMixer:
-        """
-        Anderson acceleration (type-I) for fixed-point problems x = g(x).
-        Designed for small vectors (here: 2D). Stable and fast.
-        """
-        def __init__(self, m=2, beta=0.5, damping=0.3, reg=1e-10):
-            self.m = int(m)            # history size
-            self.beta = float(beta)    # relaxation on AA step
-            self.damping = float(damping)  # fallback Picard damping
-            self.reg = float(reg)      # Tikhonov regularization
-            self.reset()
-    
-        def reset(self):
-            self.x_hist = []
-            self.f_hist = []
-            self.k = 0
-    
-        def step(self, xk, gk):
-            """Return next iterate given x_k and g(x_k)."""
-            fk = gk - xk
-    
-            # first step: simple damped Picard
-            if self.k == 0:
-                x_next = (1.0 - self.damping) * xk + self.damping * gk
-                self.x_hist = [xk.copy()]
-                self.f_hist = [fk.copy()]
-                self.k = 1
-                return x_next
-    
-            # build ΔF and ΔX columns from last m steps
-            x_stack = self.x_hist[-self.m:] + [xk]
-            f_stack = self.f_hist[-self.m:] + [fk]
-            dF_cols, dX_cols = [], []
-            for j in range(1, len(f_stack)):
-                dF_cols.append(f_stack[j] - f_stack[j-1])
-                dX_cols.append(x_stack[j] - x_stack[j-1])
-    
-            if not dF_cols:  # safety
-                return (1.0 - self.damping) * xk + self.damping * gk
-    
-            dF = np.column_stack(dF_cols)
-            dX = np.column_stack(dX_cols)
-    
-            # solve (dF^T dF + reg I) alpha = dF^T f_k
-            AtA = dF.T @ dF
-            rhs = dF.T @ fk
-            AtA.flat[::AtA.shape[0] + 1] += self.reg  # regularize
-    
-            try:
-                alpha = np.linalg.solve(AtA, rhs)
-                x_aa = gk - dX @ alpha               # AA-I formula
-                x_next = (1.0 - self.beta) * gk + self.beta * x_aa
-            except np.linalg.LinAlgError:
-                x_next = (1.0 - self.damping) * xk + self.damping * gk
-    
-            # update history
-            self.x_hist.append(xk.copy())
-            self.f_hist.append(fk.copy())
-            if len(self.x_hist) > self.m + 1:
-                self.x_hist = self.x_hist[-(self.m+1):]
-                self.f_hist = self.f_hist[-(self.m+1):]
-            self.k += 1
-            return x_next
-    
     
     def solve_fixed_point(self, func, x0, mixer, tol=None, max_iter=100):
         """
@@ -1141,42 +1074,6 @@ class AxialTurbineMeanLineDesign(object):
 
         return np.array([hout, pout_calc])*1e-5 # return (p_static_out - pout_calc)**2 + (h_static_out - hout)**2
 
-    def choking_margin(self, verbose=True):
-        """
-        Choking margin of the final design (2026-12-23): the design is given to the off-design model
-        (component/expander), with the largest mass flow of each repeating row for its inlet state at the design
-        point, and of the whole turbine (fixed inlet total state and speed; smaller, since the density at the
-        last rows falls when the flow rises). Method: Anderson et al. 2024, J. Turbomach. 147(4) 041002.
-        Returns dict(turbine = m_max / mdot, choked_row, rows = [dict(stage, row, margin = m_max / mdot, M, M_crit,
-        where)]).
-        """
-        t = AxialTurbineMeanLine(self.fluid)
-        t.set_inputs(m_dot=self.inputs['mdot'], P_su=self.inputs['p0_su'], T_su=self.inputs['T0_su'],
-                     N_rot=self.omega_rads*60/(2*np.pi), P_ex=self.inputs['p_ex'], fluid=self.fluid)
-        t.set_parameters(r_m=self.r_m, nStages=self.nStages, damping=self.params.get('damping', 0.3),
-                         **{k: self.params[k] for k in ('delta_tip', 'N_lw', 'D_lw', 'e_blade')})
-        names = [f"{n}_{r}" for r in 'SR' for n in ('h_blade', 'chord', 'pitch', 'o', 't_TE', 't_blade', 'e')]
-        names += ['xhi_S1', 'xhi_S2', 'xhi_R1', 'xhi_R2']
-        t.set_stage_parameters(**{n: [getattr(st, n, None) for st in self.stages] for n in names})
-        t.check_calculable()
-        t.check_parametrized()
-        t.solve(map_case=True)
-        rows = []
-        for k in range(int(self.nStages)):
-            for r, name in (('S', 'M2_S'), ('R', 'M3_R')):
-                M = getattr(t.stages[k], name)
-                limit = t.row_choking(k, r)
-                rows.append(dict(stage=k+1, row=r, margin=limit['m_dot']/self.inputs['mdot'], M=M,
-                                 M_crit=limit['M'], where=limit['where']))
-        m_max, error = t.max_mass_flow()
-        out = dict(turbine=m_max/self.inputs['mdot'], choked_row=f"{error.row}{error.stage}", rows=rows)
-        if verbose:
-            low = min(rows, key=lambda x: x['margin'])
-            print(f"Choking : turbine at {100*out['turbine']:.1f} % of the design mass flow (row {out['choked_row']}); "
-                  f"smallest row margin {100*low['margin']:.0f} % ({low['row']}{low['stage']}, M = {low['M']:.2f}, "
-                  f"critical M = {low['M_crit']:.2f})")
-        return out
-
     def max_Mach(self):
         """
         Largest Mach number of the design (2026-12-16h, Basile: "Disqualifie les designs avec M > 0.9
@@ -1486,7 +1383,7 @@ class AxialTurbineMeanLineDesign(object):
             x0_disc = np.array([h_out_guess, pout_guess]) * 1e-5
             
             # Anderson-accelerated fixed point
-            mixer = self.AndersonMixer(
+            mixer = AndersonMixer(
                 m=2,
                 beta=0.5,
                 damping=self.params.get('damping', 0.3),
@@ -1518,7 +1415,7 @@ class AxialTurbineMeanLineDesign(object):
             # Initial guess vector
             x0_disc = np.array([h_out_guess, pout_guess]) * 1e-5
             
-            mixer = self.AndersonMixer(
+            mixer = AndersonMixer(
                 m=2,
                 beta=0.5,
                 damping=self.params.get('damping', 0.3),
@@ -1579,7 +1476,7 @@ class AxialTurbineMeanLineDesign(object):
         # Initial guess vector
         x0_disc = np.array([h_out_guess, pout_guess]) * 1e-5
 
-        mixer = self.AndersonMixer(
+        mixer = AndersonMixer(
             m=2,
             beta=0.5,
             damping=self.params.get('damping', 0.3),
@@ -2002,7 +1899,7 @@ class AxialTurbineMeanLineDesign(object):
             best_text = (f"{self.pso_best_obj:.5f} (eta_is {self.pso_best_eta:.4f}, "
                          f"penalty {self.pso_best_penalty:.3f})")
         # 2026-12-17k (Basile: "Enleve aussi le texte qui est printe de l'iteration precedente"): one line,
-        # overwritten at each iteration (was one printed line per iteration). design_parallel shows it in
+        # overwritten at each iteration (was one printed line per iteration). design shows it in
         # the progress bar of the next iteration (pso_status_short) and prints the last one at the end.
         self.pso_status_text = (f"Iteration {self.pso_iteration:3d} | best objective {best_text} | "
                                 f"best of this iteration {best_now:.5f} | valid designs {n_valid}/{len(costs)}")
@@ -2031,102 +1928,105 @@ class AxialTurbineMeanLineDesign(object):
         ub[fixed] = lb[fixed] + 1e-9*np.maximum(np.abs(lb[fixed]), 1.0)
         return (lb, ub), fixed, x_fixed
 
-    def design(self, verbose=True):
-        bounds = (np.array([
-            self.params['psi_bounds'][0],
-            self.params['phi_bounds'][0],
-            self.params['R_bounds'][0],
-            self.params['Re_bounds'][0],
-            self.params['r_m_bounds'][0],
-            self.params['M_1st_bounds'][0],
-            self.Re_R_bounds()[0],
-        ]),
-        np.array([
-            self.params['psi_bounds'][1],
-            self.params['phi_bounds'][1],
-            self.params['R_bounds'][1],
-            self.params['Re_bounds'][1],
-            self.params['r_m_bounds'][1],
-            self.params['M_1st_bounds'][1],
-            self.Re_R_bounds()[1],
-        ]))
+    # def design(self, verbose=True):
+    #     bounds = (np.array([
+    #         self.params['psi_bounds'][0],
+    #         self.params['phi_bounds'][0],
+    #         self.params['R_bounds'][0],
+    #         self.params['Re_bounds'][0],
+    #         self.params['r_m_bounds'][0],
+    #         self.params['M_1st_bounds'][0],
+    #         self.Re_R_bounds()[0],
+    #     ]),
+    #     np.array([
+    #         self.params['psi_bounds'][1],
+    #         self.params['phi_bounds'][1],
+    #         self.params['R_bounds'][1],
+    #         self.params['Re_bounds'][1],
+    #         self.params['r_m_bounds'][1],
+    #         self.params['M_1st_bounds'][1],
+    #         self.Re_R_bounds()[1],
+    #     ]))
     
-        # T21 (2026-12-15): in the 'Omega_choices' mode x[4] is the rotation speed [RPM], not r_m:
-        # its bounds are the smallest and largest speed choices (were the r_m bounds [m])
-        if "Omega_choices" in self.params:
-            bounds[0][4] = min(self.params['Omega_choices'])
-            bounds[1][4] = max(self.params['Omega_choices'])
-        bounds, fixed, x_fixed = self.fix_equal_bounds(bounds)   # 2026-12-17j
+    #     # T21 (2026-12-15): in the 'Omega_choices' mode x[4] is the rotation speed [RPM], not r_m:
+    #     # its bounds are the smallest and largest speed choices (were the r_m bounds [m])
+    #     if "Omega_choices" in self.params:
+    #         bounds[0][4] = min(self.params['Omega_choices'])
+    #         bounds[1][4] = max(self.params['Omega_choices'])
+    #     bounds, fixed, x_fixed = self.fix_equal_bounds(bounds)   # 2026-12-17j
 
-        def objective_wrapper(x):
-            rounded_x = np.copy(x)
-            rounded_x[:, fixed] = x_fixed   # 2026-12-17j: dimensions with lower = upper bound
-            costs, wdots = [], []
-            etas, penalties = [], []
-            for xi in rounded_x:
-                c = self.design_system(xi)
-                costs.append(c)
-                # eta_is and penalty of this particle, for the display
-                if c < 10000:
-                    etas.append(self.eta_is)
-                    penalties.append(self.penalty)
-                else:
-                    etas.append(None)
-                    penalties.append(None)
-            self.report_pso_iteration(costs, etas, penalties)
-            return np.asarray(costs, dtype=float)
+    #     def objective_wrapper(x):
+    #         rounded_x = np.copy(x)
+    #         rounded_x[:, fixed] = x_fixed   # 2026-12-17j: dimensions with lower = upper bound
+    #         costs, wdots = [], []
+    #         etas, penalties = [], []
+    #         for xi in rounded_x:
+    #             c = self.design_system(xi)
+    #             costs.append(c)
+    #             # eta_is and penalty of this particle, for the display
+    #             if c < 10000:
+    #                 etas.append(self.eta_is)
+    #                 penalties.append(self.penalty)
+    #             else:
+    #                 etas.append(None)
+    #                 penalties.append(None)
+    #         self.report_pso_iteration(costs, etas, penalties)
+    #         return np.asarray(costs, dtype=float)
     
-        optimizer = ps.single.GlobalBestPSO(
-            n_particles=40,
-            dimensions=7,   # 2026-12-22: + Re_min_R
-            options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-            bounds=bounds,
-            ftol=1e-3,
-            ftol_iter=10,
-        )
+    #     optimizer = ps.single.GlobalBestPSO(
+    #         n_particles=40,
+    #         dimensions=7,   # 2026-12-22: + Re_min_R
+    #         options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
+    #         bounds=bounds,
+    #         ftol=1e-3,
+    #         ftol_iter=10,
+    #     )
 
-        # One optimize() call (T48 / T49, 2026-12-15). The work Dh0 is converged per particle in
-        # design_system, so the objective no longer changes between iterations (no W_dot raise), and
-        # repeated optimize(iters=1) calls reset the personal bests. Stop: the best cost changes by
-        # less than ftol (relative) during ftol_iter = 5 iterations (former patience), or 40 iterations.
-        # Display of the objective at each iteration (report_pso_iteration)
-        self.pso_verbose = verbose
-        self.pso_iteration = 0
-        self.pso_best_obj = np.inf
-        self.pso_best_eta = None
-        self.pso_best_penalty = None
-        self.pso_bar_mode = False          # 2026-12-17k: status line overwritten in place
-        self.pso_status_len = 0
+    #     # One optimize() call (T48 / T49, 2026-12-15). The work Dh0 is converged per particle in
+    #     # design_system, so the objective no longer changes between iterations (no W_dot raise), and
+    #     # repeated optimize(iters=1) calls reset the personal bests. Stop: the best cost changes by
+    #     # less than ftol (relative) during ftol_iter = 5 iterations (former patience), or 40 iterations.
+    #     # Display of the objective at each iteration (report_pso_iteration)
+    #     self.pso_verbose = verbose
+    #     self.pso_iteration = 0
+    #     self.pso_best_obj = np.inf
+    #     self.pso_best_eta = None
+    #     self.pso_best_penalty = None
+    #     self.pso_bar_mode = False          # 2026-12-17k: status line overwritten in place
+    #     self.pso_status_len = 0
 
-        optimizer.optimize(objective_wrapper, iters=40, verbose=False)
-        if verbose and self.pso_status_len:
-            print()                        # 2026-12-17k: end the status line
+    #     optimizer.optimize(objective_wrapper, iters=40, verbose=False)
+    #     if verbose and self.pso_status_len:
+    #         print()                        # 2026-12-17k: end the status line
 
-        best_pos = np.copy(optimizer.swarm.best_pos)
-        best_pos[fixed] = x_fixed   # 2026-12-17j
-        self.design_system(best_pos)
-        self.cost_estimation()
+    #     best_pos = np.copy(optimizer.swarm.best_pos)
+    #     best_pos[fixed] = x_fixed   # 2026-12-17j
+    #     self.design_system(best_pos)
+    #     self.cost_estimation()
         
-        self.allowable_positions.sort(key=lambda x: x[0])
+    #     self.allowable_positions.sort(key=lambda x: x[0])
         
-        if __name__ == "__main__":
-            print(f"Parameters : {self.psi, self.phi, self.R, self.params['Re_min'], self.r_m}")
-            print(f"Rotor Re : {self.params['Re_min_R']} [-]")
-            print(f"Turbine mean radius: {self.r_m} [m]")
-            print(f"Turbine rotation speed: {self.params['Omega']} [RPM]")
-            print(f"Turbine number of stage : {self.nStages} [-]")
-            print(f"Turbine total-to-static efficiency : {self.eta_is} [-]")
-            print(f"Turbine Generation : {self.W_dot} [W]")
-            self.choking_margin()   # 2026-12-23
+    #     if __name__ == "__main__":
+    #         print(f"Parameters : {self.psi, self.phi, self.R, self.params['Re_min'], self.r_m}")
+    #         print(f"Rotor Re : {self.params['Re_min_R']} [-]")
+    #         print(f"Turbine mean radius: {self.r_m} [m]")
+    #         print(f"Turbine rotation speed: {self.params['Omega']} [RPM]")
+    #         print(f"Turbine number of stage : {self.nStages} [-]")
+    #         print(f"Turbine total-to-static efficiency : {self.eta_is} [-]")
+    #         print(f"Turbine Generation : {self.W_dot} [W]")
+    #         self.choking_margin()   # 2026-12-23
             
-        return best_pos
+    #     return best_pos
 
 #%% 
 
-    def design_parallel(self, n_jobs=-1, n_particles = 50, max_iter=50, backend="loky", chunksize="auto",
-                        verbose=True):
+    def design(self, n_jobs=-1, n_particles = 50, max_iter=50, backend="loky", chunksize="auto",
+                        verbose=True, patience = None):
         import numpy as np
         import pyswarms as ps
+    
+        if patience is None:
+            patience = max_iter
     
         # --- always 7D swarm (psi, phi, R, Re_min, r_m, M_1_st, Re_min_R) (2026-12-22: + Re_R) ---
         bounds = (np.array([
@@ -2217,7 +2117,7 @@ class AxialTurbineMeanLineDesign(object):
             n_particles=n_particles, dimensions=dimensions,
             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
             bounds=bounds,
-            ftol=1e-3, ftol_iter=5,
+            ftol=1e-3, ftol_iter=patience,
         )
 
         # One optimize() call (T48 / T49, 2026-12-15). The work Dh0 is converged per particle in
@@ -2254,7 +2154,7 @@ class AxialTurbineMeanLineDesign(object):
                 found = True
                 break
         if not found:
-            warnings.warn("design_parallel: no allowable design with eta_is < 1 and penalty 0; "
+            warnings.warn("design: no allowable design with eta_is < 1 and penalty 0; "
                           "the swarm best position is used")
             self.design_system(best_pos)
 
@@ -2280,7 +2180,6 @@ class AxialTurbineMeanLineDesign(object):
             print(f"Omega: {round(self.params['Omega'])} [RPM]")
             print(f"eta_is: {round(self.eta_is,3)} [-]")
             print(f"W_dot : {round(self.W_dot,2)} [W]")
-            self.choking_margin()   # 2026-12-23
         return best_pos
 
 #%%
@@ -2373,7 +2272,7 @@ if __name__ == "__main__":
     t0 = time.perf_counter()
     
     # best_pos = Turb.design()
-    best_pos = Turb.design_parallel(n_jobs=-1)
+    best_pos = Turb.design(n_jobs=-1)
     
     elapsed = time.perf_counter() - t0
     print(f"Optimization completed in {elapsed:.2f} s")

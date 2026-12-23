@@ -10,15 +10,16 @@ import os
 import matplotlib.pyplot as plt
 import numpy as np
 
-from labothappy.toolbox.turbomachinery.mean_line_axial_turbine_mapping import map_plot, plot_power_eta_vs_mdot, filter_sparse_by_proximity
-from labothappy.component.expander.turbine_mean_line_Aungier import AxialTurbineMeanLine, generate_map_processes
+from labothappy.toolbox.turbomachinery.mean_line_axial_turbine_mapping import map_plot_speed, plot_power_eta_vs_mdot
+from labothappy.component.expander.axial_ML_turbine import AxialTurbineMeanLine, generate_map_processes
 
 if __name__ == "__main__":
 
-    solve_type    = "map"   # "map" or "mean_line"
+    solve_type    = "mean_line"   # "map" or "mean_line"
     map_mode      = "P_N"   # "M_N", "P_N", or "P_M"
-    case_study    = "TCO2_ORC"
-    map_generation = True
+    case_study    = "Salah_Case" # "Salah_Case" / "TCO2_ORC"
+    map_generation = False
+    map_plots     = True    # figures of the saved map (2026-12-23: no new generation needed)
 
     # Map at several inlet states (2026-12-23): 1 + n levels between -range and +range around P_su, T_su of the inputs.
     # inlet_map = False: map at the inlet state of the inputs only (former file).
@@ -27,61 +28,237 @@ if __name__ == "__main__":
     T_su_range  = 0.20      # [-] of T_su in deg C
     n_P_su      = 3         # number of P_su levels
     n_T_su      = 5         # number of T_su levels
-    n_m, n_N    = (15, 10) if inlet_map else (30, 30)   # mass flows and speeds of each map
+    n_m, n_N    = (30, 30) if inlet_map else (30, 30)   # mass flows and speeds of each map
 
     # -------------------------------------------------------------------------
     # Operating point — set all three so any mode can pick what it needs
     # -------------------------------------------------------------------------
-    m_dot_op = 318.437   # kg/s
-    N_rot_op = 2864.775  # RPM
-    P_ex_op  = 5220928   # Pa
+    
+    if case_study == "Salah_Case":
+        m_dot_op = 655.18   # kg/s
+        N_rot_op = 5061.69  # RPM
+        P_ex_op  = 100*1e5   # Pa
+        P_su_op = 250*1e5 # Pa
+        T_su_op = 923 # K
+        Wdot_rated = 100000000 # W
+        
+    elif case_study == "TCO2_ORC":
+        m_dot_op = 318.437   # kg/s
+        N_rot_op = 2864.775  # RPM
+        P_ex_op  = 5220928   # Pa
+        
+        # Turb.set_inputs(
+        #     mdot = 655.18, # kg/s
+        #     W_dot = 100*1e6, # W
+        #     p0_su = 250*1e5, # Pa
+        #     T0_su = 923, # K
+        #     p_ex = 100*1e5, # Pa
+        #     )
     
     #%%
     if case_study == "Salah_Case":
         Turb_OD = AxialTurbineMeanLine('CO2')
 
         Turb_OD.set_inputs(
-            m_dot = 655.18,
-            P_su  = 25000000.0,
-            T_su  = 923,
-            N_rot = 1506.9946780513785,
+            m_dot = m_dot_op,
+            P_su  = P_su_op,
+            T_su  = T_su_op,
+            N_rot = N_rot_op,
             fluid = 'CO2',
         )
         
+        turb_params = {'type': 'Axial Turbine',
+         'mdot_rated': m_dot_op,
+         'Wdot_rated': Wdot_rated,
+         'N_rot_rated': N_rot_op,
+         'total_to_static_efficiency': np.float64(0.8963776198253018),
+         'total_to_total_efficiency': np.float64(0.9110771861749712),
+         'DP_rated': 2.5,
+         'n_stages': 4,
+         'p0_su': 25000000.0,
+         'T0_su': 923,
+         'p_ex': 10000000.0,
+         'r_m': np.float64(0.32569738265669684),
+         'delta_tip': 0.0004,
+         'N_lw': 0,
+         'D_lw': 0,
+         'e_blade': 2e-06,
+         'stator': {'h_blade_S': [np.float64(0.036476075246256845),
+           np.float64(0.04337434440817064),
+           np.float64(0.05203284168626053),
+           np.float64(0.06296593088353603),
+           np.float64(0.06958292538946932)],
+          'chord_S': [np.float64(0.034636800586972986),
+           np.float64(0.03988581107308258),
+           np.float64(0.04633349751614351),
+           np.float64(0.05427242796893694),
+           np.float64(0.059005546131487875)],
+          'xhi_S1': [np.float64(-0.16122403633175972),
+           np.float64(-0.16122403633175972),
+           np.float64(-0.16122403633175972),
+           np.float64(-0.16122403633175972),
+           np.float64(-0.16122403633175972)],
+          'xhi_S2': [np.float64(1.1948278599705535),
+           np.float64(1.1948278599705535),
+           np.float64(1.1948278599705535),
+           np.float64(1.1948278599705535),
+           np.float64(-0.08917819438678976)],
+          'pitch_S': [np.float64(0.034125765739468045),
+           np.float64(0.03929733179572664),
+           np.float64(0.045649888423032345),
+           np.float64(0.05347168709562257),
+           np.float64(0.058134972355670035)],
+          'o_S': [np.float64(0.012418107866899905),
+           np.float64(0.01430000161304207),
+           np.float64(0.01661164888949383),
+           np.float64(0.019457942226058064),
+           np.float64(0.05735408554292396)],
+          't_TE_S': [np.float64(0.0006209053933449953),
+           np.float64(0.0007150000806521035),
+           np.float64(0.0008305824444746915),
+           np.float64(0.0009728971113029032),
+           np.float64(0.0028677042771461984)],
+          't_blade_S': [0.007513319323528133,
+           0.00798574607685304,
+           0.009179752134121694,
+           0.010752640382872661,
+           0.008850831919723181],
+          'n_blade_S': [60, 52, 45, 38, 35],
+          'R_c_S': [np.float64(0.02737234802063363),
+           np.float64(0.03152047196265225),
+           np.float64(0.03661587090991422),
+           np.float64(0.042889751972335396),
+           np.float64(0.36638147691790657)],
+          'e_S': [np.float64(0.08531441434867011),
+           np.float64(0.0982433294893166),
+           np.float64(0.11412472105758086),
+           np.float64(0.13367921773905642),
+           None]},
+         'rotor': {'h_blade_R': [np.float64(0.03982602510818134),
+           np.float64(0.04754771076971451),
+           np.float64(0.05726584560441548),
+           np.float64(0.06957651136888718),
+           None],
+          'chord_R': [np.float64(0.0326325035926009),
+           np.float64(0.03773185304249065),
+           np.float64(0.04399961182858769),
+           np.float64(0.05173199673834904),
+           None],
+          'xhi_R1': [np.float64(0.19765826399948028),
+           np.float64(0.19765826399948028),
+           np.float64(0.19765826399948028),
+           np.float64(0.19765826399948028),
+           None],
+          'xhi_R2': [np.float64(-1.2184715086682238),
+           np.float64(-1.2184715086682238),
+           np.float64(-1.2184715086682238),
+           np.float64(-1.2184715086682238),
+           None],
+          'pitch_R': [np.float64(0.03172181682150264),
+           np.float64(0.0366788569302766),
+           np.float64(0.04277169916439239),
+           np.float64(0.05028829368509036),
+           None],
+          'o_R': [np.float64(0.011665749273683815),
+           np.float64(0.0134887087647478),
+           np.float64(0.015729361318391148),
+           np.float64(0.018493601070603875),
+           None],
+          't_TE_R': [np.float64(0.0005832874636841908),
+           np.float64(0.0006744354382373901),
+           np.float64(0.0007864680659195574),
+           np.float64(0.0009246800535301938),
+           None],
+          't_blade_R': [0.008946380715131376,
+           0.009709500598946158,
+           0.010628991618625922,
+           0.011766686845982515,
+           None],
+          'n_blade_R': [65, 56, 48, 41, None],
+          'R_c_R': [np.float64(0.02530145426015047),
+           np.float64(0.029255210259802406),
+           np.float64(0.034114886802550044),
+           np.float64(0.040110154145769274),
+           None],
+          'e_R': [np.float64(0.07930454205375659),
+           np.float64(0.0916971423256915),
+           np.float64(0.10692924791098098),
+           np.float64(0.1257207342127259),
+           None]}}
+        
         Turb_OD.set_parameters(
-            r_m        = 0.261423771889,
-            nStages    = 12,
-            mdot_rated = 655.18,
-            DP_rated   = 2.5,
-            damping    = 0.5,
-            delta_tip  = 0.0004,
-            N_lw       = 0,
-            D_lw       = 0,
-            e_blade    = 2e-06,
+            r_m         = turb_params['r_m'],
+            nStages     = turb_params['n_stages'],
+            mdot_rated  = turb_params['mdot_rated'],
+            DP_rated    = turb_params['DP_rated'],
+            N_rot_rated = turb_params['N_rot_rated'],
+            damping     = 0.3,
+            delta_tip   = 0.0004,
+            N_lw        = 0,
+            D_lw        = 0,
+            e_blade     = 2e-06,
+            solve_type  = solve_type,
         )
         
         Turb_OD.set_stage_parameters(
-            h_blade_S = [0.05893535333, 0.06254061127, 0.06644686421, 0.07068270152, 0.07527979324, 0.08027326565, 0.08570212832, 0.09160976073, 0.09804446776, 0.105060115, 0.1127168568, 0.1210819728, 0.1254195395],
-            chord_S   = [0.008645525688, 0.009066896935, 0.009520522543, 0.01000898242, 0.01053510451, 0.01110199118, 0.0117130487, 0.0123720203, 0.0130830232, 0.01385059029, 0.01467971707, 0.01557591465, 0.01603830059],
-            xhi_S1    = [-0.6455466816]*13,
-            xhi_S2    = [1.146678265]*13,
-            pitch_S   = [0.006966193979, 0.007305716867, 0.007671228935, 0.008064808966, 0.008488735591, 0.008945508564, 0.009437872521, 0.009968843587, 0.01054173924, 0.0111602119, 0.01182828672, 0.01255040431, 0.01292297508],
-            o_S       = [0.001744270233, 0.001829283609, 0.001920804434, 0.002019353216, 0.002125500504, 0.002239872211, 0.00236315557, 0.002496105791, 0.002639553539, 0.002794413345, 0.00296169307, 0.003142504605, 0.003235792862],
-            t_TE_S    = [0.0005]*13,
-            t_blade_S = [0.003025933991, 0.003173413927, 0.00333218289, 0.003503143847, 0.003687286579, 0.003885696912, 0.004099567045, 0.004330207105, 0.00457905812, 0.004847706601, 0.005137900974, 0.005451570129, 0.005613405206],
-            n_blade_S = [236, 225, 214, 204, 194, 184, 174, 165, 156, 147, 139, 131, 127],
-            R_c_S     = [0.01352981312, 0.01418923794, 0.01489913922, 0.01566355437, 0.01648690899, 0.01737405813, 0.01833033244, 0.01936158987, 0.02047427367, 0.02167547758, 0.02297301932, 0.02437552349, 0.02509913423],
-            h_blade_R = [0.06085456338, 0.06461845758, 0.06869830659, 0.07312430505, 0.07792992342, 0.08315231023, 0.08883274986, 0.09501718485, 0.1017568126, 0.1091087686, 0.1171369103, 0.1259127187, None],
-            chord_R   = [0.008870626618, 0.009309055087, 0.009781089003, 0.01028943789, 0.01083707309, 0.01142725573, 0.01206356808, 0.01274994866, 0.01349073167, 0.01429069144, 0.01515509243, 0.01608974592, None],
-            xhi_R1    = [0.5693595771]*12 + [None],
-            xhi_R2    = [-1.17766032]*12  + [None],
-            pitch_R   = [0.007763880051, 0.008147607851, 0.008560748305, 0.009005672883, 0.009484982197, 0.01000153051, 0.01055845315, 0.01115919723, 0.01180755622, 0.01250770875, 0.01326426248, 0.01408230362, None],
-            o_R       = [0.00229560867, 0.002409068546, 0.002531225097, 0.002662779514, 0.002804500743, 0.002957232725, 0.003121902507, 0.003299529328, 0.003491234828, 0.00369825454, 0.003921950849, 0.004163827632, None],
-            t_TE_R    = [0.0005]*12 + [None],
-            t_blade_R = [0.003104719316, 0.00325816928, 0.003423381151, 0.003601303262, 0.00379297558, 0.003999539504, 0.004222248827, 0.00446248203, 0.004721756085, 0.005001742002, 0.005304282352, 0.00563141107, None],
-            n_blade_R = [212, 202, 192, 182, 173, 164, 156, 147, 139, 131, 124, 117, None],
-            R_c_R     = [0.01388208476, 0.01456820328, 0.01530691263, 0.01610245309, 0.01695947464, 0.0178830808, 0.01887887765, 0.01995302875, 0.02111231693, 0.02236421375, 0.02371695786, 0.02517964358, None],
+            h_blade_S = turb_params['stator']['h_blade_S'],
+            chord_S   = turb_params['stator']['chord_S'],
+            xhi_S1    = turb_params['stator']['xhi_S1'],
+            xhi_S2    = turb_params['stator']['xhi_S2'],
+            pitch_S   = turb_params['stator']['pitch_S'],
+            o_S       = turb_params['stator']['o_S'],
+            t_TE_S    = turb_params['stator']['t_TE_S'],
+            t_blade_S = turb_params['stator']['t_blade_S'],
+            n_blade_S = turb_params['stator']['n_blade_S'],
+            R_c_S     = turb_params['stator']['R_c_S'],
+            h_blade_R = turb_params['rotor']['h_blade_R'],
+            chord_R   = turb_params['rotor']['chord_R'],
+            xhi_R1    = turb_params['rotor']['xhi_R1'],
+            xhi_R2    = turb_params['rotor']['xhi_R2'],
+            pitch_R   = turb_params['rotor']['pitch_R'],
+            o_R       = turb_params['rotor']['o_R'],
+            t_TE_R    = turb_params['rotor']['t_TE_R'],
+            t_blade_R = turb_params['rotor']['t_blade_R'],
+            n_blade_R = turb_params['rotor']['n_blade_R'],
+            R_c_R     = turb_params['rotor']['R_c_R'],
         )
+        
+        # Turb_OD.set_parameters(
+        #     r_m        = 0.261423771889,
+        #     nStages    = 12,
+        #     mdot_rated = 655.18,
+        #     DP_rated   = 2.5,
+        #     damping    = 0.5,
+        #     delta_tip  = 0.0004,
+        #     N_lw       = 0,
+        #     D_lw       = 0,
+        #     e_blade    = 2e-06,
+        # )
+        
+        
+        
+        # Turb_OD.set_stage_parameters(
+        #     h_blade_S = [0.05893535333, 0.06254061127, 0.06644686421, 0.07068270152, 0.07527979324, 0.08027326565, 0.08570212832, 0.09160976073, 0.09804446776, 0.105060115, 0.1127168568, 0.1210819728, 0.1254195395],
+        #     chord_S   = [0.008645525688, 0.009066896935, 0.009520522543, 0.01000898242, 0.01053510451, 0.01110199118, 0.0117130487, 0.0123720203, 0.0130830232, 0.01385059029, 0.01467971707, 0.01557591465, 0.01603830059],
+        #     xhi_S1    = [-0.6455466816]*13,
+        #     xhi_S2    = [1.146678265]*13,
+        #     pitch_S   = [0.006966193979, 0.007305716867, 0.007671228935, 0.008064808966, 0.008488735591, 0.008945508564, 0.009437872521, 0.009968843587, 0.01054173924, 0.0111602119, 0.01182828672, 0.01255040431, 0.01292297508],
+        #     o_S       = [0.001744270233, 0.001829283609, 0.001920804434, 0.002019353216, 0.002125500504, 0.002239872211, 0.00236315557, 0.002496105791, 0.002639553539, 0.002794413345, 0.00296169307, 0.003142504605, 0.003235792862],
+        #     t_TE_S    = [0.0005]*13,
+        #     t_blade_S = [0.003025933991, 0.003173413927, 0.00333218289, 0.003503143847, 0.003687286579, 0.003885696912, 0.004099567045, 0.004330207105, 0.00457905812, 0.004847706601, 0.005137900974, 0.005451570129, 0.005613405206],
+        #     n_blade_S = [236, 225, 214, 204, 194, 184, 174, 165, 156, 147, 139, 131, 127],
+        #     R_c_S     = [0.01352981312, 0.01418923794, 0.01489913922, 0.01566355437, 0.01648690899, 0.01737405813, 0.01833033244, 0.01936158987, 0.02047427367, 0.02167547758, 0.02297301932, 0.02437552349, 0.02509913423],
+        #     h_blade_R = [0.06085456338, 0.06461845758, 0.06869830659, 0.07312430505, 0.07792992342, 0.08315231023, 0.08883274986, 0.09501718485, 0.1017568126, 0.1091087686, 0.1171369103, 0.1259127187, None],
+        #     chord_R   = [0.008870626618, 0.009309055087, 0.009781089003, 0.01028943789, 0.01083707309, 0.01142725573, 0.01206356808, 0.01274994866, 0.01349073167, 0.01429069144, 0.01515509243, 0.01608974592, None],
+        #     xhi_R1    = [0.5693595771]*12 + [None],
+        #     xhi_R2    = [-1.17766032]*12  + [None],
+        #     pitch_R   = [0.007763880051, 0.008147607851, 0.008560748305, 0.009005672883, 0.009484982197, 0.01000153051, 0.01055845315, 0.01115919723, 0.01180755622, 0.01250770875, 0.01326426248, 0.01408230362, None],
+        #     o_R       = [0.00229560867, 0.002409068546, 0.002531225097, 0.002662779514, 0.002804500743, 0.002957232725, 0.003121902507, 0.003299529328, 0.003491234828, 0.00369825454, 0.003921950849, 0.004163827632, None],
+        #     t_TE_R    = [0.0005]*12 + [None],
+        #     t_blade_R = [0.003104719316, 0.00325816928, 0.003423381151, 0.003601303262, 0.00379297558, 0.003999539504, 0.004222248827, 0.00446248203, 0.004721756085, 0.005001742002, 0.005304282352, 0.00563141107, None],
+        #     n_blade_R = [212, 202, 192, 182, 173, 164, 156, 147, 139, 131, 124, 117, None],
+        #     R_c_R     = [0.01388208476, 0.01456820328, 0.01530691263, 0.01610245309, 0.01695947464, 0.0178830808, 0.01887887765, 0.01995302875, 0.02111231693, 0.02236421375, 0.02371695786, 0.02517964358, None],
+        # )
 
     #%%
     elif case_study == "TCO2_ORC":
@@ -203,7 +380,13 @@ if __name__ == "__main__":
     
         assert len(df_reloaded) == len(df_map), "Row count mismatch after reload!"
         print(f"[check] DataFrame round-trip OK  ({len(df_reloaded)} rows)")
-    
+
+    # -------------------------------------------------------------------------
+    # Figures of the saved map (optional)
+    # -------------------------------------------------------------------------
+    if map_plots and (map_generation or solve_type == "map"):
+        df_map = df_reloaded = Turb_OD.load_map_df(MAP_SAVE_PATH)
+
         if inlet_map:   # figures below: the level closest to the inlet state of the inputs
             level = lambda c, v: df_map[c] == min(df_map[c].unique(), key=lambda q: abs(q - v))
             df_map = df_map[level("P_su", Turb_OD.inputs['P_su']) & level("T_su", Turb_OD.inputs['T_su'])].reset_index(drop=True)
@@ -224,54 +407,18 @@ if __name__ == "__main__":
         interp   = Turb_OD.map_interpolator
         res      = interp.query_batch(m_flat, N_flat)
     
-        W_grid   = res["W_dot"].reshape(N_GRID, N_GRID)    / 1e6
-        eta_grid = res["eta_is"].reshape(N_GRID, N_GRID)
-        Pex_grid = res["P_ex_calc"].reshape(N_GRID, N_GRID) / 1e5
-    
-        hull_mask = interp.hull_mask(m_flat, N_flat).reshape(N_GRID, N_GRID)
-        W_grid    = np.where(hull_mask, W_grid,   np.nan)
-        eta_grid  = np.where(hull_mask, eta_grid, np.nan)
-        Pex_grid  = np.where(hull_mask, Pex_grid, np.nan)
-    
-        TARGETS  = [
-            ("W_dot [MW]", df_ok["W_dot"]    / 1e6, W_grid,   "viridis"),
-            ("eta_is [–]", df_ok["eta_is"],          eta_grid, "plasma"),
-            ("P_ex [bar]", df_ok["P_ex_calc"] / 1e5, Pex_grid, "cividis"),
-        ]
-        N_LEVELS = 20
-    
-        fig, axes = plt.subplots(nrows=3, ncols=2, figsize=(13, 13), constrained_layout=True)
-        fig.suptitle("Performance map  –  raw data (left)  vs  interpolated reconstruction (right)",
-                     fontsize=13, fontweight="bold")
-    
-        for row, (label, raw_vals, grid_vals, cmap) in enumerate(TARGETS):
-            vmin   = float(np.nanmin(grid_vals))
-            vmax   = float(np.nanmax(grid_vals))
-            levels = np.linspace(vmin, vmax, N_LEVELS + 1)
-    
-            ax_raw = axes[row, 0]
-            sc = ax_raw.scatter(df_ok["m_dot"], df_ok["N_rot"],
-                                c=raw_vals, cmap=cmap, vmin=vmin, vmax=vmax,
-                                s=40, edgecolors="k", linewidths=0.4, zorder=3)
-            ax_raw.set_title(f"{label}  –  raw map points", fontsize=10)
-            ax_raw.set_xlabel("ṁ  [kg/s]")
-            ax_raw.set_ylabel("N  [rpm]")
-            fig.colorbar(sc, ax=ax_raw, label=label, pad=0.02)
-    
-            ax_int = axes[row, 1]
-            cf = ax_int.contourf(MM, NN, grid_vals, levels=levels, cmap=cmap, extend="neither")
-            ax_int.contour(MM, NN, grid_vals, levels=levels, colors="white", linewidths=0.35, alpha=0.5)
-            ax_int.scatter(df_ok["m_dot"], df_ok["N_rot"],
-                           c=raw_vals, cmap=cmap, vmin=vmin, vmax=vmax,
-                           s=25, edgecolors="k", linewidths=0.5, zorder=4)
-            ax_int.set_title(f"{label}  –  interpolated (method={interp.method!r}, n={interp.n_points} pts)",
-                             fontsize=10)
-            ax_int.set_xlabel("ṁ  [kg/s]")
-            ax_int.set_ylabel("N  [rpm]")
-            fig.colorbar(cf, ax=ax_int, label=label, pad=0.02)
-    
+        # Shaft power and outlet pressure of the interpolated map
+        inside = interp.hull_mask(m_flat, N_flat)
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5), dpi=150, constrained_layout=True)
+        for ax, col, scale, label in ((axes[0], "W_dot", 1e6, "Shaft power [MW]"),
+                                      (axes[1], "P_ex_calc", 1e5, "Outlet pressure [bar]")):
+            grid = np.where(inside, res[col]/scale, np.nan).reshape(N_GRID, N_GRID)
+            cf   = ax.contourf(MM, NN, grid, levels=12, cmap="viridis")
+            fig.colorbar(cf, ax=ax, label=label)
+            ax.set_xlabel("Mass flow [kg/s]")
+            ax.set_ylabel("Speed [rpm]")
         plt.show()
-    
+
         res_nodes = interp.query_batch(df_ok["m_dot"].to_numpy(), df_ok["N_rot"].to_numpy())
         err_W     = (res_nodes["W_dot"]     - df_ok["W_dot"].to_numpy())    / 1e6
         err_eta   = (res_nodes["eta_is"]    - df_ok["eta_is"].to_numpy())
@@ -283,70 +430,16 @@ if __name__ == "__main__":
         print(f"  P_ex_calc:  max |err| = {np.abs(err_Pex).max():.4f} bar  RMS = {np.sqrt((err_Pex**2).mean()):.4f} bar")
         print("──────────────────────────────────────────────────────────────────────")
     
-        df_clean = filter_sparse_by_proximity(df_map, rp_col=None, group_by='N_rot',
-                                              rp_tol_rel=0.6, m_tol_rel=0.6, min_neighbors=2)
-    
-        fig, ax = map_plot(
-            df_clean, rp_col='RP_calc',
-            use_grid=True, nx=600, ny=600,
-            min_circle_ratio=0.01, max_area_factor=50.0, long_edge_q=1,
-            fill_holes=True, hole_method='nearest', hole_smooth_sigma=0.8,
-            smooth_sigma=0.6, show_points=True,
-            levels=24, focus_high=True, max_iso_speeds=4,
-            figsize=(9, 6), dpi=220,
-        )
+        # 2026-12-23: efficiency on (pressure ratio, speed); was (mass flow, pressure ratio), where the speed lines
+        # of a turbine lie on top of each other close to choking (noisy contours)
+        map_plot_speed(df_map, design_point=dict(P_su=Turb_OD.inputs['P_su'], P_ex=P_ex_op, N_rot=N_rot_op, m_dot=m_dot_op))
         plt.show()
-    
-        _ = plot_power_eta_vs_mdot(df_map, speeds=None, max_lines=5)
-        plt.show()     
-        
-        # -------------------------------------------------------------------------
-        # Diagnose P_N inversion quality — does P_ex_calc actually vary with m_dot?
-        # -------------------------------------------------------------------------
-        fig, axes = plt.subplots(1, 2, figsize=(13, 5))
-        fig.suptitle("P_N inversion diagnosis", fontsize=13, fontweight="bold")
-    
-        N_lines   = np.linspace(interp.N_range[0], interp.N_range[1], 7)
-        cmap      = plt.cm.viridis
-        colors    = [cmap(i / (len(N_lines) - 1)) for i in range(len(N_lines))]
-        N_rated  = turb_params['N_rot_rated']   # needed for the diagnosis labels
-    
-        for color, N_target in zip(colors, N_lines):
-            # Grab raw map points near this N_rot (±5% band)
-            mask = np.abs(df_ok["N_rot"] - N_target) / N_target < 0.05
-            sub  = df_ok[mask].sort_values("m_dot")
-            if len(sub) < 2:
-                continue
-            label = f"N = {N_target/N_rated*100:.0f}% N$_{{r}}$"
-    
-            # Left: raw (m_dot, P_ex_calc) — shows if P_ex varies with m_dot
-            axes[0].plot(sub["m_dot"], sub["P_ex_calc"] / 1e5,
-                         'o-', color=color, lw=1.5, ms=4, label=label)
-    
-            # Right: inversion result — query_PN over the P_ex range of this N slice
-            P_sweep = np.linspace(sub["P_ex_calc"].min(), sub["P_ex_calc"].max(), 40)
-            m_inv   = [interp.query_PN(N_target, P, Turb_OD.inputs['P_su'])["m_dot"] for P in P_sweep]
-            axes[1].plot(P_sweep / 1e5, m_inv,
-                         color=color, lw=1.8, label=label)
-    
-        axes[0].set_xlabel("$\\dot{m}$  [kg/s]",      fontsize=11)
-        axes[0].set_ylabel("$P_{ex,calc}$  [bar]",     fontsize=11)
-        axes[0].set_title("Raw map: $P_{ex}$ vs $\\dot{m}$ at fixed N\n"
-                          "(slope = sensitivity; flat = degenerate inverse)", fontsize=10)
-        axes[0].grid(True, alpha=0.3)
-    
-        axes[1].set_xlabel("$P_{ex}$  [bar]",          fontsize=11)
-        axes[1].set_ylabel("$\\dot{m}$ recovered  [kg/s]", fontsize=11)
-        axes[1].set_title("Interpolated inverse: $\\dot{m}$(N, $P_{ex}$)\n"
-                          "(should match left panel slope)", fontsize=10)
-        axes[1].grid(True, alpha=0.3)
-    
-        handles, labels_leg = axes[0].get_legend_handles_labels()
-        fig.legend(handles, labels_leg, loc='lower center', ncol=4,
-                   bbox_to_anchor=(0.5, -0.13), fontsize=9, framealpha=0.8)
-        plt.tight_layout()
+
+        plot_power_eta_vs_mdot(df_map)
         plt.show()
-    
+
+        N_lines = np.linspace(interp.N_range[0], interp.N_range[1], 7)
+
         # Print the actual P_ex range per N slice to quantify degeneracy
         print("\n── P_ex spread per iso-speed slice ───────────────────────────────────")
         for N_target in N_lines:
