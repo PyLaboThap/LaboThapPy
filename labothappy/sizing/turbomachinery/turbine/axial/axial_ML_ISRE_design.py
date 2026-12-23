@@ -52,6 +52,7 @@ import warnings
 
 import numpy as np
 import CoolProp.CoolProp as CP
+from scipy.optimize import brentq
 import matplotlib.pyplot as plt
 
 from labothappy.sizing.turbomachinery.turbine.axial.axial_ML_design import (
@@ -70,7 +71,10 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
         """
         Velocity triangle at the radii r [m] of a station, from the swirl law of the module docstring.
         station: 'S_out' (stator outlet = rotor inlet), 'R_out' (rotor outlet = stator inlet, also the inlet of the
-        first stator, as in the mean line), 'D_out' (de-swirl stator outlet).
+        first stator, as in the mean line), 'D_out' (de-swirl stator outlet), 'IN' (first stator
+        inlet, 2026-12-22: 'R_out' if params['alpha_in'] is None, else constant flow angle
+        alpha_in on the span: vu = vm tan(alpha_in), ISRE vm dvm/dr = -(vu/r) d(r vu)/dr
+        -> vm = vm_m (r / r_m)^(-sin^2 alpha_in)).
         Returns a dict of arrays: r, u, vu, vm2 (vm^2, may be <= 0), vm (nan where vm2 <= 0), wu, v, w,
         alpha = atan(vu / vm), beta = atan(wu / vm) [rad] (signs of the mean line).
         """
@@ -79,7 +83,14 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
         vm_m = self.Vel_Tri['vm']
         a = u_m*(1 - self.R)
         b = self.psi*u_m*self.r_m/2
-        if station == 'D_out':
+        if station == 'IN':
+            if self.params.get('alpha_in', None) is None:
+                station = 'R_out'
+        if station == 'IN':
+            k = np.tan(np.radians(self.params['alpha_in']))
+            vm2 = vm_m**2*(r/self.r_m)**(-2*k**2/(1 + k**2))
+            vu = k*np.sqrt(vm2)
+        elif station == 'D_out':
             vu = np.zeros_like(r)
             vm2 = np.full_like(r, vm_m**2)
         else:
@@ -103,7 +114,9 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
         n = int(n_span or self.params.get('n_span', 5))
         rows = []
         for k, stage in enumerate(self.stages[:-1]):
-            for row, h, st_in, st_out, pos in (('S', stage.h_blade_S, 'R_out', 'S_out', (1, 2)),
+            # 2026-12-22: first stator inlet 'IN' (params['alpha_in'], 'R_out' by default)
+            st_in_S = 'IN' if k == 0 else 'R_out'
+            for row, h, st_in, st_out, pos in (('S', stage.h_blade_S, st_in_S, 'S_out', (1, 2)),
                                                ('R', stage.h_blade_R, 'S_out', 'R_out', (2, 3))):
                 r = np.linspace(self.r_m - h/2, self.r_m + h/2, n)
                 rows.append(dict(stage=k, row=row, stage_obj=stage, r=r, pos=pos,
@@ -225,6 +238,99 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
 
     # ---------------- blade sections -------------------------------------------------------------------------------
 
+    def _section_o_zeta(self, name, r, N_B, chord, t_max_c, a_in, a_out, M_out, t_TE, n_points):
+        """
+        2026-12-22 (Basile: "garde la 1"): Pritchard section of a stator / rotor at radius r,
+        throat o and unguided turning zeta solved together from
+          (1) the Ainley-Mathieson outlet angle as Salah 2023 eq. 3.32-3.35 (gauging_angle_salah),
+              its 4 s/e term from the profile: s/e = zeta / cos(beta_g) (beta_g from tangential).
+              Derived 2026-12-22: e = arc of the uncovered turning (Dahlquist 2009), length
+              ~ s sin|beta_throat|; checked on Pritchard arcs within 3 % (Claude Logs/tmp/
+              pritchard_zeta_2026-12-22);
+          (2) Pritchard 85-GT-219 p. 4: "the unguided turning can be determined by requiring the
+              suction surface second derivative to be continuous at the throat" (cubic 3 -> 2
+              versus arc 2 -> 1 at point 2).
+        zeta: first sign change of (2) on 1-45 deg (1 deg steps), then brentq. Chord and
+        t_max / chord imposed (params['blade_match_t_max'], default True).
+        params['blade_unguided_turning'] given: zeta imposed, s/e = params['s_e_ratio'] (1D model).
+        No solution of (1) + (2): s/e = params['s_e_ratio'], zeta = s/e cos(beta_g) (same
+        relation), entry 'zeta_rule' = 'fallback s_e_ratio'.
+        Returns the section (not mirrored) and a dict of the entry values.
+        """
+        p = self.params
+
+        def get(key, default=None):
+            v = p.get(key, default)
+            return v[name] if isinstance(v, dict) else v
+        s = 2*np.pi*r/N_B
+        wedge = get('blade_wedge_in', 20.0)
+        t_max = t_max_c*chord
+        e_1D = self.suction_back_radius(s, name)
+
+        def throat_of(zeta_deg):
+            bg = self.gauging_angle_salah(a_out, M_out, s, e_1D, name)
+            if zeta_deg is not None:
+                for _ in range(100):   # e = s cos(beta_g) / zeta: fixed point on beta_g
+                    e = s*np.cos(bg)/np.radians(zeta_deg)
+                    bg_new = self.gauging_angle_salah(a_out, M_out, s, e, name)
+                    done = abs(bg_new - bg) < 1e-12
+                    bg = bg_new
+                    if done:
+                        break
+            return s*abs(np.sin(bg)), bg
+
+        def build(zeta_deg, zeta_for_throat):
+            o, bg = throat_of(zeta_for_throat)
+            cos_metal = (o + t_TE)/s   # Pritchard: o = s cos(beta_out) - 2 R_TE
+            if not 0 < cos_metal < 1:
+                raise ValueError(f"metal exit angle undefined: (o + t_TE) / s = {cos_metal:.3f}")
+            b_out = np.sign(a_out)*np.degrees(np.arccos(cos_metal))
+            b_in = np.degrees(a_in)
+            mirrored = b_in < b_out
+            bi, bo = (-b_in, -b_out) if mirrored else (b_in, b_out)
+            if 'blade_LE_blockage' in p:
+                R_LE = edge_radius_from_blockage(get('blade_LE_blockage'), r, N_B, bi)
+            else:
+                R_LE = get('blade_LE_tmax', 0.4)*t_max
+            kw = dict(throat=o, zeta=zeta_deg, n_points=n_points)
+            if p.get('blade_match_t_max', True):
+                sec = pritchard_section_chord_tmax(chord, t_max_c, r, N_B, bi, wedge, bo, R_LE,
+                                                   t_TE/2, **kw)
+            else:
+                sec = pritchard_section_chord(chord, r, N_B, bi, wedge, bo, R_LE, t_TE/2, **kw)
+            return sec, dict(throat=o, beta_out=b_out, deviation=np.degrees(a_out) - b_out,
+                             mirrored=mirrored, R_LE=R_LE, wedge_in=wedge, zeta=zeta_deg,
+                             s_e=s/sec['points']['r0'])
+
+        def jump(zeta_deg):
+            sec = build(zeta_deg, zeta_deg)[0]
+            pt, a = sec['points'], sec['cubic_ss']
+            return 2*a[2] + 6*a[3]*pt['x2'] + pt['r0']**2/(pt['y2'] - pt['y0'])**3
+
+        zeta_in = get('blade_unguided_turning')
+        if zeta_in is not None:
+            sec, out = build(zeta_in, None)
+            out['zeta_rule'] = 'imposed'
+            return sec, out
+        prev = None
+        for z in np.arange(1.0, 45.01, 1.0):
+            try:
+                v = jump(z)
+            except ValueError:
+                prev = None
+                continue
+            if prev is not None and prev[1]*v <= 0:
+                zs = brentq(jump, prev[0], z, xtol=1e-6)
+                sec, out = build(zs, zs)
+                out['zeta_rule'] = 'throat correlation + curvature continuity'
+                return sec, out
+            prev = (z, v)
+        o, bg = throat_of(None)
+        s_e = s/e_1D
+        sec, out = build(np.degrees(s_e*np.cos(bg)), None)
+        out['zeta_rule'] = 'fallback s_e_ratio'
+        return sec, out
+
     def compute_blade_geometry(self, n_points=40, stack="centroid", n_span=None):
         """
         Blade sections of the final design on the radii of compute_spanwise (called here); results in
@@ -234,16 +340,27 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
           - N_B: blade count of the row (mean line, rounded); pitch s = 2 pi r / N_B; chord: mean-line chord of the
             row (constant along the span);
           - inlet blade angle = inlet flow angle at r (zero incidence): stator alpha, rotor beta (relative);
-          - throat o = s sin(beta_g), beta_g from gauging_angle_salah (as the mean-line loss model) with the outlet
-            flow angle and Mach number at r, the pitch at r and the circular-arc radius of the chord and turning;
+          - throat o = s sin(beta_g), beta_g from gauging_angle_salah (Ainley-Mathieson, Salah
+            2023 eq. 3.32-3.35) with the outlet flow angle, Mach number and pitch at r; its 4 s/e
+            term and the unguided turning zeta solved together (2026-12-22, Basile: "garde la 1",
+            _section_o_zeta), unless params['blade_unguided_turning'] is given (zeta imposed,
+            s/e = params['s_e_ratio']);
           - exit blade (metal) angle from Pritchard's throat rule o = s cos(beta_out) - 2 R_TE (Fig. 18), R_TE = t_TE / 2
             with t_TE of the mean line (stage.t_TE_S / t_TE_R), sign of the outlet flow angle;
           - t_max / chord = t_blade / chord of the stress check of the row (params['blade_match_t_max'], default True;
             False: Pritchard's default tangential chord);
           - a row turning from a negative to a positive angle (stators of the mean line) is built with the opposite
             angles and mirrored (y -> -y);
-          - parameters to give in params (no usable default in Pritchard 1985; scalar or dict {'S': .., 'R': ..}):
-              blade_wedge_in [deg], blade_LE_blockage [%] (eq. 25), blade_unguided_turning [deg].
+          - leading edge (scalar or dict {'S': .., 'R': ..}), 2026-12-22: no value in Pritchard 1985
+            and none found elsewhere: design choices, documented, not derived. blade_wedge_in [deg]
+            (default 20); R_LE = params['blade_LE_tmax'] * t_max (default 0.4), or params
+            ['blade_LE_blockage'] [%] (eq. 25) if given. Tests 2026-12-22 (Claude Logs/tmp/
+            pritchard_zeta_2026-12-22): wedge 20 and R_LE = 0.4 t_max built all 80 sections of two
+            TCO2 designs (t_max/c 0.10 and 0.21), s/e 0.26-0.54 (Dahlquist 2009, 10 Siemens blades:
+            0.30-0.61); a blockage in % of the pitch could not suit both thicknesses. A circle +
+            cubics LE is never curvature-continuous (suction curvature <= 0.39 of the circle's) and
+            the pressure surface often has an inflection (one warning per call): the sections are a
+            starting geometry, not optimised.
         De-swirl stator: NACA 65-(C_l0) section of thickness ratio params['deswirl_t_c'] (default 0.10), inlet
         angle at r -> 0, solidity chord / s(r), set by params['deswirl_method']:
           - 'rm_l51g31': design point of NACA RM L51G31 Fig. 111 (camber C_l0 and angle of attack); measured data
@@ -259,13 +376,11 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
         Sections of a row are stacked on their centroid ('centroid', 'le' or 'te') in 3D (X axial, Y, Z; m).
         """
         p = self.params
-        for key in ("blade_wedge_in", "blade_LE_blockage", "blade_unguided_turning"):
-            if key not in p:
-                raise KeyError(f"compute_blade_geometry: params['{key}'] is required (no default in Pritchard 1985)")
         get = lambda key, row, default=None: (p.get(key, default)[row] if isinstance(p.get(key, default), dict)
                                               else p.get(key, default))
         rows = self.compute_spanwise(n_span)
         geo = {'stages': [dict() for _ in self.stages[:-1]], 'deswirl': None}
+        n_infl = 0
 
         for row in rows:
             st, name = row['stage_obj'], row['row']
@@ -323,34 +438,25 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
             for i, r in enumerate(row['r']):
                 s_i = 2*np.pi*r/N_B
                 a_in, a_out = ang_in[i], ang_out[i]
-                R_c = self.curvature_radius(chord, a_out - a_in)
-                beta_g = self.gauging_angle_salah(a_out, M_out[i], s_i, R_c, name)
-                throat = s_i*abs(np.sin(beta_g))
-                b_in = np.degrees(a_in)
-                cos_metal = (throat + t_TE)/s_i   # Pritchard: o = s cos(beta_out) - 2 R_TE
-                b_out = np.sign(a_out)*np.degrees(np.arccos(cos_metal)) if 0 < cos_metal < 1 else np.nan
-                entry = dict(r=r, N_B=N_B, chord=chord, throat=throat, R_TE=t_TE/2, beta_in=b_in,
-                             beta_out_flow=np.degrees(a_out), beta_out=b_out, deviation=np.degrees(a_out) - b_out,
-                             M_out=M_out[i], t_max_c_stress=t_max_c, section=None, error=None)
-                mirrored = b_in < b_out
-                entry['mirrored'] = mirrored
-                if mirrored:
-                    b_in, b_out = -b_in, -b_out
+                entry = dict(r=r, N_B=N_B, chord=chord, R_TE=t_TE/2, beta_in=np.degrees(a_in),
+                             beta_out_flow=np.degrees(a_out), M_out=M_out[i],
+                             t_max_c_stress=t_max_c, section=None, error=None)
                 try:
-                    R_LE = edge_radius_from_blockage(get('blade_LE_blockage', name), r, N_B, b_in)
-                    kw = dict(throat=throat, zeta=get('blade_unguided_turning', name), n_points=n_points)
-                    if p.get('blade_match_t_max', True):
-                        sec = pritchard_section_chord_tmax(chord, t_max_c, r, N_B, b_in, get('blade_wedge_in', name),
-                                                           b_out, R_LE, t_TE/2, **kw)
-                    else:
-                        sec = pritchard_section_chord(chord, r, N_B, b_in, get('blade_wedge_in', name), b_out, R_LE,
-                                                      t_TE/2, **kw)
-                    entry['section'] = mirror(sec) if mirrored else sec
-                    entry['R_LE'] = R_LE
+                    sec, entry_geo = self._section_o_zeta(name, r, N_B, chord, t_max_c, a_in, a_out,
+                                                          M_out[i], t_TE, n_points)
+                    entry.update(entry_geo)
+                    entry['section'] = mirror(sec) if entry['mirrored'] else sec
+                    if sec['ps_inflection']:
+                        n_infl += 1
                 except Exception as e:
                     entry['error'] = f"{type(e).__name__}: {e}"
                 sections.append(entry)
             geo['stages'][row['stage']][name] = sections
+
+        if n_infl:   # 2026-12-22: Pritchard's PS inflection check (listing), one warning per call
+            warnings.warn(f"compute_blade_geometry: {n_infl} blade sections with a "
+                          "pressure-surface inflection (circle + cubics LE; starting "
+                          "geometry, not optimised)")
 
         def stack_row(entries):
             ok = [e for e in entries if e['section'] is not None]
@@ -496,11 +602,11 @@ if __name__ == "__main__":
     Turb.set_parameters(
         n_span = 10, # [-] : radii from hub to tip (feasibility check and blade sections)
         R_hub_min = 0.0, # [-] : smallest rotor hub reaction
-        # Blade sections (Pritchard 1985): no default in the source, values TO CHOOSE (here the sample section
-        # of Pritchard's Fig. 19: inlet half-wedge 9 deg, LE blockage 11 %, unguided turning 6.5 deg)
-        blade_wedge_in = 9.0, # [deg]
-        blade_LE_blockage = 11.0, # [%]
-        blade_unguided_turning = 6.5, # [deg]
+        # Blade sections (Pritchard 1985), 2026-12-22: LE = design choices (no source value):
+        # inlet half-wedge 20 deg, R_LE = 0.4 t_max; throat and unguided turning solved
+        # (throat correlation + curvature continuity, see _section_o_zeta)
+        blade_wedge_in = 20.0, # [deg]
+        blade_LE_tmax = 0.4, # [-] : R_LE / t_max
         # De-swirl stator: 'auto' = RM L51G31 if inside its data, else Lieblein (NASA SP-36) for the whole row
         deswirl_method = 'auto',
         deswirl_D_max = 0.7, # [-] : rejection above (warning above deswirl_D_warn = 0.62, NASA SP-36 p. 211)
@@ -514,6 +620,7 @@ if __name__ == "__main__":
     Turb.compute_blade_geometry()
     for row in Turb.spanwise:
         print(f"{row['row']} stage {row['stage'] + 1}: outlet mass flow of the vortex law / mdot = {row['mdot_ratio']:.4f}")
+        
     dsw = Turb.blade_geometry['deswirl']
     print(f"de-swirl stator ({Turb.blade_geometry['deswirl_method']}): "
           f"{sum(e['section'] is not None for e in dsw)}/{len(dsw)} sections, inlet angle "

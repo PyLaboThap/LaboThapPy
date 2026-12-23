@@ -219,7 +219,9 @@ class RadialTurbineMeanLineDesign(object):
             
             self.params['b4'] = b4 = self.A4/(2*np.pi*r4 - self.n_blades_R*t4)
             self.params['b5'] = b5 = (r5t - r5h)
-            self.params['Lz'] = L_z = 1.5*self.params['b5']
+            # 2026-12-22 (Basile): axial length ratio as a parameter, default 1.5 = Aqel 2023
+            # eq. 5.50 (recommended by Aungier 2006); was hard-coded 1.5
+            self.params['Lz'] = L_z = self.params.get('Lz_b5_ratio', 1.5)*self.params['b5']
             
             teh = t5h/np.cos(beta_5h)
             tet = t5t/np.cos(beta_5t)
@@ -674,6 +676,11 @@ class RadialTurbineMeanLineDesign(object):
                 
         # T3: total-to-static efficiency eta_ts = (h01 - h05)/(h01 - h5s)
         self.eta_is = (hin - hout_total)/(hin - self.hout_s)
+        # total-to-total (2026-12-22, Basile): p05 from (h05, s5),
+        # eta_tt = (h01 - h05) / (h01 - h05s), h05s = h(p05, s01)
+        self.AS.update(CP.HmassSmass_INPUTS, hout_total, self.static_states['S'][4])
+        self.AS.update(CP.PSmass_INPUTS, self.AS.p(), self.static_states['S'][0])
+        self.eta_is_tt = (hin - hout_total)/(hin - self.AS.hmass())
 
         self.exit_loss = self.inputs['mdot']*(self.Vel_Tri_R['v5']**2)/2        
         

@@ -7,8 +7,6 @@ Created on Thu Aug 21 13:31:47 2025
 
 from labothappy.connector.mass_connector import MassConnector
 from labothappy.correlations.turbomachinery.loss_models.radial_turbine_losses import nozzle_losses, rotor_losses
-# 2026-12-17 z: Bezier meridional channel of the rotor (Casey & Robinson GT2008-50561 patch)
-from labothappy.correlations.turbomachinery import bezier_blade_construction_Aungier as bezier_CR
 # T42 (2026-12-14): Anderson acceleration of the stator / rotor fixed point (axial Aungier model)
 from labothappy.sizing.turbomachinery.turbine.axial import axial_ML_design as aungier_axial   # 2026-12-17 v (file moved)
 AndersonMixer = aungier_axial.AxialTurbineMeanLineDesign.AndersonMixer
@@ -222,6 +220,7 @@ class RadialTurbineMeanLineDesign(object):
             "Wdot_rated": self.inputs['W_dot'],
             "N_rot_rated": self.Omega,
             "total_to_static_efficiency": self.eta_is,
+            "total_to_total_efficiency": self.eta_is_tt,   # 2026-12-22
             "DP_rated": round(self.inputs['p0_su']/self.inputs['p_ex'],2),
             "n_stages": 1,
             
@@ -369,7 +368,9 @@ class RadialTurbineMeanLineDesign(object):
             
             self.params['b4'] = b4 = self.A4/(2*np.pi*r4 - self.n_blades_R*t4)
             self.params['b5'] = b5 = (r5t - r5h)
-            self.params['Lz'] = L_z = 1.5*self.params['b5']
+            # 2026-12-22 (Basile): axial length ratio as a parameter, default 1.5 = Aqel 2023
+            # eq. 5.50 (recommended by Aungier 2006); was hard-coded 1.5
+            self.params['Lz'] = L_z = self.params.get('Lz_b5_ratio', 1.5)*self.params['b5']
             
             teh = t5h/np.cos(beta_5h)
             tet = t5t/np.cos(beta_5t)
@@ -459,9 +460,11 @@ class RadialTurbineMeanLineDesign(object):
         p0loss_volute = self.losses['DP0_S_volute'] # asssumption
         
         p0_2 = self.total_states['P'][0] - p0loss_volute
-        T0_2 = self.inputs['T0_su']
 
-        self.update_total_AS(CP.PT_INPUTS, p0_2, T0_2, 2)        
+        # 2026-12-22 (volute loss of the geometry model): adiabatic volute, the TOTAL ENTHALPY is
+        # kept, h02 = h01 (was T02 = T01: not the same for a real gas, Joule-Thomson). Same state
+        # when p0loss_volute = 0 (Aqel model).
+        self.update_total_AS(CP.HmassP_INPUTS, self.total_states['H'][0], p0_2, 2)
 
         "2) -------- (3) Stator Outlet ------------------------"
         
@@ -620,15 +623,17 @@ class RadialTurbineMeanLineDesign(object):
             self.Vel_Tri_S['v2'] = v2 = vm2/np.cos(self.Vel_Tri_S['alpha2'])
             h2 = self.total_states['H'][0] - v2**2 / 2
             
-            self.AS.update(CP.HmassSmass_INPUTS, h2, self.total_states['S'][0])
+            # 2026-12-22: static state 2 at the entropy of the total state 2 (index 1; was the
+            # inlet entropy, index 0: same when the volute loss is 0)
+            self.AS.update(CP.HmassSmass_INPUTS, h2, self.total_states['S'][1])
             rho2_calc = self.AS.rhomass()
 
             return np.array([rho2 - rho2_calc])
 
-        x0 = [self.total_states['D'][0]]
+        x0 = [self.total_states['D'][1]]   # 2026-12-22: total density at 2 (was 1)
         
         [rho_lo] = [self.static_states['D'][2]]
-        [rho_hi] = [self.total_states['D'][0]]
+        [rho_hi] = [self.total_states['D'][1]]   # 2026-12-22: total density at 2 (was 1)
         
         self.sol_stator2 = least_squares(stator_inlet_calc, x0,
                     bounds=([rho_lo],[rho_hi]),
@@ -804,6 +809,11 @@ class RadialTurbineMeanLineDesign(object):
                 
         # T3: total-to-static efficiency eta_ts = (h01 - h05)/(h01 - h5s)
         self.eta_is = (hin - hout_total)/(hin - self.hout_s)
+        # total-to-total (2026-12-22, Basile): p05 from (h05, s5),
+        # eta_tt = (h01 - h05) / (h01 - h05s), h05s = h(p05, s01)
+        self.AS.update(CP.HmassSmass_INPUTS, hout_total, self.static_states['S'][4])
+        self.AS.update(CP.PSmass_INPUTS, self.AS.p(), self.static_states['S'][0])
+        self.eta_is_tt = (hin - hout_total)/(hin - self.AS.hmass())
 
         self.exit_loss = self.inputs['mdot']*(self.Vel_Tri_R['v5']**2)/2        
         
@@ -853,201 +863,8 @@ class RadialTurbineMeanLineDesign(object):
         self.M_max_where = max(values, key=values.get)
         return float(values[self.M_max_where])
 
-    # ---------------- Rotor meridional channel (2026-12-17 z) --------------------------------------------
-
-    def rotor_meridional_channel(self, sf=None, n_points=200):
-        """
-        2026-12-17 z (Basile: link the mean line to Bezier curves): meridional channel of the rotor, stations
-        4 -> 5, built AFTER the design from the mean-line geometry (not used in the PSO, no effect on eta).
-        One Casey & Robinson patch (correlations/turbomachinery/bezier_blade_construction_Aungier.py: hub
-        Bezier of degree 4, shroud of degree 3 raised to 4), z axial from the hub at the rotor inlet:
-          hub    (0, r4)  -> (Lz, r5h),  shroud (b4, r4) -> (Lz, r5t)
-        tangents radial inward at 4 (-pi/2 from +z) and axial at 5 (0). Shape factor sf (arm length / patch
-        chord): argument, else params['channel_sf'], default 0.3. sf is a free choice (no source); on the CO2
-        example, sf = 0.3 gives a mean-line length = L_H of the passage loss (Deng et al. 2018 eq. 6, ratio
-        0.99), sf = 0.5 1.08; sf = 0.7 gave invalid channels (hub at z < 0, shroud below r5t).
-        Checks (self.channel_ok, reasons in self.channel_issues, warning if not ok):
-          - hub and shroud: z non-decreasing (no point behind the inlet) and r non-increasing along the curve;
-          - hub and shroud do not cross (shroud - hub on the same side of the mean line all along).
-        Reported, not checked (no limit source): minimum radii of curvature, area A(t) = pi (r_h + r_s) w(t)
-        on the straight quasi-orthogonals.
-        Results in self.channel (dict): 'hub', 'shroud', 'mean' (n, 2) arrays (z, r) [m]; 'ctrl_hub',
-        'ctrl_shroud'; 'L_hub', 'L_shroud', 'L_mean' [m]; 'R_min_hub', 'R_min_shroud' [m]; 'area' (n,) [m2];
-        'sf'; 'ok'; 'issues'.
-        """
-        if sf is None:
-            sf = self.params.get('channel_sf', 0.3)
-        r4, b4, r5h, r5t, Lz = (self.params[k] for k in ('r4', 'b4', 'r5h', 'r5t', 'Lz'))
-
-        patch = bezier_CR.make_patch("rotor",
-            LE_hub=bezier_CR.make_corner(0.0, r4), LE_shroud=bezier_CR.make_corner(b4, r4),
-            TE_hub=bezier_CR.make_corner(Lz, r5h), TE_shroud=bezier_CR.make_corner(Lz, r5t),
-            tan_LE_hub=-np.pi/2, tan_LE_shroud=-np.pi/2, tan_TE_hub=0.0, tan_TE_shroud=0.0,
-            sf_hub=(sf, 0.5, sf), sf_shroud=(sf, sf))
-        hub, shroud = bezier_CR.discretise_patch(patch, n_points)
-        mean = 0.5*(hub + shroud)
-
-        def length(c):
-            return float(np.sum(np.hypot(*np.diff(c, axis=0).T)))
-
-        def min_radius(c):
-            d1 = np.gradient(c, axis=0)
-            d2 = np.gradient(d1, axis=0)
-            k = np.abs(d1[:, 0]*d2[:, 1] - d1[:, 1]*d2[:, 0])/np.hypot(*d1.T)**3
-            return float(1/np.max(k[2:-2]))
-
-        width = np.hypot(*(shroud - hub).T)
-        area = np.pi*(hub[:, 1] + shroud[:, 1])*width
-
-        tol = 1e-9*max(r4, Lz)
-        issues = []
-        for name, c in (("hub", hub), ("shroud", shroud)):
-            if np.any(np.diff(c[:, 0]) < -tol):
-                issues.append(f"{name}: z decreases (curve goes back towards the inlet)")
-            if np.any(np.diff(c[:, 1]) > tol):
-                issues.append(f"{name}: r increases (curve not monotone)")
-        # hub and shroud do not cross: (shroud - hub) stays on the same side of the mean line as at the
-        # inlet ((b4, 0), mean direction (0, -1)) and outlet ((0, b5), direction (1, 0)): cross product > 0
-        tm = np.gradient(mean, axis=0)
-        side = tm[:, 0]*(shroud - hub)[:, 1] - tm[:, 1]*(shroud - hub)[:, 0]
-        if np.any(side <= 0):
-            issues.append("hub and shroud cross (zero or negative passage width)")
-
-        self.channel = {'hub': hub, 'shroud': shroud, 'mean': mean,
-                        'ctrl_hub': patch['ctrl_hub'], 'ctrl_shroud': patch['ctrl_shroud'],
-                        'L_hub': length(hub), 'L_shroud': length(shroud), 'L_mean': length(mean),
-                        'R_min_hub': min_radius(hub), 'R_min_shroud': min_radius(shroud),
-                        'area': area, 'sf': sf, 'ok': not issues, 'issues': issues}
-        self.channel_ok = not issues
-        self.channel_issues = issues
-        if issues:
-            # note: this module ignores the warnings (warnings.filterwarnings("ignore") at the top):
-            # self.channel_ok / self.channel_issues are the result to read
-            warnings.warn("rotor_meridional_channel (sf = %g): " % sf + "; ".join(issues))
-        return self.channel
-
-    def plot_rotor_meridional_channel(self, ax=None, show_ctrl=True):
-        """2026-12-17 z: plot of self.channel (rotor_meridional_channel) in the (z, r) plane [mm]."""
-        if not hasattr(self, 'channel'):
-            self.rotor_meridional_channel()
-        ch = self.channel
-        if ax is None:
-            fig, ax = plt.subplots(figsize=(6, 6))
-        ax.plot(ch['hub'][:, 0]*1e3, ch['hub'][:, 1]*1e3, "k-", lw=2, label="hub")
-        ax.plot(ch['shroud'][:, 0]*1e3, ch['shroud'][:, 1]*1e3, "b-", lw=2, label="shroud")
-        ax.plot(ch['mean'][:, 0]*1e3, ch['mean'][:, 1]*1e3, "g--", lw=1, label="mean line")
-        if show_ctrl:
-            for c, col in ((ch['ctrl_hub'], "k"), (ch['ctrl_shroud'], "b")):
-                ax.plot(c[:, 0]*1e3, c[:, 1]*1e3, "o:", color=col, ms=4, lw=0.6, alpha=0.5)
-        ax.axhline(0, color="0.7", lw=0.6, ls=":")
-        ax.set_xlabel("z [mm]")
-        ax.set_ylabel("r [mm]")
-        ax.set_title(f"Rotor meridional channel (sf = {ch['sf']:g}, L_mean = {ch['L_mean']*1e3:.1f} mm)")
-        ax.set_aspect("equal")
-        ax.grid(ls=":", alpha=0.5)
-        ax.legend(fontsize=8)
-        return ax
-
-    # ---------------- Rotor camberline (2026-12-17 aa) ----------------------------------------------------
-
-    def rotor_camberline(self, c1=None, c2=None, n_points=200):
-        """
-        2026-12-17 aa (Basile: rotor camberlines with Bezier curves): blade angle and wrap angle of the rotor on
-        the meridional channel of rotor_meridional_channel (built first if missing). After the design only (no
-        effect on eta). Method of Caldino Herrera et al. (GT2019): Bezier law of the relative angle beta(m),
-        wrap angle theta from it, radial fibered blades. Sign convention of the code: beta from the meridional
-        direction, beta = arctan(wu/vm) (beta5 < 0).
-          1. Shroud blade angle, cubic Bezier in s = m/L_shroud (Bernstein form):
-               beta_s(s) = sum_k B_k^3(s) beta_k, beta_0 = 0 (radial blade at 4), beta_3 = beta_5t,
-               beta_1 = c1 beta_5t, beta_2 = c2 beta_5t.
-             beta_5t = arctan(r5t tan(beta5)/r5): exit flow angle at the shroud (no swirl, uniform vm, as the
-             blockage of designRotor), blade = flow angle (no deviation model).
-             c1, c2: shape factors, arguments or params 'camber_c1' / 'camber_c2', defaults 0 and 1 (zero slope at
-             both ends: radial first segment, constant angle at the exit). FREE choice: no source gives them.
-          2. Wrap angle along the shroud: dtheta/dm = tan(beta)/r (tan(beta) = r dtheta/dm; Noughabi & Sammak
-             2018 eq. 28 with beta from the tangential direction, cot).
-          3. Radial fibered blades: theta depends on z only; the hub takes theta(z) of the shroud (theta = 0 for
-             z < b4, ahead of the shroud leading edge) and its blade angle follows, tan(beta_h) = r_h dtheta/dm_h.
-             At the axial exit this gives tan(beta_5h)/tan(beta_5t) = r5h/r5t, the no-swirl flow condition.
-          4. Exit throat at the mean radius o5 = s5 Cm5/W5 = s5 cos(beta5), s5 = 2 pi r5/Z (Noughabi & Sammak 2018
-             eq. 13), and t5/o5 (blade thickness t5t of designRotor in the throat).
-        Results in self.camber (dict): 's' (n,), 'beta_shroud', 'beta_hub' (n,) [rad], 'theta_shroud',
-        'theta_hub' (n,) [rad], 'z_shroud', 'z_hub' (n,) [m], 'wrap_shroud', 'wrap_hub' [rad] (|theta| at 5),
-        'L_blade_shroud', 'L_blade_hub' [m] (3D camberline lengths), 'beta_5t', 'beta_5h' [rad] (blade, exit),
-        'beta_hub_max' [rad] (largest |beta| on the hub), 'o5' [m], 't5_o5' [-], 'c1', 'c2'.
-        """
-        if c1 is None:
-            c1 = self.params.get('camber_c1', 0.0)
-        if c2 is None:
-            c2 = self.params.get('camber_c2', 1.0)
-        if not hasattr(self, 'channel'):
-            self.rotor_meridional_channel(n_points=n_points)
-        ch = self.channel
-        hub, shroud = ch['hub'], ch['shroud']
-
-        def arc(c):
-            return np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(c, axis=0).T))))
-
-        def cumtrapz(y, x):
-            return np.concatenate(([0.0], np.cumsum(0.5*(y[1:] + y[:-1])*np.diff(x))))
-
-        # 1. shroud blade angle
-        r5 = self.params['r5']
-        beta5 = self.Vel_Tri_R['beta5']
-        beta_5t = np.arctan(self.params['r5t']*np.tan(beta5)/r5)
-        m_s = arc(shroud)
-        s = m_s/m_s[-1]
-        bk = (0.0, c1*beta_5t, c2*beta_5t, beta_5t)
-        beta_s = ((1 - s)**3*bk[0] + 3*s*(1 - s)**2*bk[1] + 3*s**2*(1 - s)*bk[2] + s**3*bk[3])
-
-        # 2. wrap angle along the shroud
-        theta_s = cumtrapz(np.tan(beta_s)/shroud[:, 1], m_s)
-
-        # 3. radial fibered blades: hub theta(z) = shroud theta(z)
-        theta_h = np.interp(hub[:, 0], shroud[:, 0], theta_s, left=0.0)
-        m_h = arc(hub)
-        beta_h = np.arctan(hub[:, 1]*np.gradient(theta_h, m_h))
-
-        # 3D camberline lengths: ds^2 = dm^2 + (r dtheta)^2
-        def length3d(c, th):
-            return float(np.sum(np.hypot(np.hypot(*np.diff(c, axis=0).T), 0.5*(c[1:, 1] + c[:-1, 1])*np.diff(th))))
-
-        # 4. exit throat at the mean radius
-        s5 = 2*np.pi*r5/self.n_blades_R
-        o5 = s5*self.Vel_Tri_R['vm5']/self.Vel_Tri_R['w5']
-
-        self.camber = {'s': s, 'beta_shroud': beta_s, 'beta_hub': beta_h,
-                       'theta_shroud': theta_s, 'theta_hub': theta_h,
-                       'z_shroud': shroud[:, 0], 'z_hub': hub[:, 0],
-                       'wrap_shroud': float(abs(theta_s[-1])), 'wrap_hub': float(abs(theta_h[-1])),
-                       'L_blade_shroud': length3d(shroud, theta_s), 'L_blade_hub': length3d(hub, theta_h),
-                       'beta_5t': float(beta_5t), 'beta_5h': float(beta_h[-1]),
-                       'beta_hub_max': float(np.max(np.abs(beta_h))),
-                       'o5': float(o5), 't5_o5': float(self.params['t5t']/o5), 'c1': c1, 'c2': c2}
-        return self.camber
-
-    def plot_rotor_camberline(self, axs=None):
-        """2026-12-17 aa: blade angle beta(m/L) and wrap angle theta(z) of self.camber (rotor_camberline)."""
-        if not hasattr(self, 'camber'):
-            self.rotor_camberline()
-        cb = self.camber
-        if axs is None:
-            fig, axs = plt.subplots(1, 2, figsize=(11, 4.5))
-        axs[0].plot(cb['s'], np.degrees(cb['beta_shroud']), "b-", label="shroud")
-        m_h = np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(self.channel['hub'], axis=0).T))))
-        axs[0].plot(m_h/m_h[-1], np.degrees(cb['beta_hub']), "k-", label="hub (radial fibres)")
-        axs[0].set_xlabel("m / L [-]")
-        axs[0].set_ylabel("blade angle beta [deg]")
-        axs[0].set_title(f"Blade angle (c1 = {cb['c1']:g}, c2 = {cb['c2']:g})")
-        axs[1].plot(cb['z_shroud']*1e3, np.degrees(cb['theta_shroud']), "b-", label="shroud")
-        axs[1].plot(cb['z_hub']*1e3, np.degrees(cb['theta_hub']), "k--", label="hub")
-        axs[1].set_xlabel("z [mm]")
-        axs[1].set_ylabel("wrap angle theta [deg]")
-        axs[1].set_title(f"Wrap angle (total {np.degrees(cb['wrap_shroud']):.1f} deg)")
-        for ax in axs:
-            ax.grid(ls=":", alpha=0.5)
-            ax.legend(fontsize=8)
-        return axs
+    # 2026-12-22 (Basile: two radial models): the rotor meridional channel and camberline (2026-12-17 z, aa)
+    # moved to radial_turbine_geometry_design.py (RadialTurbineGeometryDesign, subclass of this class).
 
     def cost_estimation(self):
         
@@ -1209,8 +1026,6 @@ class RadialTurbineMeanLineDesign(object):
 
         best_pos = optimizer.swarm.best_pos
         self.design_system(best_pos)
-        self.rotor_meridional_channel()   # 2026-12-17 z: Bezier meridional channel of the final design
-        self.rotor_camberline()           # 2026-12-17 aa: blade angle / wrap angle on that channel
     
         self.cost_estimation()
         
@@ -1325,8 +1140,6 @@ class RadialTurbineMeanLineDesign(object):
     
         # Finalize
         self.design_system(best_pos)
-        self.rotor_meridional_channel()   # 2026-12-17 z: Bezier meridional channel of the final design
-        self.rotor_camberline()           # 2026-12-17 aa: blade angle / wrap angle on that channel
         # self.cost_estimation()
         self.cost_estimation()
 

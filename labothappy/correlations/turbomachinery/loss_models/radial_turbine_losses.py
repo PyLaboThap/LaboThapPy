@@ -11,7 +11,8 @@ import warnings
 def nozzle_losses(v3, Re_3, alpha3, S3, c, b3):
     """
     v3 : Stator outlet speed [m/s]
-    Re_3 : Chord stator Reynolds number [-]
+    Re_3 : Stator outlet Reynolds number rho3 v3 b3 / mu3, passage width b3 (Aqel 2023 eq. 5.77,
+           checked 2026-12-22; was 'Chord stator Reynolds number') [-]
     alpha3 : Stator outlet angle [rad]
     S3 : Stator pitch [m]
     c : Stator chord length [m]

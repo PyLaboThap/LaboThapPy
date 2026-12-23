@@ -31,15 +31,17 @@ Construction (all from the paper):
 Test case: Fig. 19 (Appendix G).
 """
 
+import math
 import numpy as np
 from scipy.optimize import brentq
 
 DEG = np.pi/180.0
 
 
-def _sin(a): return np.sin(a*DEG)
-def _cos(a): return np.cos(a*DEG)
-def _tan(a): return np.tan(a*DEG)
+# 2026-12-22: math for scalars (~50 M calls for the ISRE sections; np.sin on a float ~20x slower)
+def _sin(a): return math.sin(a*DEG) if isinstance(a, (float, int)) else np.sin(a*DEG)
+def _cos(a): return math.cos(a*DEG) if isinstance(a, (float, int)) else np.cos(a*DEG)
+def _tan(a): return math.tan(a*DEG) if isinstance(a, (float, int)) else np.tan(a*DEG)
 
 
 def blade_pitch(R, N_B):
@@ -140,13 +142,28 @@ def pritchard_section(R, N_B, beta_in, eps_in, beta_out, R_LE, R_TE, c_x=None, c
         ct_fixed = _key_points(R, N_B, c_x, None, throat, zeta, beta_in, eps_in, R_LE, beta_out, R_TE,
                                eps_out)["c_t"]
     p = None
+    prev = None          # (eps_out, g, listing step) of the last valid iterate
     for _ in range(max_iter):
         p = _key_points(R, N_B, c_x, ct_fixed, throat, zeta, beta_in, eps_in, R_LE, beta_out, R_TE, eps_out)
         if not np.isfinite(p["yy2"]) or p["yy2"] <= 0:
+            if prev is not None and prev[2] is not None:   # 2026-12-22: bad secant step -> listing
+                eps_out, prev = prev[2], None
+                continue
             raise ValueError("Pritchard: throat point outside the uncovered-turn circle")
-        if abs(p["y2"] - p["yy2"]) < tol:
+        g = p["y2"] - p["yy2"]
+        if abs(g) < tol:
             break
-        eps_out = eps_out*(p["y2"]/p["yy2"])**4       # listing update
+        eps_list = eps_out*(p["y2"]/p["yy2"])**4      # listing update
+        # 2026-12-22: secant on g(eps_out) = y2 - yy2 (same root, same test |g| < tol). The listing
+        # update converges linearly: ~96 iterations per section, max_iter hit on thin ISRE sections
+        # (12557 failures on the TCO2 thin point). Listing step if the secant leaves (0.001, 5 eps).
+        eps_new = eps_list
+        if prev is not None and g != prev[1]:
+            eps_sec = eps_out - g*(eps_out - prev[0])/(g - prev[1])
+            if np.isfinite(eps_sec) and 0.001 < eps_sec < 5*eps_out:
+                eps_new = eps_sec
+        prev = (eps_out, g, eps_list if eps_new != eps_list else None)
+        eps_out = eps_new
         if eps_out <= 0.001:
             raise ValueError("Pritchard: the exit wedge angle wants to go negative; reduce the exit blade angle "
                              "or decrease the throat")

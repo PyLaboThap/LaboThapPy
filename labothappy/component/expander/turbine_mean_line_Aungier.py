@@ -356,6 +356,22 @@ class AxialTurbineMeanLine(BaseComponent):
             for i in range(len(array)):
                 setattr(self.stages[i], key, array[i])
 
+    def _suction_back_radius(self, stage, row):
+        """
+        2026-12-22 (Basile: "Utilise s/e dans Km comme pour le col"): radius of the Aungier K_M
+        term = e of the rear suction surface, as the 1D design (axial_ML_design
+        .suction_back_radius):
+        stage e_S / e_R if given (exported by the design), else pitch / params['s_e_ratio']
+        (scalar or {'S': , 'R': }, default 0.4). Was R_c_S / R_c_R (circular arc of the camber).
+        """
+        e = getattr(stage, 'e_' + row, None)
+        if e is not None:
+            return e
+        s_e = self.params.get('s_e_ratio', 0.4)
+        if isinstance(s_e, dict):
+            s_e = s_e[row]
+        return getattr(stage, 'pitch_' + row)/s_e if s_e > 0 else np.inf
+
     def _snapshot_from_machine(self):
         base_inputs = dict(
             P_su  = float(self.inputs['P_su']),
@@ -538,6 +554,8 @@ class AxialTurbineMeanLine(BaseComponent):
             raise ValueError(f"mode must be 'M_N', 'P_N', or 'P_M'; got {mode!r}")
 
         self.eta_is    = result.get("eta_is",    float("nan"))
+        # 2026-12-22: eta_is_tt is not a map target (nan in the map modes; solve() computes it)
+        self.eta_is_tt = result.get("eta_is_tt", float("nan"))
         self.P_ex_calc = result.get("P_ex_calc", float("nan"))
 
         if self.ex is not None:
@@ -605,7 +623,7 @@ class AxialTurbineMeanLine(BaseComponent):
             0, self.params['D_lw'], self.params['e_blade'],
             stage.h_blade_S, ss[2]['V'],
             stage.M1_S, stage.M2_S, self.params['N_lw'],
-            stage.R_c_S, ss[2]['D'], stage.pitch_S,
+            self._suction_back_radius(stage, 'S'), ss[2]['D'], stage.pitch_S,   # 2026-12-22
             stage.t_blade_S, stage.t_TE_S, vm, v2, 1,
         )
 
@@ -669,7 +687,7 @@ class AxialTurbineMeanLine(BaseComponent):
             self.params['delta_tip'], self.params['D_lw'], self.params['e_blade'],
             stage.h_blade_R, ss[3]['V'],
             stage.M2_R, stage.M3_R, self.params['N_lw'],
-            stage.R_c_R, ss[3]['D'], stage.pitch_R,
+            self._suction_back_radius(stage, 'R'), ss[3]['D'], stage.pitch_R,   # 2026-12-22
             stage.t_blade_R, stage.t_TE_R, vm, w3, 1,
         )
 
@@ -971,6 +989,12 @@ class AxialTurbineMeanLine(BaseComponent):
 
         self.W_dot     = self.inputs['m_dot'] * (hin - hout)
         self.eta_is    = (hin - hout) / (hin - hout_s)
+        # total-to-total (2026-12-22, Basile): outlet total state of the last row,
+        # eta_tt = (h01 - h0out) / (h01 - h0out_s), h0out_s = h(p0out, s01)
+        h0out = self.stages[-1].total_states[2]['H']
+        self.AS.update(CP.PSmass_INPUTS, self.stages[-1].total_states[2]['P'],
+                       self.stages[0].static_states[1]['S'])
+        self.eta_is_tt = (hin - h0out) / (hin - self.AS.hmass())
         self._from_map = False
         self.solved    = True
 
@@ -1041,6 +1065,7 @@ def _eval_point_from_snapshot(m, N, base_inputs, base_params, stage_params):
             RP_calc     = RP_calc,
             W_dot       = float(getattr(turb, 'W_dot', np.nan)),
             eta_is      = float(getattr(turb, 'eta_is', np.nan)),
+            eta_is_tt   = float(getattr(turb, 'eta_is_tt', np.nan)),   # 2026-12-22, not a target
             converged   = True,
             note        = "",
         )

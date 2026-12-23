@@ -31,7 +31,10 @@ def profile_losses(alpha1_pr, alpha2_pr, beta_g, beta1, c, e, mu2, M1_pr, M2_pr,
     mu2        : outlet dynamic viscosity evaluated with static conditions [Pa*s]
     M1_pr      : inlet Mach number in the rotating coordinate system (using w2) [-]
     M2_pr      : outlet Mach number in the rotating coordinate system (using w2) [-]
-    R_c        : suction surface radius of curvature [m]
+    R_c        : suction surface radius of curvature [m]; only in K_M, (s/R_c)^(3 M2' - 0.6).
+                 2026-12-22 (Basile): the LaboThapPy turbines pass e, radius of the rear suction
+                 surface (throat -> trailing edge), as in the Ainley-Mathieson throat (s/e);
+                 Aungier's wording not checked
     rho2       : outlet mass density evaluated with static conditions [kg/m^3]
     s          : blade pitch [m]
     t_max      : blade maximum thickness [m]
@@ -96,7 +99,7 @@ def profile_losses(alpha1_pr, alpha2_pr, beta_g, beta1, c, e, mu2, M1_pr, M2_pr,
     if M2_pr <= 0.6:
         Km = 1
     elif M2_pr <= 1:
-        Km = 1 + (1.65*(M2_pr-0.6) + 240*(M2_pr-0.6)**2)*(s/R_c)**(3*M2_pr - 0.6)
+        Km = 1 + (1.65*(M2_pr-0.6) + 240*(M2_pr-0.6)**4)*(s/R_c)**(3*M2_pr - 0.6)
 #        Km = 1 + (1.65*(M2_pr-0.6) + 240*(M2_pr-0.06)**2)*(s/R_c)**(3*M2_pr - 0.6)
     else:
         Km = 1
@@ -353,7 +356,10 @@ def aungier_loss_model(alpha1_pr, alpha2_pr, beta_g, beta1, c, delta, D_lw, e, h
     P1         : inlet pressure [Pa]
     P2         : outlet pressure [Pa]
     R          : gas constant [J/(mol*K)]
-    R_c        : suction surface radius of curvature [m]
+    R_c        : suction surface radius of curvature [m]; only in K_M, (s/R_c)^(3 M2' - 0.6).
+                 2026-12-22 (Basile): the LaboThapPy turbines pass e, radius of the rear suction
+                 surface (throat -> trailing edge), as in the Ainley-Mathieson throat (s/e);
+                 Aungier's wording not checked
     r_m        : rotor mean radius [m]
     r_seal     : seal radius [m]
     rho2       : outlet mass density evaluated with static conditions [kg/m^3]
