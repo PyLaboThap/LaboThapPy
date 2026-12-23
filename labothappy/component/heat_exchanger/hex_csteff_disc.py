@@ -9,6 +9,7 @@ from labothappy.component.base_component import BaseComponent
 
 import CoolProp.CoolProp as CP
 import numpy as np
+from scipy.optimize import brentq
 
 class HexCstEffDisc(BaseComponent):
     """
@@ -144,6 +145,15 @@ class HexCstEffDisc(BaseComponent):
         # we want DT_pinch = target (e.g. 0 or Pinch_min)
         return self.DT_pinch
 
+    def _find_eta(self, DT, eta_high):
+        """
+        2026-12-23: largest eta below eta_high with a pinch of DT [K]; 0 if there is none. The pinch decreases when eta
+        increases (hot side colder, cold side hotter everywhere), and is below DT at eta_high.
+        """
+        if self.pinch_residual(0.0) <= DT:
+            return 0.0
+        return brentq(lambda eta: self.pinch_residual(eta) - DT, 0.0, eta_high, xtol=1e-9, rtol=1e-12)
+
     def find_Q_dot_max(self):
         # --- External enthalpy-based Q_dot_max ---
         self.AS_H.update(CP.PT_INPUTS, self.su_H.p, self.su_C.T)
@@ -167,26 +177,8 @@ class HexCstEffDisc(BaseComponent):
             self.Q_dot_max = min(self.Q_dot_max_ext, self.Q_dot_max_int)
             return
     
-        # Otherwise, find eta_pinch where DT_pinch ~ 0 using bisection
-        eta_low, eta_high = 0.0, 1.0
-        tol_int = 1e-3
-        max_it = 30
-    
-        for _ in range(max_it):
-            eta_mid = 0.5*(eta_low + eta_high)
-            self.pinch_residual(eta_mid)
-    
-            if self.DT_pinch > tol_int:
-                # pinch OK → can increase eta
-                eta_low = eta_mid
-            else:
-                # pinch too small → decrease eta
-                eta_high = eta_mid
-    
-            if abs(eta_high - eta_low) < 1e-3:
-                break
-    
-        self.eta_pinch = eta_low
+        # Otherwise, find eta_pinch where DT_pinch ~ 0 (2026-12-23: root search, was a bisection stopped at 1e-3)
+        self.eta_pinch = self._find_eta(1e-3, 1.0)
         # one last evaluation at eta_pinch for consistency
         self.pinch_residual(self.eta_pinch)
         self.Q_dot_max_int = self.Q_dot
@@ -294,18 +286,19 @@ class HexCstEffDisc(BaseComponent):
     
                 self.p_hot = np.zeros(self.params['n_disc']+1)
                 self.p_cold = np.zeros(self.params['n_disc']+1)
-                    
-                # Establish pressure drops 
-                DP_h_disc = self.DP_h/self.params['n_disc']
-                DP_c_disc = self.DP_c/self.params['n_disc']
-                
-                self.p_hot[0] = self.su_H.p
-                self.p_cold[0] = self.su_C.p
-                
-                for i in range(self.params['n_disc']):
-                    self.p_hot[i+1] = self.p_hot[i] - DP_h_disc
-                    self.p_cold[i+1] = self.p_cold[i] - DP_c_disc
-                
+
+            # Pressure profiles, at every solve (2026-12-23: were those of the first solve, wrong outlet
+            # pressures when P_su changed)
+            DP_h_disc = self.DP_h/self.params['n_disc']
+            DP_c_disc = self.DP_c/self.params['n_disc']
+
+            self.p_hot[0] = self.su_H.p
+            self.p_cold[0] = self.su_C.p
+
+            for i in range(self.params['n_disc']):
+                self.p_hot[i+1] = self.p_hot[i] - DP_h_disc
+                self.p_cold[i+1] = self.p_cold[i] - DP_c_disc
+
             "Find Q_dot_max"
     
             self.DT_pinch = -1
@@ -314,22 +307,24 @@ class HexCstEffDisc(BaseComponent):
     
             self.DT_pinch = -1
     
+            # 2026-12-23: root search, was eta_max reduced by steps of 0.01 (outlet states not continuous: cycles
+            # oscillating between two steps)
             self.epsilon = self.params['eta_max']
-    
-            while self.DT_pinch <= self.params['Pinch_min']:
+            self.counterflow_discretized(self.epsilon)
+
+            if self.DT_pinch < self.params['Pinch_min']:
+                self.epsilon = self._find_eta(self.params['Pinch_min'], self.epsilon)
+
+                if self.epsilon <= 0:
+                    self.solved = False
+
+                    if self.print_flag:
+                        print("No eta satisfies Pinch_min in HXEffCstDisc")
+
+                    return
+
                 self.counterflow_discretized(self.epsilon)
-    
-                if self.DT_pinch <= self.params['Pinch_min']:
-                    self.epsilon -= 0.01
-                                    
-                    if self.epsilon <= 0:
-                        self.solved = False
-                        
-                        if self.print_flag:
-                            print("No eta satisfies Pinch_min in HXEffCstDisc")
-                            
-                        return
-                    
+
             self.h_C_ex = self.su_C.h + self.Q_dot/self.su_C.m_dot
             self.p_C_ex = self.p_cold[-1]
 

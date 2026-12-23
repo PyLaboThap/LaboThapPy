@@ -61,11 +61,11 @@ def system_RC_parallel(x, input_data):
         if arch == 'REC':
             RC = REC_CO2_TC(
                 HSource, CSource,
-                params['PP_gh'], params['PP_rec'],
-                params['eta_pp'], params['eta_exp'],
-                params['eta_gh'], params['eta_rec'],
-                params['PP_cd'], params['SC_cd'],
-                P_low_guess, P_high, m_dot,
+                Pinch_min_GH = params['PP_gh'], Pinch_min_REC = params['PP_rec'],
+                eta_pp = params['eta_pp'], eta_exp = params['eta_exp'],
+                eta_gh = params['eta_gh'], eta_rec = params['eta_rec'],
+                PP_cd = params['PP_cd'], SC_cd = params['SC_cd'],
+                P_low = P_low_guess, P_high = P_high, m_dot = m_dot,
                 DP_h_rec  = params.get('DP_h_rec',  1.0e5),
                 DP_c_rec  = params.get('DP_c_rec',  2.0e5),
                 DP_h_gh   = params.get('DP_h_gh',   0.5e5),
@@ -76,11 +76,10 @@ def system_RC_parallel(x, input_data):
         elif arch == 'basic':
             RC = basic_CO2_TC(
                 HSource, CSource,
-                params['PP_gh'], params['PP_rec'],
-                params['eta_pp'], params['eta_exp'],
-                params['eta_gh'],
-                params['PP_cd'], params['SC_cd'],
-                P_low_guess, P_high, m_dot,
+                Pinch_min_GH = params['PP_gh'],
+                eta_pp = params['eta_pp'], eta_exp = params['eta_exp'], eta_gh = params['eta_gh'],
+                PP_cd = params['PP_cd'], SC_cd = params['SC_cd'],
+                P_low = P_low_guess, P_high = P_high, m_dot = m_dot,
                 mute_print_flag=1,
             )
         elif arch == "Recomp":
@@ -88,11 +87,11 @@ def system_RC_parallel(x, input_data):
 
             RC = Recomp_CO2_TC(
                 HSource, CSource, 
-                params['PP_gh'], params['PP_rec'], 
-                params['eta_pp'], params['eta_exp'], params['eta_cp'], 
-                params['eta_gh'], params['eta_rec'],
-                params['PP_cd'], params['SC_cd'],
-                P_low_guess, P_high, m_dot, spliter_frac,
+                Pinch_min_GH = params['PP_gh'], Pinch_min_REC = params['PP_rec'],
+                eta_pp = params['eta_pp'], eta_exp = params['eta_exp'], eta_cp = params['eta_cp'],
+                eta_rec = params['eta_rec'], eta_gh = params['eta_gh'],
+                PP_cd = params['PP_cd'], SC_cd = params['SC_cd'],
+                P_low = P_low_guess, P_high = P_high, m_dot = m_dot, spliter_frac = spliter_frac,
                 mute_print_flag=1)
         else:
             return 1000.0
@@ -214,11 +213,11 @@ class CO2RCOptimizer:
         if arch == 'REC':
             self.RC = REC_CO2_TC(
                 HSource, CSource,
-                self.params['PP_gh'], self.params['PP_rec'],
-                self.params['eta_pp'], self.params['eta_exp'],
-                self.params['eta_gh'], self.params['eta_rec'],
-                self.params['PP_cd'], self.params['SC_cd'],
-                P_low_guess, self.it_var['P_high'], self.it_var['mdot'],
+                Pinch_min_GH = self.params['PP_gh'], Pinch_min_REC = self.params['PP_rec'],
+                eta_pp = self.params['eta_pp'], eta_exp = self.params['eta_exp'],
+                eta_gh = self.params['eta_gh'], eta_rec = self.params['eta_rec'],
+                PP_cd = self.params['PP_cd'], SC_cd = self.params['SC_cd'],
+                P_low = P_low_guess, P_high = self.it_var['P_high'], m_dot = self.it_var['mdot'],
                 DP_h_rec  = self.params.get('DP_h_rec',  1.0e5),
                 DP_c_rec  = self.params.get('DP_c_rec',  2.0e5),
                 DP_h_gh   = self.params.get('DP_h_gh',   0.5e5),
@@ -229,21 +228,20 @@ class CO2RCOptimizer:
         elif arch == 'basic':
             self.RC = basic_CO2_TC(
                 HSource, CSource,
-                self.params['PP_gh'], self.params['PP_rec'],
-                self.params['eta_pp'], self.params['eta_exp'],
-                self.params['eta_gh'],
-                self.params['PP_cd'], self.params['SC_cd'],
-                P_low_guess, self.it_var['P_high'], self.it_var['mdot'],
+                Pinch_min_GH = self.params['PP_gh'],
+                eta_pp = self.params['eta_pp'], eta_exp = self.params['eta_exp'], eta_gh = self.params['eta_gh'],
+                PP_cd = self.params['PP_cd'], SC_cd = self.params['SC_cd'],
+                P_low = P_low_guess, P_high = self.it_var['P_high'], m_dot = self.it_var['mdot'],
                 mute_print_flag=1,
             )
         elif arch == 'Recomp':
             self.RC = Recomp_CO2_TC(
                 HSource, CSource, 
-                self.params['PP_gh'], self.params['PP_rec'], 
-                self.params['eta_pp'], self.params['eta_exp'], self.params['eta_cp'], 
-                self.params['eta_gh'], self.params['eta_rec'],
-                self.params['PP_cd'], self.params['SC_cd'],
-                P_low_guess, self.it_var['P_high'], self.it_var['mdot'], self.it_var['spliter_frac'],
+                Pinch_min_GH = self.params['PP_gh'], Pinch_min_REC = self.params['PP_rec'],
+                eta_pp = self.params['eta_pp'], eta_exp = self.params['eta_exp'], eta_cp = self.params['eta_cp'],
+                eta_rec = self.params['eta_rec'], eta_gh = self.params['eta_gh'],
+                PP_cd = self.params['PP_cd'], SC_cd = self.params['SC_cd'],
+                P_low = P_low_guess, P_high = self.it_var['P_high'], m_dot = self.it_var['mdot'], spliter_frac = self.it_var['spliter_frac'],
                 mute_print_flag=1)
         else:
             raise ValueError("'RC_ARCH' parameter shall be either 'basic', 'REC', 'Recomp")

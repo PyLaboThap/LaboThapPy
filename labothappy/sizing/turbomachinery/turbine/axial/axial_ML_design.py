@@ -1141,6 +1141,42 @@ class AxialTurbineMeanLineDesign(object):
 
         return np.array([hout, pout_calc])*1e-5 # return (p_static_out - pout_calc)**2 + (h_static_out - hout)**2
 
+    def choking_margin(self, verbose=True):
+        """
+        Choking margin of the final design (2026-12-23): the design is given to the off-design model
+        (component/expander), with the largest mass flow of each repeating row for its inlet state at the design
+        point, and of the whole turbine (fixed inlet total state and speed; smaller, since the density at the
+        last rows falls when the flow rises). Method: Anderson et al. 2024, J. Turbomach. 147(4) 041002.
+        Returns dict(turbine = m_max / mdot, choked_row, rows = [dict(stage, row, margin = m_max / mdot, M, M_crit,
+        where)]).
+        """
+        t = AxialTurbineMeanLine(self.fluid)
+        t.set_inputs(m_dot=self.inputs['mdot'], P_su=self.inputs['p0_su'], T_su=self.inputs['T0_su'],
+                     N_rot=self.omega_rads*60/(2*np.pi), P_ex=self.inputs['p_ex'], fluid=self.fluid)
+        t.set_parameters(r_m=self.r_m, nStages=self.nStages, damping=self.params.get('damping', 0.3),
+                         **{k: self.params[k] for k in ('delta_tip', 'N_lw', 'D_lw', 'e_blade')})
+        names = [f"{n}_{r}" for r in 'SR' for n in ('h_blade', 'chord', 'pitch', 'o', 't_TE', 't_blade', 'e')]
+        names += ['xhi_S1', 'xhi_S2', 'xhi_R1', 'xhi_R2']
+        t.set_stage_parameters(**{n: [getattr(st, n, None) for st in self.stages] for n in names})
+        t.check_calculable()
+        t.check_parametrized()
+        t.solve(map_case=True)
+        rows = []
+        for k in range(int(self.nStages)):
+            for r, name in (('S', 'M2_S'), ('R', 'M3_R')):
+                M = getattr(t.stages[k], name)
+                limit = t.row_choking(k, r)
+                rows.append(dict(stage=k+1, row=r, margin=limit['m_dot']/self.inputs['mdot'], M=M,
+                                 M_crit=limit['M'], where=limit['where']))
+        m_max, error = t.max_mass_flow()
+        out = dict(turbine=m_max/self.inputs['mdot'], choked_row=f"{error.row}{error.stage}", rows=rows)
+        if verbose:
+            low = min(rows, key=lambda x: x['margin'])
+            print(f"Choking : turbine at {100*out['turbine']:.1f} % of the design mass flow (row {out['choked_row']}); "
+                  f"smallest row margin {100*low['margin']:.0f} % ({low['row']}{low['stage']}, M = {low['M']:.2f}, "
+                  f"critical M = {low['M_crit']:.2f})")
+        return out
+
     def max_Mach(self):
         """
         Largest Mach number of the design (2026-12-16h, Basile: "Disqualifie les designs avec M > 0.9
@@ -2081,6 +2117,7 @@ class AxialTurbineMeanLineDesign(object):
             print(f"Turbine number of stage : {self.nStages} [-]")
             print(f"Turbine total-to-static efficiency : {self.eta_is} [-]")
             print(f"Turbine Generation : {self.W_dot} [W]")
+            self.choking_margin()   # 2026-12-23
             
         return best_pos
 
@@ -2243,6 +2280,7 @@ class AxialTurbineMeanLineDesign(object):
             print(f"Omega: {round(self.params['Omega'])} [RPM]")
             print(f"eta_is: {round(self.eta_is,3)} [-]")
             print(f"W_dot : {round(self.W_dot,2)} [W]")
+            self.choking_margin()   # 2026-12-23
         return best_pos
 
 #%%

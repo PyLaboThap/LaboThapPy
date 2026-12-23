@@ -576,9 +576,10 @@ if __name__ == "__main__":
                 # spliter_frac = spliter_fracs[i]
                 # P_high = P_high_vec[j]
 
-        CO2_TC = Recomp_CO2_TC(HSource, CSource, Pinch_min_GH, Pinch_min_REC, eta_is_pp, eta_is_exp, 
-                                eta_is_cp, eta_gh, eta_rec, PPTD_cd, SC_cd, P_low_guess, 150*1e5, 
-                                m_dot, spliter_frac = 0.5, mute_print_flag=0)
+        CO2_TC = Recomp_CO2_TC(HSource, CSource, Pinch_min_GH = Pinch_min_GH, Pinch_min_REC = Pinch_min_REC,
+                                eta_pp = eta_is_pp, eta_exp = eta_is_exp, eta_cp = eta_is_cp, eta_rec = eta_rec, eta_gh = eta_gh,
+                                PP_cd = PPTD_cd, SC_cd = SC_cd, P_low = P_low_guess, P_high = 150*1e5,
+                                m_dot = m_dot, spliter_frac = 0.5, mute_print_flag=0)
                 
         CO2_TC.solve(method = 'wegstein', max_iter=100)
 
@@ -652,9 +653,10 @@ if __name__ == "__main__":
         #  'mdot_HS': 38.305712021488546,
         #  'mdot': 30.526725090894885,
         
-        CO2_TC = Recomp_CO2_TC_1_recup(HSource, CSource, Pinch_min_GH, Pinch_min_REC, eta_is_pp, eta_is_exp, 
-                                eta_is_cp, eta_gh, eta_rec, PPTD_cd, SC_cd, P_low_guess, P_high, 
-                                m_dot, spliter_frac=spliter_frac, DP_h_gh=DP_h_gh, DP_c_gh=DP_c_gh, DP_h_cond=DP_h_cond,
+        CO2_TC = Recomp_CO2_TC_1_recup(HSource, CSource, Pinch_min_GH = Pinch_min_GH, Pinch_min_REC = Pinch_min_REC,
+                                eta_pp = eta_is_pp, eta_exp = eta_is_exp, eta_cp = eta_is_cp, eta_rec = eta_rec, eta_gh = eta_gh,
+                                PP_cd = PPTD_cd, SC_cd = SC_cd, P_low = P_low_guess, P_high = P_high,
+                                m_dot = m_dot, spliter_frac = spliter_frac, DP_h_gh=DP_h_gh, DP_c_gh=DP_c_gh, DP_h_cond=DP_h_cond,
                                 DP_c_cond=DP_c_cond, DP_h_rec=DP_h_rec, DP_c_rec=DP_c_rec, mute_print_flag=0)
                 
                 
@@ -729,9 +731,10 @@ if __name__ == "__main__":
                 spliter_frac = spliter_fracs[i]
                 P_high = P_high_vec[j]
 
-                CO2_TC = Recomp_CO2_TC_1_recup(HSource, CSource, Pinch_min_GH, Pinch_min_REC, eta_is_pp, eta_is_exp, 
-                                        eta_is_cp, eta_gh, eta_rec, PPTD_cd, SC_cd, P_low_guess, P_high, 
-                                        m_dot, spliter_frac=spliter_frac, DP_h_gh=DP_h_gh, DP_c_gh=DP_c_gh, DP_h_cond=DP_h_cond,
+                CO2_TC = Recomp_CO2_TC_1_recup(HSource, CSource, Pinch_min_GH = Pinch_min_GH, Pinch_min_REC = Pinch_min_REC,
+                                        eta_pp = eta_is_pp, eta_exp = eta_is_exp, eta_cp = eta_is_cp, eta_rec = eta_rec, eta_gh = eta_gh,
+                                        PP_cd = PPTD_cd, SC_cd = SC_cd, P_low = P_low_guess, P_high = P_high,
+                                        m_dot = m_dot, spliter_frac = spliter_frac, DP_h_gh=DP_h_gh, DP_c_gh=DP_c_gh, DP_h_cond=DP_h_cond,
                                         DP_c_cond=DP_c_cond, DP_h_rec=DP_h_rec, DP_c_rec=DP_c_rec, mute_print_flag=1)
                         
                 CO2_TC.solve(method = 'wegstein', max_iter=50)

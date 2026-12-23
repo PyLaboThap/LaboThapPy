@@ -18,7 +18,16 @@ if __name__ == "__main__":
     solve_type    = "map"   # "map" or "mean_line"
     map_mode      = "P_N"   # "M_N", "P_N", or "P_M"
     case_study    = "TCO2_ORC"
-    map_generation = False
+    map_generation = True
+
+    # Map at several inlet states (2026-12-23): 1 + n levels between -range and +range around P_su, T_su of the inputs.
+    # inlet_map = False: map at the inlet state of the inputs only (former file).
+    inlet_map   = True
+    P_su_range  = 0.20      # [-] of P_su
+    T_su_range  = 0.20      # [-] of T_su in deg C
+    n_P_su      = 3         # number of P_su levels
+    n_T_su      = 5         # number of T_su levels
+    n_m, n_N    = (15, 10) if inlet_map else (30, 30)   # mass flows and speeds of each map
 
     # -------------------------------------------------------------------------
     # Operating point — set all three so any mode can pick what it needs
@@ -169,17 +178,24 @@ if __name__ == "__main__":
     # Map file: folder turbine_map next to this example (created if missing), one file per case study
     MAP_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "turbine_map")
     os.makedirs(MAP_FOLDER, exist_ok=True)
-    MAP_SAVE_PATH = os.path.join(MAP_FOLDER, f"turb_map_{case_study}.parquet")
+    MAP_SAVE_PATH = os.path.join(MAP_FOLDER, f"turb_map_{case_study}{'_inlet' if inlet_map else ''}.parquet")
     
     # -------------------------------------------------------------------------
     # Map generation (optional)
     # -------------------------------------------------------------------------
     if map_generation:
+        P_su_levels = T_su_levels = None
+        if inlet_map:
+            P_su_0, T_su_0 = Turb_OD.inputs['P_su'], Turb_OD.inputs['T_su'] - 273.15
+            P_su_levels = P_su_0*np.linspace(1 - P_su_range, 1 + P_su_range, n_P_su)
+            T_su_levels = T_su_0*np.linspace(1 - T_su_range, 1 + T_su_range, n_T_su) + 273.15
         df_map = generate_map_processes(
             Turb_OD,
-            m_grid      = np.linspace(0.6*Turb_OD.params['mdot_rated'], 1.4*Turb_OD.params['mdot_rated'], 30),
-            N_grid      = np.linspace(0.3*Turb_OD.params['N_rot_rated'], 1.5*Turb_OD.params['N_rot_rated'], 30),
+            m_grid      = np.linspace(0.6*Turb_OD.params['mdot_rated'], 1.4*Turb_OD.params['mdot_rated'], n_m),
+            N_grid      = np.linspace(0.3*Turb_OD.params['N_rot_rated'], 1.5*Turb_OD.params['N_rot_rated'], n_N),
             max_workers = -2,
+            P_su_levels = P_su_levels,
+            T_su_levels = T_su_levels,
         )
     
         Turb_OD.save_map_df(MAP_SAVE_PATH, df_map)
@@ -188,6 +204,12 @@ if __name__ == "__main__":
         assert len(df_reloaded) == len(df_map), "Row count mismatch after reload!"
         print(f"[check] DataFrame round-trip OK  ({len(df_reloaded)} rows)")
     
+        if inlet_map:   # figures below: the level closest to the inlet state of the inputs
+            level = lambda c, v: df_map[c] == min(df_map[c].unique(), key=lambda q: abs(q - v))
+            df_map = df_map[level("P_su", Turb_OD.inputs['P_su']) & level("T_su", Turb_OD.inputs['T_su'])].reset_index(drop=True)
+            df_reloaded = df_map
+            Turb_OD.load_map(df_map)
+
         df_ok = df_reloaded[df_reloaded["converged"] == True].dropna(
             subset=["W_dot", "eta_is", "P_ex_calc"]
         )
@@ -372,6 +394,8 @@ if __name__ == "__main__":
             print(f"[P_M] m_dot={m_dot_op:.3f} kg/s | P_ex={P_ex_op/1e5:.3f} bar")
             print(f"  → N_rot = {Turb_OD.inputs['N_rot']:.2f} RPM")
 
+        if Turb_OD.map_outside or Turb_OD.flow_limit:
+            print(f"  outside the map: {Turb_OD.map_outside}, flow limit: {Turb_OD.flow_limit or 'none'}")
         print(f"  W_dot   = {Turb_OD.W_dot/1e6:.3f} MW")
         print(f"  eta_is  = {Turb_OD.eta_is:.4f}")
 

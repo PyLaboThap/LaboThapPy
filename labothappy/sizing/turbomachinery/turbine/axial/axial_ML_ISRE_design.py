@@ -43,8 +43,8 @@ l'equilibre radial ISRE avec le calcul des geometries".
   (HEOS), Mach numbers, and the mass flow of the vortex law int(rho vm 2 pi r dr) / mdot of every row outlet (the
   blade height is the mean-line one, A = mdot / (rho_m vm_m) = 2 pi r_m h: the ratio shows the error of this
   height for the spanwise flow; it is reported, not corrected).
-- Blade sections (compute_blade_geometry): Pritchard (ASME 85-GT-219) for the
-  stators and rotors, NACA 65 for the de-swirl stator (design point of RM L51G31, or Lieblein's reference point of
+- Blade sections (compute_blade_geometry): Bezier curves (Agromayor et al. 2021; default since 2026-12-23) or
+  Pritchard (ASME 85-GT-219), params['blade_profile'], for the stators and rotors, NACA 65 for the de-swirl stator (design point of RM L51G31, or Lieblein's reference point of
   NASA SP-36 when the inlet angle is outside RM L51G31), stacked in 3D.
 """
 
@@ -57,7 +57,7 @@ import matplotlib.pyplot as plt
 
 from labothappy.sizing.turbomachinery.turbine.axial.axial_ML_design import (
     AxialTurbineMeanLineDesign as AxialTurbineMeanLine1D)
-from labothappy.correlations.turbomachinery.blade_geometry import (pritchard_section_chord,
+from labothappy.correlations.turbomachinery.blade_geometry import (bezier_row, pritchard_section_chord,
     pritchard_section_chord_tmax, mirror, edge_radius_from_blockage, naca65_design, naca65_cascade_section,
     lieblein_design, stack_sections)
 
@@ -238,6 +238,65 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
 
     # ---------------- blade sections -------------------------------------------------------------------------------
 
+    def _bezier_sections(self, name, radii, N_B, chord, t_max_c, ang_in, ang_out, M_out, t_TE, n_points,
+                         start=None):
+        """
+        2026-12-23 (Basile: "des courbes de bezier plutot que Pritchard"): Bezier sections of a
+        stator / rotor on its radii (blade_geometry/bezier.py, Agromayor et al. 2021).
+        Imposed: chord, t_max / chord (stress check), throat o = s sin(beta_g) of the 1D model
+        (gauging_angle_salah with s/e = params['s_e_ratio']), metal angles (inlet: flow angle;
+        outlet: o = s cos(beta_out) - 2 R_TE as for Pritchard), R_LE, R_TE. Solved: stagger and
+        thickness scale. The unguided turning zeta is a result (entry 'zeta', zeta_rule 'result').
+        Shape constant on the span, params['blade_bezier_shape'] (value, or dict S / R):
+          'fit' (default): fitted for the smoothest curvature, starting from the shape 'start' (same
+          row of the previous stage, given by compute_blade_geometry);
+          'fixed': SHAPE_FIXED of bezier.py, no fit (about 5 times faster, curvature slightly less smooth);
+          6 or 10 numbers: imposed shape.
+        Returns one (section or None, dict of the entry values, error or None) per radius.
+        """
+        p = self.params
+
+        def get(key, default=None):
+            v = p.get(key, default)
+            return v[name] if isinstance(v, dict) else v
+        rows, values = [], []
+        for r, a_in, a_out, M in zip(radii, ang_in, ang_out, M_out):
+            s = 2*np.pi*r/N_B
+            bg = self.gauging_angle_salah(a_out, M, s, self.suction_back_radius(s, name), name)
+            o = s*abs(np.sin(bg))
+            cos_metal = (o + t_TE)/s   # o = s cos(beta_out) - 2 R_TE
+            if not 0 < cos_metal < 1:
+                values.append((None, f"metal exit angle undefined: (o + t_TE) / s = {cos_metal:.3f}"))
+                continue
+            b_out = np.sign(a_out)*np.degrees(np.arccos(cos_metal))
+            b_in = np.degrees(a_in)
+            mirrored = bool(b_in < b_out)
+            bi, bo = (-b_in, -b_out) if mirrored else (b_in, b_out)
+            if 'blade_LE_blockage' in p:
+                R_LE = edge_radius_from_blockage(get('blade_LE_blockage'), r, N_B, bi)
+            else:
+                R_LE = get('blade_LE_tmax', 0.4)*t_max_c*chord
+            rows.append(dict(chord=chord, t_max_c=t_max_c, pitch=s, throat=o, beta_in=bi,
+                             beta_out=bo, R_LE=R_LE, R_TE=t_TE/2))
+            values.append((dict(throat=o, beta_out=b_out, deviation=np.degrees(a_out) - b_out,
+                                mirrored=mirrored, R_LE=R_LE, zeta_rule='result'), None))
+        built = []
+        if rows:
+            shape = get('blade_bezier_shape', 'fit')
+            if isinstance(shape, str) and shape == 'fit':
+                shape = None
+            built = bezier_row(rows, shape=shape, n_points=4*n_points + 1, start=start)[0]
+        built = iter(built)
+        out = []
+        for entry, error in values:
+            sec = next(built) if error is None else None
+            if isinstance(sec, Exception):
+                sec, error = None, f"ValueError: {sec}"
+            if sec is not None:
+                entry['zeta'] = sec['zeta']
+            out.append((sec, entry or {}, error))
+        return out
+
     def _section_o_zeta(self, name, r, N_B, chord, t_max_c, a_in, a_out, M_out, t_TE, n_points):
         """
         2026-12-22 (Basile: "garde la 1"): Pritchard section of a stator / rotor at radius r,
@@ -336,7 +395,11 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
         Blade sections of the final design on the radii of compute_spanwise (called here); results in
         self.blade_geometry = {'stages': [{'S', 'R', 'S_3D', 'R_3D'}], 'deswirl', 'deswirl_3D'}.
 
-        Stators and rotors: eleven-parameter airfoil of Pritchard (ASME 85-GT-219, 1985) on the cylinder of radius r:
+        Stators and rotors, params['blade_profile'] (2026-12-23):
+          'bezier' (default): Bezier curves, see _bezier_sections; the throat, metal angles, chord, t_max and
+          R_LE = params['blade_LE_tmax'] * t_max (default 0.4) are defined as below, but the unguided turning is a
+          result: blade_unguided_turning, blade_wedge_in and blade_match_t_max are not used;
+          'pritchard': eleven-parameter airfoil of Pritchard (ASME 85-GT-219, 1985) on the cylinder of radius r:
           - N_B: blade count of the row (mean line, rounded); pitch s = 2 pi r / N_B; chord: mean-line chord of the
             row (constant along the span);
           - inlet blade angle = inlet flow angle at r (zero incidence): stator alpha, rotor beta (relative);
@@ -378,9 +441,18 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
         p = self.params
         get = lambda key, row, default=None: (p.get(key, default)[row] if isinstance(p.get(key, default), dict)
                                               else p.get(key, default))
+        profile = p.get('blade_profile', 'bezier')
+        if profile not in ('bezier', 'pritchard'):
+            raise ValueError(f"params['blade_profile'] = {profile!r}: 'bezier' or 'pritchard'")
+        if profile == 'bezier':
+            unused = [k for k in ('blade_unguided_turning', 'blade_wedge_in', 'blade_match_t_max') if k in p]
+            if unused:
+                warnings.warn(f"compute_blade_geometry: {', '.join(unused)} not used by blade_profile = 'bezier' "
+                              "(only by 'pritchard')", stacklevel=2)
         rows = self.compute_spanwise(n_span)
         geo = {'stages': [dict() for _ in self.stages[:-1]], 'deswirl': None}
         n_infl = 0
+        last_shape = {}   # 2026-12-23: Bezier shape of the last stator / rotor, start of the next fit
 
         for row in rows:
             st, name = row['stage_obj'], row['row']
@@ -435,12 +507,26 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
                 N_B, chord, t_TE = int(round(st.n_blade_R)), st.chord_R, st.t_TE_R
                 t_max_c = st.t_blade_R/st.chord_R
                 ang_in, ang_out, M_out = I['beta'], O['beta'], O['M']
+            if profile == 'bezier':
+                bezier = self._bezier_sections(name, row['r'], N_B, chord, t_max_c, ang_in, ang_out, M_out,
+                                               t_TE, n_points, start=last_shape.get(name))
+                for sec, _, _ in bezier:
+                    if sec is not None and len(sec['shape']) == 6:
+                        last_shape[name] = sec['shape']
             for i, r in enumerate(row['r']):
                 s_i = 2*np.pi*r/N_B
                 a_in, a_out = ang_in[i], ang_out[i]
                 entry = dict(r=r, N_B=N_B, chord=chord, R_TE=t_TE/2, beta_in=np.degrees(a_in),
                              beta_out_flow=np.degrees(a_out), M_out=M_out[i],
                              t_max_c_stress=t_max_c, section=None, error=None)
+                if profile == 'bezier':
+                    sec, entry_geo, entry['error'] = bezier[i]
+                    entry.update(entry_geo)
+                    if sec is not None:
+                        entry['section'] = mirror(sec) if entry['mirrored'] else sec
+                        n_infl += sec['ps_inflection'] or sec['ss_inflection']
+                    sections.append(entry)
+                    continue
                 try:
                     sec, entry_geo = self._section_o_zeta(name, r, N_B, chord, t_max_c, a_in, a_out,
                                                           M_out[i], t_TE, n_points)
@@ -453,7 +539,10 @@ class AxialTurbineISREDesign(AxialTurbineMeanLine1D):
                 sections.append(entry)
             geo['stages'][row['stage']][name] = sections
 
-        if n_infl:   # 2026-12-22: Pritchard's PS inflection check (listing), one warning per call
+        if n_infl and profile == 'bezier':
+            warnings.warn(f"compute_blade_geometry: {n_infl} Bezier sections with an inflection of the suction "
+                          "side or more than one concave zone on the pressure side")
+        elif n_infl:   # 2026-12-22: Pritchard's PS inflection check (listing), one warning per call
             warnings.warn(f"compute_blade_geometry: {n_infl} blade sections with a "
                           "pressure-surface inflection (circle + cubics LE; starting "
                           "geometry, not optimised)")
@@ -602,10 +691,11 @@ if __name__ == "__main__":
     Turb.set_parameters(
         n_span = 10, # [-] : radii from hub to tip (feasibility check and blade sections)
         R_hub_min = 0.0, # [-] : smallest rotor hub reaction
-        # Blade sections (Pritchard 1985), 2026-12-22: LE = design choices (no source value):
-        # inlet half-wedge 20 deg, R_LE = 0.4 t_max; throat and unguided turning solved
-        # (throat correlation + curvature continuity, see _section_o_zeta)
-        blade_wedge_in = 20.0, # [deg]
+        # Blade sections, 2026-12-23: 'bezier' (stagger solved for the throat, unguided turning = result)
+        # or 'pritchard' (then also blade_wedge_in = 20.0 deg, inlet HALF wedge). LE radius = design
+        # choice (no source value)
+        blade_profile = 'bezier',
+        blade_bezier_shape = 'fit', # 'fit' (default), 'fixed' (faster) or 6 / 10 numbers
         blade_LE_tmax = 0.4, # [-] : R_LE / t_max
         # De-swirl stator: 'auto' = RM L51G31 if inside its data, else Lieblein (NASA SP-36) for the whole row
         deswirl_method = 'auto',

@@ -457,7 +457,7 @@ if __name__ == "__main__":   # G51 (2026-12-14): the script runs only when execu
             psi = 1, # [-]
             phi = 0.6, # [-]
             R = 0.5, # [-]
-            Mmax = 0.8 # [-]
+            Mmax = 0.4 # [-]
             )
     
         Turb.set_parameters(

@@ -82,7 +82,14 @@ class BaseComponent:
         self.print_flag = 1
 
     def set_inputs(self, **kwargs):
-        """Set inputs directly through a dictionary and update connector properties."""
+        """
+        Set inputs directly through a dictionary and update connector properties.
+
+        2026-12-23: only the inputs given here are applied to the connectors. Before, all self.inputs were applied again,
+        with the h, x, T copied there by sync_inputs: after a change of P_su or T_su the old enthalpy came back.
+        State of a connector: the variables given; one variable given alone goes with the pressure (T, h or x), or with
+        the variable the connector already has (P).
+        """
         self.inputs.update(kwargs)
 
         # Define mappings from input keys to methods
@@ -98,6 +105,7 @@ class BaseComponent:
             # su_1 connector inputs
             'fluid_su_1': lambda val: self.su_1.set_fluid(val),
             'T_su_1':    lambda val: self.su_1.set_T(val),
+            'x_su_1':    lambda val: self.su_1.set_x(val),
             'h_su_1':    lambda val: self.su_1.set_h(val),
             'P_su_1':    lambda val: self.su_1.set_p(val),
             'm_dot_su_1': lambda val: self.su_1.set_m_dot(val),
@@ -105,6 +113,7 @@ class BaseComponent:
             # su_2 connector inputs
             'fluid_su_2': lambda val: self.su_2.set_fluid(val),
             'T_su_2':    lambda val: self.su_2.set_T(val),
+            'x_su_2':    lambda val: self.su_2.set_x(val),
             'h_su_2':    lambda val: self.su_2.set_h(val),
             'P_su_2':    lambda val: self.su_2.set_p(val),
             'm_dot_su_2': lambda val: self.su_2.set_m_dot(val),
@@ -112,6 +121,7 @@ class BaseComponent:
             # su_H connector inputs
             'fluid_H': lambda val: self.su_H.set_fluid(val),
             'T_su_H':    lambda val: self.su_H.set_T(val),
+            'x_su_H':    lambda val: self.su_H.set_x(val),
             'h_su_H':    lambda val: self.su_H.set_h(val),
             'P_su_H':    lambda val: self.su_H.set_p(val),
             'm_dot_H':   lambda val: self.su_H.set_m_dot(val),
@@ -119,6 +129,7 @@ class BaseComponent:
             # su_C connector inputs
             'fluid_C': lambda val: self.su_C.set_fluid(val),
             'T_su_C':    lambda val: self.su_C.set_T(val),
+            'x_su_C':    lambda val: self.su_C.set_x(val),
             'h_su_C':    lambda val: self.su_C.set_h(val),
             'P_su_C':    lambda val: self.su_C.set_p(val),
             'm_dot_C':   lambda val: self.su_C.set_m_dot(val),
@@ -164,9 +175,25 @@ class BaseComponent:
             'v_wind':    lambda val:val,
         }
 
+        given = dict(kwargs)
+        ports = ('su', 'su_1', 'su_2', 'su_H', 'su_C', 'ex', 'ex_1', 'ex_2', 'ex_H', 'ex_C')
+        for port in ports:
+            connector = getattr(self, port, None)
+            state     = [v for v in 'PThx' if given.get(f"{v}_{port}") is not None]
+            if connector is None or not state:
+                continue
+            if len(state) > 2:                     # state given twice: P and h (or T) are enough
+                keep = ['P', 'h' if 'h' in state else 'T'] if 'P' in state else state[:2]
+                for v in set(state) - set(keep):
+                    given.pop(f"{v}_{port}")
+            elif len(state) == 1 and state != ['P']:
+                known = [v[0] for v in connector.variables_input]
+                if 'P' in known and {'T': 'T', 'h': 'H', 'x': 'Q'}[state[0]] not in known:
+                    connector.set_p(connector.p)   # the connector keeps the variable set last: the pressure
+
         unknown_keys = []  # To collect any keys that do not match the input methods
 
-        for key, value in self.inputs.items():
+        for key, value in given.items():
             method = input_methods.get(key)
             if method:
                 try:
@@ -176,6 +203,14 @@ class BaseComponent:
                     pass  # Replace with logging if desired
             else:
                 unknown_keys.append(key)
+
+        # self.inputs in agreement with the state of the connectors
+        for port in ports:
+            connector = getattr(self, port, None)
+            for v, name in (('P', 'p'), ('T', 'T'), ('h', 'h'), ('x', 'x')):
+                key = f"{v}_{port}"
+                if connector is not None and key in self.inputs and getattr(connector, name, None) is not None:
+                    self.inputs[key] = getattr(connector, name)
 
         if unknown_keys:
             raise ValueError(f"Unrecognized input keys: {', '.join(unknown_keys)}")
