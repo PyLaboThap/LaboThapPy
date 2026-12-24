@@ -1,522 +1,570 @@
+"""
+Radial (centrifugal) compressor, mean-line model: impeller + vaneless diffuser (2026-12-24 rewrite).
+
+Model of Meroni et al., Applied Energy 232 (2018) 139-156, reproduced in Meroni A, PhD thesis, DTU 2018 (DCAMM S251),
+ch. 4.2 (eq. 4.3-4.17, 4.24-4.27) and Appendix C (losses, slip). Losses: correlations/turbomachinery/loss_models/
+radial_compressor_losses.py.
+
+Stations: 0 total inlet, 1 impeller inlet (RMS radius, upstream of the blades), th inducer throat, 2 impeller exit,
+3 vaneless diffuser exit (= vane leading edge when a vaned diffuser follows), 4 vaned diffuser throat, 5 vane exit. Angles in rad from the meridional direction, magnitudes (backsweep beta2b > 0).
+The same equations are used by the sizing model (sizing/turbomachinery/compressor/radial/sizing_1D).
+"""
+
 from labothappy.component.base_component import BaseComponent
 from labothappy.connector.mass_connector import MassConnector
 from labothappy.connector.work_connector import WorkConnector
+from labothappy.correlations.turbomachinery.loss_models import radial_compressor_losses as losses
 
-from labothappy.correlations.turbomachinery.loss_models.radial_compressor_losses import radial_compressor_rotor_losses, radial_compressor_stator_losses
+from scipy.integrate import solve_ivp
+from scipy.optimize import brentq
 
-from CoolProp.CoolProp import PropsSI
 import CoolProp.CoolProp as CP
 import numpy as np
-from scipy.optimize import minimize, brentq
+
+
+class CompressorChokedError(ValueError):
+    """The row ('inducer' / 'impeller exit') cannot pass the mass flow."""
+
+    def __init__(self, row, m_dot):
+        self.row, self.m_dot = row, m_dot
+        super().__init__(f"{row} choked: cannot pass {m_dot:.4g} kg/s")
+
 
 class CompressorRadialMeanLine(BaseComponent):
     """
-    **Component**: Compressor
+    Radial compressor, impeller + vaneless diffuser (+ optional vaned diffuser), mean line.
 
-    **Model**: Constant isentropic efficiency
+    Inputs : P_su [Pa], T_su [K] (TOTAL inlet state), N_rot [rpm], m_dot [kg/s], fluid.
+    Result : P_ex = static pressure at the diffuser exit (station 3, or 5 with vanes) [Pa], h_ex = total enthalpy [J/kg],
+             W_dot [W], eta_is (total-to-static), eta_is_tt.
 
-    **Descritpion**:
-
-        This model determines the exhaust specific enthalpy and the exhaust temperature of a compressor. This model can be used for on-design models of systems.
-
-    **Assumptions**:
-
-        - Steady-state operation.
-        - Isentropic efficiency stays constant for all the conditions.
-
-    **Connectors**:
-
-        su (MassConnector): Mass connector for the suction side.
-
-        ex (MassConnector): Mass connector for the exhaust side.
-
-        W (WorkConnector): Work connector for the mechanical work.
-
-    **Parameters**:
-
-        eta_is: Isentropic efficiency. [-]
-
-    **Inputs**:
-
-        P_su: Suction side pressure. [Pa]
-
-        T_su: Suction side temperature. [K]
-
-        P_ex: Exhaust side pressure. [Pa]
-
-        fluid: Working fluid. [-]
-
-        m_dot: Mass flow rate of working fluid. [kg/s]
-
-    **Ouputs**:
-
-        h_ex: Exhaust side specific enthalpy. [J/kg] 
-
-        T_ex: Exhaust side temperature. [K]
+    Parameters (geometry, SI, angles in rad from meridional, magnitudes):
+      r1s, r1h      : impeller inlet shroud and hub radii [m]
+      r2, b2        : impeller exit radius and blade height [m]
+      L_z           : impeller axial length [m]
+      Z_full        : number of full blades [-];  Z_splitter (default 0), LR_splitter (length ratio, default 0)
+      beta1bs, beta1bh, beta2b : blade angles at the inlet shroud, inlet hub and exit [rad]
+      t_b1, t_b2    : blade thickness at the inlet and exit [m]
+      eps_a, eps_r, eps_b : axial, radial and backface clearances [m]
+      k_s           : surface roughness [m]
+      r3, b3        : vaneless diffuser exit radius and width [m]
+      Vaned diffuser (optional, present when Z_vd is given; eq. 4.18-4.23, C.17-C.20):
+      Z_vd          : number of vanes [-]
+      alpha3b, alpha5b : vane inlet and exit angles from the radial direction [rad]
+      o4, b4        : throat opening and width [m] (b4 default b3);  o5, b5: exit opening and width [m] (b5 default b4)
+      r5            : vane exit radius [m] (vane leading edge at r3)
+      k_vaneless    : constant of the vaneless friction factor C_f = k (1.8e5/Re)^0.2 (default 0.005, Meroni p. 91;
+                      Japikse range 0.005-0.02). Re = rho2 U2 r2 / mu2, see vaneless_integrate.
     """
 
     def __init__(self):
         super().__init__()
-        self.su = MassConnector() # Mass_connector for the suction side
-        self.ex = MassConnector() # Mass_connector for the exhaust side
+        self.su = MassConnector()
+        self.ex = MassConnector()
         self.W = WorkConnector()
-
-        self._STATE_KEYS = ('H', 'S', 'P', 'D', 'A', 'V')
-
-        self.total_states  = {k: {i: np.nan for i in range(1, 6)} for k in self._STATE_KEYS}
-        self.static_states  = {k: {i: np.nan for i in range(1, 6)} for k in self._STATE_KEYS}
-
-        # Velocity Triangle Data
-        self.Vel_Tri_R = {}
-        self.Vel_Tri_S = {}
-        
+        self.AS = None
+        self.states = {}
+        self.velocities = {}
+        self.losses = {}
 
     def get_required_inputs(self):
-        # Return a list of required inputs
         return ['P_su', 'T_su', 'N_rot', 'fluid', 'm_dot']
 
     def get_required_parameters(self):
-        return []
+        return ['r1s', 'r1h', 'r2', 'b2', 'L_z', 'Z_full', 'beta1bs', 'beta1bh', 'beta2b', 't_b1', 't_b2',
+                'eps_a', 'eps_r', 'eps_b', 'k_s', 'r3', 'b3']
 
-#%%
+    #%% Fluid states
 
-    def update_total_AS(self, CP_INPUTS, input_1, input_2, position):
-        self.AS.update(CP_INPUTS, input_1, input_2)
-        
-        self.total_states['H'][position] = self.AS.hmass()            
-        self.total_states['S'][position] = self.AS.smass()            
-        self.total_states['P'][position] = self.AS.p()            
-        self.total_states['D'][position] = self.AS.rhomass()            
-    
-        try:        
-            self.total_states['A'][position] = self.AS.speed_sound()            
-        except:
-            self.total_states['A'][position] = -1  
-            
-        self.total_states['V'][position] = self.AS.viscosity()            
-        
-        return
-    
-    def update_static_AS(self, CP_INPUTS, input_1, input_2, position):
-        self.AS.update(CP_INPUTS, input_1, input_2)
-        
-        self.static_states['H'][position] = self.AS.hmass()            
-        self.static_states['S'][position] = self.AS.smass()            
-        self.static_states['P'][position] = self.AS.p()            
-        self.static_states['D'][position] = self.AS.rhomass()    
-        
-        try:        
-            self.static_states['A'][position] = self.AS.speed_sound()            
-        except:
-            self.static_states['A'][position] = -1            
-            
-        self.static_states['V'][position] = self.AS.viscosity()            
-    
-        return
+    def set_fluid(self, fluid):
+        if self.AS is None or self.AS.fluid_names()[0].lower() != fluid.lower():
+            self.AS = CP.AbstractState('HEOS', fluid)
 
-#%%
+    def state(self, CP_INPUTS, value_1, value_2):
+        """Updates AS and returns a dict of the state: H, S, P, D, T, A (speed of sound), V (viscosity), Q (quality).
+        Two-phase states (e.g. inducer throat of CO2 compressors near the critical point) are equilibrium mixtures:
+        speed of sound not defined (nan), viscosity of the saturated liquid and vapour weighted by the quality."""
+        self.AS.update(CP_INPUTS, value_1, value_2)
+        result = {'H': self.AS.hmass(), 'S': self.AS.smass(), 'P': self.AS.p(), 'D': self.AS.rhomass(),
+                  'T': self.AS.T(), 'Q': -1.0}
+        if self.AS.phase() == CP.iphase_twophase:
+            quality = self.AS.Q()
+            result['Q'] = quality
+            result['A'] = np.nan
+            mu_liquid = self.AS.saturated_liquid_keyed_output(CP.iviscosity)
+            mu_vapour = self.AS.saturated_vapor_keyed_output(CP.iviscosity)
+            result['V'] = (1 - quality)*mu_liquid + quality*mu_vapour
+        else:
+            result['A'] = self.AS.speed_sound()
+            result['V'] = self.AS.viscosity()
+        return result
 
-    def solve_Rotor(self):
-        
-        # 1) Rotor inlet
-        
-        self.impeller_inlet_blockage = (
-            1 - self.params['n_blade_R'] * self.params['t_b']
-            / (np.pi * self.params['r1'] * 2 * np.sin(np.pi * abs(self.params['xhi1']) / 180))
-        )
-        self.A1_th = np.pi * (self.params['r1s']**2 - self.params['r1h']**2) * self.impeller_inlet_blockage
-        
-        self.params['pitch1'] = pitch1 = 2*np.pi*self.params['r1'] / self.params['n_blade_R']
+    #%% Geometry derived from the parameters
 
-        self.A1 = self.params['b1'] * pitch1 * self.params['n_blade_R']
-        self.o1 = pitch1 * np.cos(np.pi/180 * self.params['xhi1']) - self.params['t_b']
-        
-        self.Vel_Tri_R['alpha1'] = alpha1 = self.params['alpha1_des']*np.pi/180
-        self.Vel_Tri_R['u1'] = u1 = self.inputs['N_rot'] * 2 * np.pi/60 * self.params['r1']
-        self.u1h = self.inputs['N_rot'] * 2 * np.pi/60 * self.params['r1h'] 
-        self.u1s = self.inputs['N_rot'] * 2 * np.pi/60 * self.params['r1s']
-        self.Vel_Tri_R['u2'] = self.inputs['N_rot'] * 2 * np.pi/60 * self.params['r2']
+    def derived_geometry(self):
+        p = self.params
+        g = {}
+        g['Z_splitter'] = p.get('Z_splitter', 0)
+        g['LR_splitter'] = p.get('LR_splitter', 0)
+        g['Z_eff'] = p['Z_full'] + g['LR_splitter']*g['Z_splitter']      # effective blade number (slip, losses)
+        g['Z_exit'] = p['Z_full'] + g['Z_splitter']                         # blades at the exit (blockage)
+        g['r1'] = np.sqrt((p['r1s']**2 + p['r1h']**2)/2)                    # RMS inlet radius
+        g['A1'] = np.pi*(p['r1s']**2 - p['r1h']**2)
 
-        def compute_h1_new(h1): 
-            self.update_static_AS(CP.HmassSmass_INPUTS, h1, self.total_states['S'][1], 1)
-            
-            self.Vel_Tri_R['vm1'] = vm1 = self.inputs['m_dot'] / (self.static_states['D'][1] * self.A1_th)
-            self.Vel_Tri_R['vu1'] = vu1 = vm1*np.tan(self.Vel_Tri_R['alpha1'])
-            self.Vel_Tri_R['v1']  = v1  = np.sqrt(vm1**2 + vu1**2)
+        # Blade angle at the RMS radius: tan(beta) linear in r between hub and shroud
+        tan_h, tan_s = np.tan(p['beta1bh']), np.tan(p['beta1bs'])
+        tan_rms = tan_h + (tan_s - tan_h)*(g['r1'] - p['r1h'])/(p['r1s'] - p['r1h'])
+        g['beta1b'] = np.arctan(tan_rms)
 
-            self.Vel_Tri_R['wu1'] = wu1 = vu1 - self.Vel_Tri_R['u1']
-            self.Vel_Tri_R['w1']  = w1  = np.sqrt(vm1**2 + wu1**2)
-            self.Vel_Tri_R['beta1'] = np.arccos(vm1/w1)
-            
-            self.beta1h = np.arctan(self.u1h / vm1)
-            self.beta1s = np.arctan(self.u1s / vm1)
-            
-            self.w1s = vm1 / np.cos(self.beta1s)
-            self.w1h = vm1 / np.cos(self.beta1h)
-                        
-            h1_new = self.total_states['H'][1] - v1**2 / 2
-                        
-            return h1_new
+        # Inducer throat: inlet annulus minus the leading edge thickness of the full blades, projected on the
+        # tangential direction at the RMS blade angle (Galvas blockage at the RMS radius, Meroni p. 153).
+        # Reconstructed: Meroni does not print A_th1. Equal to Z o1 b1 / cos(beta1b) with o1 = 2 pi r1/Z cos(beta1b) - t
+        # (his throat width o1, Table 4.1) when r1 is the arithmetic mean radius.
+        g['A_th1'] = g['A1'] - p['Z_full']*p['t_b1']*(p['r1s'] - p['r1h'])/np.cos(g['beta1b'])
 
-        def residual_h1(h1):
-            return h1 - compute_h1_new(h1)
-        
-        
-        h1_min = self.total_states['H'][1] * 0.98
-        h1_max = self.total_states['H'][1]
-        
-        h1_solution = brentq(residual_h1, h1_min, h1_max, xtol=1e-6)
+        # Exit meridional area with blade blockage
+        g['A2'] = 2*np.pi*p['r2']*p['b2'] - g['Z_exit']*p['t_b2']*p['b2']/np.cos(p['beta2b'])
 
-        # 2) Rotor outlet
-        
-        self.params['pitch2'] = pitch2 = 2*np.pi*self.params['r2'] / self.params['n_blade_R']
-        self.A2_th = self.params['b2'] * pitch2 * self.params['n_blade_R']
-        
-        self.A2_th = (
-            (2*np.pi*self.params['r2']*self.params['b2'] - self.params['n_blade_R']*self.params['b2']*self.params['t_b'])
-            * np.cos(np.pi * abs(self.params['xhi2']) / 180)
-        )
-        
-        # Slip Factor
-        self.sigma = 1 - np.sqrt(np.cos(self.params['xhi2']*np.pi/180)) / self.params['n_blade_R']**0.7
-        angle_star_deg = 19 + 0.2*(90 - self.params['xhi2'])
-        sigma_star = np.sin(np.pi/180 * angle_star_deg)
-        
-        r1_r2_lim = (self.sigma - sigma_star) / (1 - sigma_star)
-        
-        if self.params['r1']/self.params['r2'] > r1_r2_lim:
-            num  = (self.params['r1']/self.params['r2']) - r1_r2_lim**(np.sqrt((90 - self.inputs['xhi2'])/10))
-            fact = 1 - (num / (1 - sigma_star))
-            self.sigma = self.sigma * fact
-        
-        
-        def system_rotor(vm2):
+        g['L_b'] = losses.impeller_blade_length(p['r1s'], p['r1h'], p['r2'], p['b2'], p['L_z'],
+                                                p['beta1bs'], p['beta1bh'], p['beta2b'])
+        g['d_hb'] = losses.impeller_hydraulic_diameter(p['r1s'], p['r1h'], p['r2'], p['b2'], g['Z_eff'],
+                                                       p['beta1bs'], p['beta2b'])
+        g['sigma'] = losses.slip_factor_wiesner(p['beta2b'], g['Z_eff'], g['r1']/p['r2'])
+        return g
 
-            self.Vel_Tri_R['vm2'] = vm2
-        
-            rho2 = self.inputs['m_dot'] / (vm2 * self.A2_th)
-            
-            self.Vel_Tri_R['vu2'] = vu2 = (
-                self.sigma * self.Vel_Tri_R['u2']
-                - vm2 * np.tan(self.params['xhi2'] * np.pi/180)
-            )
-            
-            self.dh0 = vu2*self.Vel_Tri_R['u2'] - self.Vel_Tri_R['vu1']*self.Vel_Tri_R['u1']
-            
-            h02 = self.total_states['H'][1] + self.dh0
-            
-            self.Vel_Tri_R['v2'] = v2 = np.sqrt(vu2**2 + vm2**2)
-            h2 = h02 - v2**2 / 2
-            
+    #%% Impeller
+
+    def subsonic_density(self, residual, rho_high, row):
+        """Largest density root of residual(rho) below rho_high (subsonic branch). The residual has a maximum (choking,
+        Meroni Fig. 4.3): no root = choked row."""
+        grid = np.linspace(rho_high, 0.05*rho_high, 60)
+        values = []
+        for rho in grid:
             try:
-                self.AS.update(CP.DmassHmass_INPUTS, h2, rho2)
-                s2 = self.AS.smass()
-            except:   
-                try:
-                    s2 = PropsSI('S', 'H', h2, 'D', rho2, self.AS.fluid_names()[0]) 
-                except:
-                    return 1e6
+                values.append(residual(rho))
+            except ValueError:
+                values.append(np.nan)
+        for k in range(len(grid) - 1):
+            if np.isfinite(values[k]) and np.isfinite(values[k + 1]) and values[k]*values[k + 1] <= 0:
+                return brentq(residual, grid[k + 1], grid[k], xtol=1e-10*rho_high)
+        raise CompressorChokedError(row, self.m_dot)
 
-            self.update_static_AS(CP.HmassSmass_INPUTS, h2, s2, 2)
-            self.update_total_AS(CP.HmassSmass_INPUTS, h02, self.static_states['S'][2], 2)
+    def solve_impeller(self, m_dot, N_rot):
+        """Impeller at m_dot [kg/s] and N_rot [rpm] from the total inlet state self.states['0']."""
+        p = self.params
+        g = self.geometry = self.derived_geometry()
+        self.m_dot = m_dot
+        s0 = self.states['0']
+        h01, s01 = s0['H'], s0['S']
+        omega = N_rot*2*np.pi/60
+        u1 = omega*g['r1']
+        u2 = omega*p['r2']
+        V = self.velocities = {'u1': u1, 'u2': u2}
 
-            self.AS.update(CP.PSmass_INPUTS, self.total_states['P'][2], self.total_states['S'][1])
-            h_is = self.AS.hmass()
-            
-            self.Vel_Tri_R['alpha2'] = alpha2 = np.arccos(vm2 / v2)
-            
-            L_z = self.params['L_z']
-                
-            self.Vel_Tri_R['wu2'] = wu2 = self.Vel_Tri_R['vu2'] - self.Vel_Tri_R['u2']
-            self.Vel_Tri_R['w2']  = w2  = np.sqrt(wu2**2 + vm2**2)
-            self.Vel_Tri_R['beta2'] = beta2 = np.arccos(vm2 / w2)
-            
-            self.rotor_losses = radial_compressor_rotor_losses(
-                A1=self.A1, A1_th=self.A1_th, alpha2=alpha2,
-                beta1=self.Vel_Tri_R['beta1'], beta1h=self.beta1h, beta1s=self.beta1s,
-                beta2=self.Vel_Tri_R['beta2'], b2=self.params['b2'], C_df=0.004, C_fi=0.004,
-                Dh0=self.dh0, eps_a=self.params['eps_imp'], eps_b=self.params['eps_bf_imp'],
-                eps_r=self.params['eps_imp'], k_roughness=self.params['k_imp'], L_z=L_z,
-                mdot=self.inputs['m_dot'], mu1=self.static_states['V'][1],
-                mu2=self.static_states['V'][2], n_bl_r=self.params['n_blade_R'],
-                rho1=self.static_states['D'][1], rho2=self.static_states['D'][2],
-                r1h=self.params['r1h'], r1s=self.params['r1s'], r2=self.params['r2'],
-                u2=self.Vel_Tri_R['u2'], vu2=vu2, v1m=self.Vel_Tri_R['vm1'], v2=v2,
-                w1=self.Vel_Tri_R['w1'], w1_th=self.Vel_Tri_R['w1'], w1h=self.w1h,
-                w1s=self.w1s, w2=w2, xhi1=self.params['xhi1']*np.pi/180,
-                xhi2=self.params['xhi2']*np.pi/180,
-            )
-            
-            h02_new = self.rotor_losses['tot'] + h_is
-            h2_new  = h02_new - v2**2 / 2
-            
-            self.update_static_AS(CP.HmassSmass_INPUTS, h2_new, self.static_states['S'][2], 2)
-            
+        # 1) Impeller inlet, no pre-swirl: h1 = h01 - C1m^2/2, isentropic
+        def inlet_residual(rho1):
+            vm1 = m_dot/(rho1*g['A1'])
+            return self.state(CP.HmassSmass_INPUTS, h01 - vm1**2/2, s01)['D'] - rho1
+        rho1 = self.subsonic_density(inlet_residual, s0['D'], 'inlet')
+        vm1 = m_dot/(rho1*g['A1'])
+        st1 = self.state(CP.HmassSmass_INPUTS, h01 - vm1**2/2, s01)
+        V['vm1'] = vm1
+        V['w1'] = np.sqrt(vm1**2 + u1**2)
+        V['beta1'] = np.arctan(u1/vm1)
+        V['w1s'] = np.sqrt(vm1**2 + (omega*p['r1s'])**2)
+
+        # 2) Inducer throat, eq. 4.3-4.5: W_th = m/(rho A_th), rothalpy h = h01 - W^2/2 + U1^2/2, isentropic.
+        # Throat area normal to the relative flow: meridional throat area x cos(beta1b) (the meridional area is kept for
+        # the optimal incidence, eq. C.1)
+        A_th_normal = g['A_th1']*np.cos(g['beta1b'])
+
+        def throat_residual(rho):
+            w_th = m_dot/(rho*A_th_normal)
+            return self.state(CP.HmassSmass_INPUTS, h01 - w_th**2/2 + u1**2/2, s01)['D'] - rho
+        rho_th = self.subsonic_density(throat_residual, self.state(CP.HmassSmass_INPUTS, h01 + u1**2/2, s01)['D'],
+                                       'inducer')
+        V['w_th'] = m_dot/(rho_th*A_th_normal)
+        st_th = self.state(CP.HmassSmass_INPUTS, h01 - V['w_th']**2/2 + u1**2/2, s01)
+        self.states['th'] = st_th
+        self.M_th = V['w_th']/st_th['A']          # nan when the throat is two-phase (quality st_th['Q'])
+
+        # Incidence loss, eq. C.1-C.2
+        beta1_opt = np.arctan(g['A1']/g['A_th1']*np.tan(g['beta1b']))
+        Dh_inc = losses.impeller_incidence_loss(V['w1'], V['beta1'], beta1_opt)
+
+        # 3) Impeller exit: unknown density rho2
+        def exit_state(rho2):
+            vm2 = m_dot/(rho2*g['A2'])
+            vu2 = g['sigma']*u2 - vm2*np.tan(p['beta2b'])             # eq. 4.9
+            Dh_euler = u2*vu2                                         # eq. 4.7, no inlet swirl
+            wu2 = u2 - vu2
+            w2 = np.sqrt(vm2**2 + wu2**2)
+            v2 = np.sqrt(vm2**2 + vu2**2)
+            alpha2 = np.arctan2(vu2, vm2)
+
+            # Exit density and viscosity used by the friction losses: from the previous pass (frozen during the
+            # root search, so that the residual is a function of rho2 only)
+            st2_previous = self._st2_previous
+            rho_mean = (st1['D'] + st2_previous['D'])/2
+            mu_mean = (st1['V'] + st2_previous['V'])/2
+
+            # Internal losses
+            w_mean = max(np.sqrt((V['w1']**2 + w2**2)/2), np.sqrt((V['w_th']**2 + w2**2)/2))
+            Re = rho_mean*w_mean*g['d_hb']/mu_mean
+            C_f = losses.fanning_friction_coefficient(Re, p['k_s'], g['d_hb'])
+            Dh_sf = losses.impeller_skin_friction_loss(C_f, g['L_b'], g['d_hb'], V['w1'], V['w_th'], w2)
+            D_f = losses.impeller_diffusion_factor(V['w1s'], w2, Dh_euler, u2, g['Z_eff'], p['r1s'], p['r2'],
+                                                   g['Z_splitter'] > 0)
+            Dh_bl = losses.impeller_blade_loading_loss(D_f, u2)
+            Dh_cl = losses.impeller_clearance_loss(p['eps_a'], p['eps_r'], p['b2'], vu2, vm1, g['Z_eff'],
+                                                   p['r1s'], p['r1h'], p['r2'], st1['D'], rho2)
+            # Mixing loss: INTERNAL, as Oh et al. 1997 and Kovar et al. 2021 (sec. 3.1.7); Meroni (thesis p. 154)
+            # counts it as external. Internal gives the measured work of Eckardt O and A within 0.1 % with the Wiesner
+            # slip factor, external 2.4 % above (Basile 2026-12-24, tmp/radial_compressor_work_2026-12-24)
+            Dh_mix = losses.impeller_mixing_loss(alpha2, v2)
+            Dh_internal = Dh_inc + Dh_sf + Dh_bl + Dh_cl + Dh_mix
+
+            # External losses
+            Dh_df = losses.impeller_disc_friction_loss(st1['D'], rho2, u2, p['r2'], st2_previous['V'], p['eps_b'],
+                                                       p['b2'], m_dot)
+            Dh_rc = losses.impeller_recirculation_loss(alpha2, D_f, u2)
+            Dh_external = Dh_df + Dh_rc
+
+            # Exit total pressure from the internal losses (eq. 4.8): h(p02, s01) = h01 + Dh_euler - Dh_internal
+            p02 = self.state(CP.HmassSmass_INPUTS, h01 + Dh_euler - Dh_internal, s01)['P']
+            # External losses: work at constant pressure
+            h02 = h01 + Dh_euler + Dh_external
+            st02 = self.state(CP.HmassP_INPUTS, h02, p02)
+            st2 = self.state(CP.HmassSmass_INPUTS, h02 - v2**2/2, st02['S'])
+            result = dict(vm2=vm2, vu2=vu2, wu2=wu2, w2=w2, v2=v2, alpha2=alpha2, beta2=np.arctan2(wu2, vm2),
+                          Dh_euler=Dh_euler, C_f=C_f, D_f=D_f,
+                          losses=dict(inc=Dh_inc, sf=Dh_sf, bl=Dh_bl, cl=Dh_cl, mix=Dh_mix, df=Dh_df, rc=Dh_rc,
+                                      internal=Dh_internal, external=Dh_external),
+                          st02=st02, st2=st2)
+            return result
+
+        def exit_residual(rho2):
+            return exit_state(rho2)['st2']['D'] - rho2
+
+        # Passes: the friction losses use the exit density and viscosity of the previous pass (first: inlet)
+        self._st2_previous = st1
+        rho2_old = None
+        for _ in range(10):
+            rho2 = self.subsonic_density(exit_residual, 4*st1['D'], 'impeller exit')
+            out = exit_state(rho2)
+            self._st2_previous = out['st2']
+            if rho2_old is not None and abs(rho2 - rho2_old) < 1e-9*rho2:
+                break
+            rho2_old = rho2
+        out = exit_state(rho2)
+        for key in ('vm2', 'vu2', 'wu2', 'w2', 'v2', 'alpha2', 'beta2'):
+            V[key] = out[key]
+        self.Dh_euler, self.C_f, self.D_f = out['Dh_euler'], out['C_f'], out['D_f']
+        self.losses = out['losses']
+        self.states.update({'1': st1, '02': out['st02'], '2': out['st2']})
+        self.M1s_rel = V['w1s']/st1['A']
+        self.M2 = V['v2']/out['st2']['A']
+
+    #%% Vaneless diffuser
+
+    def vaneless_start(self):
+        """State just downstream of the impeller blades (station 2+): no blade blockage, same mass flow, swirl and
+        total enthalpy, entropy of station 2. Returns vm, vu, rho, p."""
+        p, V = self.params, self.velocities
+        st2, h02 = self.states['2'], self.states['02']['H']
+        area = 2*np.pi*p['r2']*p['b2']
+        rho = st2['D']
+        for _ in range(50):
+            vm = self.m_dot/(rho*area)
+            rho_new = self.state(CP.HmassSmass_INPUTS, h02 - (vm**2 + V['vu2']**2)/2, st2['S'])['D']
+            if abs(rho_new - rho) < 1e-12*rho:
+                break
+            rho = rho_new
+        return [self.m_dot/(rho*area), V['vu2'], rho, self.AS.p()]
+
+    def vaneless_integrate(self, r3, b3, p_stop=None):
+        """
+        Radial integration of the vaneless diffuser from r2 to r3 [m] (Meroni eq. 4.24-4.27, after Japikse and
+        Baines): meridional and tangential momentum, mass and energy equations, wall friction
+        C_f = k (1.8e5/Re)^0.2 (k = params 'k_vaneless', default 0.005, Meroni p. 91), width linear from b2 to b3.
+        Re = rho2 U2 r2 / mu2 (impeller exit static state and blade speed), constant along the diffuser
+        (Basile 2026-12-24). Meroni does not define Re in his compressor chapter; in his turbine model the same Japikse
+        correlation uses Re4 and the only Re4 he defines is rho4 U4 r4 / mu4 (thesis Table 3.2, p. 72). With this
+        definition his k = 0.005 gives eta_tt 0.886 / 0.884 for Eckardt O / A (measured 0.886 / 0.876); with the local
+        rho C b / mu 0.870 / 0.870 (tmp/radial_compressor_gap_2026-12-24/re_def.txt). Original source (Japikse 1984)
+        not read.
+        p_stop [Pa]: the integration stops where the static pressure reaches p_stop (design mode).
+        Returns the solve_ivp solution.
+        """
+        p = self.params
+        r2, b2 = p['r2'], p['b2']
+        k = p.get('k_vaneless', 0.005)
+        db_dr = (b3 - b2)/(r3 - r2)
+
+        # Friction coefficient, constant: Reynolds number of the impeller exit (see docstring)
+        st2 = self.states['2']
+        Re = st2['D']*self.velocities['u2']*r2/st2['V']
+        C_f = k*(1.8e5/Re)**0.2
+        self.C_f_vaneless = C_f
+
+        def derivatives(r, y):
+            vm, vu, rho, pressure = y
+            b = b2 + db_dr*(r - r2)
+            self.AS.update(CP.DmassP_INPUTS, rho, pressure)
+            dh_drho = self.AS.first_partial_deriv(CP.iHmass, CP.iDmass, CP.iP)
+            dh_dp = self.AS.first_partial_deriv(CP.iHmass, CP.iP, CP.iDmass)
+            v = np.sqrt(vm**2 + vu**2)
+            # Tangential momentum (eq. 4.25): vm dvu/dr + vm vu/r + C_f v^2 sin(alpha)/b = 0
+            dvu = -(vm*vu/r + C_f*v*vu/b)/vm
+            # Meridional momentum (eq. 4.24): vm dvm/dr + (1/rho) dp/dr = vu^2/r - C_f v^2 cos(alpha)/b = F
+            F = vu**2/r - C_f*v*vm/b
+            # Mass (eq. 4.26): (1/rho) drho/dr + (1/vm) dvm/dr = -(1/b) db/dr - 1/r = G
+            G = -db_dr/b - 1/r
+            # Energy (eq. 4.27) differentiated: dh = -vm dvm - vu dvu, with dh = dh/drho|p drho + dh/dp|rho dp
+            # and dp = rho (F - vm dvm), drho = rho (G - dvm/vm): one linear equation in dvm
+            coefficient = -dh_drho*rho/vm - dh_dp*rho*vm + vm
+            right_side = -vu*dvu - dh_drho*rho*G - dh_dp*rho*F
+            dvm = right_side/coefficient
+            drho = rho*(G - dvm/vm)
+            dp = rho*(F - vm*dvm)
+            return [dvm, dvu, drho, dp]
+
+        events = None
+        if p_stop is not None:
+            def reach_pressure(r, y):
+                return y[3] - p_stop
+            reach_pressure.terminal = True
+            reach_pressure.direction = 1
+            events = reach_pressure
+
+        sol = solve_ivp(derivatives, (r2, r3), self.vaneless_start(), method='LSODA', events=events,
+                        rtol=1e-8, atol=[1e-8, 1e-8, 1e-10, 1e-4])
+        if not sol.success:
+            raise ValueError(f"vaneless diffuser: {sol.message}")
+        return sol
+
+    def vaneless_exit(self, y):
+        """Stores the exit state 3 of the vaneless integration (y = vm, vu, rho, p)."""
+        vm3, vu3, rho3, p3 = y
+        V, h02 = self.velocities, self.states['02']['H']
+        st3 = self.state(CP.DmassP_INPUTS, rho3, p3)
+        V.update(vm3=vm3, vu3=vu3, v3=np.sqrt(vm3**2 + vu3**2), alpha3=np.arctan2(vu3, vm3))
+        self.states['3'] = st3
+        self.states['03'] = self.state(CP.HmassSmass_INPUTS, h02, st3['S'])
+        self.energy_error_vaneless = (st3['H'] + V['v3']**2/2 - h02)/(h02 - self.states['0']['H'])
+
+    def vaneless_offdesign(self):
+        """Off-design: vaneless diffuser of the given geometry (params r3, b3)."""
+        sol = self.vaneless_integrate(self.params['r3'], self.params['b3'])
+        self.vaneless_exit(sol.y[:, -1])
+
+    def vaneless_design_radius(self, p3, b3_b2=1.0, r3_r2_max=3.0):
+        """
+        Design: exit radius r3 [m] where the static pressure reaches p3 [Pa] (same integration as the off-design,
+        so that the off-design model gives the design point back). Width b3 = b3_b2 b2, linear in r between r2 and r3.
+        Raises ValueError when p3 is not reached before r3_r2_max r2.
+        Replaces Meroni's lumped design relations (eq. 4.12-4.17, CP fixed to 0.44), whose radius ratio is not
+        printed (Basile 2026-12-24: design and off-design consistent).
+        """
+        p = self.params
+        r2, b2 = p['r2'], p['b2']
+        b3 = b3_b2*b2
+        r3_max = r3_r2_max*r2
+
+        if b3_b2 == 1:
+            # Constant width: one integration, stopped where p3 is reached
+            sol = self.vaneless_integrate(r3_max, b3, p_stop=p3)
+            if sol.status != 1:
+                raise ValueError(f"vaneless diffuser: p3 = {p3/1e5:.4f} bar not reached before r3/r2 = {r3_r2_max} "
+                                 f"(reached {sol.y[3, -1]/1e5:.4f} bar)")
+            r3 = sol.t_events[0][0]
+        else:
+            # Width profile depends on r3: root of p(r3) - p3, one integration per trial
+            def pressure_error(r3_trial):
+                return self.vaneless_integrate(r3_trial, b3)['y'][3, -1] - p3
+            error_max = pressure_error(r3_max)
+            if error_max < 0:
+                raise ValueError(f"vaneless diffuser: p3 = {p3/1e5:.4f} bar not reached before r3/r2 = {r3_r2_max} "
+                                 f"(reached {(error_max + p3)/1e5:.4f} bar)")
+            r3_min = 1.05*r2
+            if pressure_error(r3_min) > 0:
+                raise ValueError(f"vaneless diffuser: p3 = {p3/1e5:.4f} bar already exceeded at r3/r2 = 1.05")
+            r3 = brentq(pressure_error, r3_min, r3_max, xtol=1e-8*r2)
+
+        p['r3'], p['b3'] = r3, b3
+        sol = self.vaneless_integrate(r3, b3)
+        self.vaneless_exit(sol.y[:, -1])
+        return r3
+
+    #%% Vaned diffuser
+
+    def has_vaned_diffuser(self):
+        return 'Z_vd' in self.params
+
+    def vaned_diffuser(self, alpha5, p5_target=None):
+        """
+        Vaned diffuser between the vaneless exit 3 (vane leading edge) and the vane exit 5, Meroni eq. 4.18-4.23 and
+        losses C.17-C.20 (Conrad et al. 1980). Throat 4: C4 = m/(rho4 Z o4 b4), isentropic from 03 (eq. 4.18-4.20).
+        Exit 5: C5 = m/(rho5 cos(alpha5) 2 pi r5 b5) (eq. 4.21), adiabatic (h05 = h03), losses as an enthalpy defect on
+        the total state, h(p05, s3) = h03 - Dh_vd (eq. 4.23, read as the total-pressure relation of eq. 4.8).
+        alpha5 [rad]: exit flow angle (off-design: vane angle alpha5b, no deviation, Meroni p. 90).
+        Returns the exit static pressure [Pa]. Raises CompressorChokedError at the throat or at the exit.
+        """
+        p, V = self.params, self.velocities
+        st3, st03 = self.states['3'], self.states['03']
+        h03, s3 = st03['H'], st3['S']
+        b4 = p.get('b4', p['b3'])
+        b5 = p.get('b5', b4)
+        A_th4 = p['Z_vd']*p['o4']*b4
+        A5 = 2*np.pi*p['r5']*b5
+
+        # Incidence loss at the vane leading edge (eq. C.17), absolute flow angle alpha3
+        Dh_inc = losses.vaned_diffuser_incidence_loss(V['alpha3'], p['alpha3b'], V['v3'])
+
+        # Throat (eq. 4.18-4.20)
+        def throat_residual(rho4):
+            C4 = self.m_dot/(rho4*A_th4)
+            return self.state(CP.HmassSmass_INPUTS, h03 - C4**2/2, s3)['D'] - rho4
+        rho4 = self.subsonic_density(throat_residual, st03['D'], 'vaned diffuser throat')
+        C4 = self.m_dot/(rho4*A_th4)
+        st4 = self.state(CP.HmassSmass_INPUTS, h03 - C4**2/2, s3)
+
+        # Exit (eq. 4.21-4.23) with the friction loss (eq. C.18-C.20)
+        d_h = p['o4']*b4/(p['o4'] + b4) + p['o5']*b5/(p['o5'] + b5)
+
+        def exit_state(rho5):
+            C5 = self.m_dot/(rho5*np.cos(alpha5)*A5)
+            vm_vd = (C5 + max(V['v3'], C4))/2                                  # eq. C.19
+            Re = st4['D']*vm_vd*d_h/st4['V']
+            C_f = losses.fanning_friction_coefficient(Re, p['k_s'], d_h)
+            Dh_sf = losses.vaned_diffuser_friction_loss(C_f, vm_vd, p['r3'], p['r5'], p['alpha3b'], p['alpha5b'],
+                                                        p['o4'], b4, p['o5'], b5)
+            p05 = self.state(CP.HmassSmass_INPUTS, h03 - Dh_inc - Dh_sf, s3)['P']
+            st05 = self.state(CP.HmassP_INPUTS, h03, p05)
+            st5 = self.state(CP.HmassSmass_INPUTS, h03 - C5**2/2, st05['S'])
+            return dict(C5=C5, Dh_sf=Dh_sf, C_f=C_f, st05=st05, st5=st5)
+
+        def exit_residual(rho5):
+            return exit_state(rho5)['st5']['D'] - rho5
+
+        rho5 = self.subsonic_density(exit_residual, 1.5*st03['D'], 'vaned diffuser exit')
+        out = exit_state(rho5)
+        V.update(v4=C4, v5=out['C5'], alpha5=alpha5, vm5=out['C5']*np.cos(alpha5), vu5=out['C5']*np.sin(alpha5))
+        self.losses_vd = dict(inc=Dh_inc, sf=out['Dh_sf'], tot=Dh_inc + out['Dh_sf'])
+        self.C_f_vd = out['C_f']
+        self.states.update({'4': st4, '5': out['st5'], '05': out['st05']})
+        return out['st5']['P']
+
+    def vaned_offdesign(self):
+        """Off-design: exit flow angle = vane exit angle (Meroni p. 90)."""
+        self.vaned_diffuser(self.params['alpha5b'])
+
+    def vaned_design_angle(self, p5, alpha5_min=0.0, alpha5_max=np.radians(85)):
+        """
+        Design (Meroni p. 90): exit flow angle alpha5 [rad] giving the exit static pressure p5 [Pa]; stored as the vane
+        exit angle alpha5b (no deviation, so that the off-design model gives the design point back). The exit opening
+        o5 = 2 pi r5/Z cos(alpha5b) - t_b5 follows the angle (fixed point, it enters the friction loss only).
+        Raises ValueError when no angle in [alpha5_min, alpha5_max] gives p5.
+        """
+        p = self.params
+
+        def pressure_error(alpha5):
+            p['alpha5b'] = alpha5
+            p['o5'] = 2*np.pi*p['r5']/p['Z_vd']*np.cos(alpha5) - p.get('t_b5', 0.0)
+            return self.vaned_diffuser(alpha5) - p5
+
+        # Larger exit angle = smaller flow area = less pressure recovery. Scan from the small angles; a choked exit
+        # counts as a pressure below p5.
+        def error_or_choked(alpha5):
             try:
-                s2 = self.static_states['S'][2]
-                self.update_total_AS(CP.HmassSmass_INPUTS, h02, s2, 2)
-            except Exception:
-                return 1e6
-            
-            res = (h2 - h2_new) / h2_new
-            self.res_rotor_ex = res
-            
-            return res
-        
-        rho2_max_phys = 3.0 * self.static_states['D'][1]
-        vm2_min = self.inputs['m_dot'] / (rho2_max_phys * self.A2_th)
-        vm2_max = self.inputs['m_dot'] / (self.static_states['D'][1] * self.A2_th)
-        
-        res_min = system_rotor(vm2_min)
-        res_max = system_rotor(vm2_max)
-        
-        if res_min * res_max > 0:
-            raise ValueError("CompressorRadialMeanLine: No solution can be found in rotor exhaust solving.")
-        
-        self.sol_rotor_ex = brentq(system_rotor, vm2_min, vm2_max, xtol=1e-6)
-        
-        if self.rotor_losses['tot'] > self.dh0:
-            raise ValueError()
-        
-        "Compute constraint terms"
-        
-        self.M1s_rel = self.w1s / self.static_states['A'][1]
-        self.M1_rel  = self.Vel_Tri_R['w1'] / self.static_states['A'][1]
-        self.W2_W1s  = self.Vel_Tri_R['w2'] / self.w1s
-        
-        vu1 = self.Vel_Tri_R['vu1']
-        vu2 = self.Vel_Tri_R['vu2']
-        u2  = self.Vel_Tri_R['u2']
-        self.DR = 1.0 - (vu2 + vu1) / (2.0 * u2)
-        
-        return
+                return pressure_error(alpha5)
+            except CompressorChokedError:
+                return -np.inf
 
-#%%
+        # Scan from the small angles, stop at the first sign change
+        angles = np.linspace(alpha5_min, alpha5_max, 18)
+        bracket = None
+        error_previous = error_or_choked(angles[0])
+        for k in range(1, len(angles)):
+            error_k = error_or_choked(angles[k])
+            if error_previous >= 0 > error_k:
+                bracket = [angles[k - 1], angles[k], error_k]
+                break
+            error_previous = error_k
+        if bracket is None:
+            raise ValueError(f"vaned diffuser: no exit angle in [{np.degrees(alpha5_min):.0f}, "
+                             f"{np.degrees(alpha5_max):.0f}] deg gives p5 = {p5/1e5:.4f} bar")
+        lo, hi, error_hi = bracket
 
-    def solve_Stator(self):
+        # Choked at hi: bisection until hi is an unchoked angle with a pressure below p5
+        while error_hi == -np.inf:
+            middle = (lo + hi)/2
+            error_middle = error_or_choked(middle)
+            if error_middle >= 0:
+                lo = middle
+            else:
+                hi, error_hi = middle, error_middle
+            if hi - lo < 1e-10:
+                break
 
-        "S3) Vaneless Space Exhaust"
-        self.static_states['P'][3] = p3 = (
-            self.static_states['P'][2]
-            + self.params["CP"] * (self.total_states['P'][2] - self.static_states['P'][2])
-        )
-        self.total_states['H'][3] = h03 = self.total_states['H'][2]
-        
-        def vaneless_system(x):
-        
-            s3 = x
-        
-            self.update_total_AS(CP.HmassSmass_INPUTS, self.total_states['H'][3], s3, 3)
-            self.update_static_AS(CP.PSmass_INPUTS, self.static_states['P'][3], s3, 3)
-        
-            p03 = self.total_states['P'][3]
-            K   = (self.total_states['P'][2] - p03) / (self.total_states['P'][2] - self.static_states['P'][2])
-            CP_id = self.params['CP'] + K 
-        
-            self.Vel_Tri_S['v3']    = v3  = np.sqrt(2*(self.total_states['H'][3] - self.static_states['H'][3]))
-            self.Vel_Tri_S['alpha3'] = self.Vel_Tri_R['alpha2']
-            self.Vel_Tri_S['vm3']   = vm3 = v3 * np.cos(self.Vel_Tri_S['alpha3'])
-            self.Vel_Tri_S['vu3']   = vu3 = v3 * np.sin(self.Vel_Tri_S['alpha3'])
-            self.Vel_Tri_S['u3']    = u3  = self.Vel_Tri_R['u2'] * self.params['r3']/self.params['r2']
-            self.Vel_Tri_S['wu3']   = wu3 = vu3 - u3
-            self.Vel_Tri_S['wm3']   = wm3 = vm3
-            self.Vel_Tri_S['w3']    = np.sqrt(wm3**2 + wu3**2)
-            self.Vel_Tri_S['beta3'] = beta3 = np.arctan(wu3 / wm3)
-            
-            res = (self.inputs['m_dot'] - (vm3 * self.static_states['D'][3] * self.A2_th) * (1-CP_id)**(-0.5))**2
-            
-            return res
-            
-        self.AS.update(CP.HmassP_INPUTS, h03, p3)
-        s3_max = self.AS.smass()
-        s3_min = self.static_states['S'][2]
-        
-        sol = minimize(vaneless_system, s3_min, method='L-BFGS-B', bounds=[(s3_min, s3_max)],
-                       options={'ftol': 1e-8, 'gtol': 1e-8})
-    
-        "S4) Vaned Diffuser Inlet"
-        s4  = self.static_states['S'][3]
-        h04 = self.total_states['H'][3]
-        
-        self.update_total_AS(CP.HmassSmass_INPUTS, h04, s4, 4)
-        self.Vel_Tri_R['u3'] = self.Vel_Tri_R['u2'] * self.params['r3']/self.params['r2']
+        if error_hi == -np.inf:
+            alpha5 = lo                          # p5 reached at the choking limit
+        else:
+            alpha5 = brentq(pressure_error, lo, hi, xtol=1e-12)
+        pressure_error(alpha5)
+        return alpha5
 
-        self.params['pitch3'] = pitch3 = 2*np.pi*self.params['r3'] / self.params['n_blade_R']
-        self.A3 = pitch3 * self.params['b3'] * self.params['n_blade_R']
-        
-        def vaned_diffuser_inlet_system(x):
-            h4 = x
-            self.update_static_AS(CP.HmassSmass_INPUTS, h4, s4, 4)
+    #%% Performance
 
-            self.Vel_Tri_S['v4']  = v4  = np.sqrt(2*(self.total_states['H'][4] - h4))
-            self.Vel_Tri_S['vu4'] = vu4 = self.Vel_Tri_S['vu3']
-            self.Vel_Tri_S['vm4'] = vm4 = np.sqrt(max(v4**2 - vu4**2, 0))
-            self.Vel_Tri_S['alpha4'] = alpha4 = np.arctan(vu4 / vm4)
-                        
-            self.Vel_Tri_S['u4']   = u4  = self.Vel_Tri_R['u3']
-            self.Vel_Tri_S['wu4']  = wu4 = vu4 - u4
-            self.Vel_Tri_S['wm4']  = wm4 = vm4
-            self.Vel_Tri_S['w4']   = np.sqrt(wm4**2 + wu4**2)
-            self.Vel_Tri_S['beta4']= beta4 = np.arctan(wu4 / wm4)
-            
-            res = vm4 - self.inputs['m_dot'] / (self.static_states['D'][4] * self.A3)
-            self.res_diff_in = res
-            return res
-        
-        h4_min = self.static_states['H'][3] * 0.9
-        h4_max = self.total_states['H'][4]*0.999
-        
-        self.sol_vaned_diff = brentq(vaned_diffuser_inlet_system, h4_min, h4_max, xtol=1e-6)
-        
-        self.o4    = pitch3 * np.cos(self.Vel_Tri_S['alpha4']) - self.params['t_b']
-        self.A3_th = self.o4 * self.params['b3'] * self.params['n_blade_R']
-        
-        "S5) Vaned Diffuser Outlet"
-        
-        self.A5 = self.A3_th * self.params['b5']/self.params['b3'] * self.params['r5']/self.params['r3']
-        
-        def system_stator(x):
-            
-            v5  = x[0]
-            p5  = x[1]
-        
-            self.Vel_Tri_S['alpha5'] = alpha5 = self.params['xhi5'] * np.pi / 180
-            vu5 = v5 * np.sin(alpha5)
-            vm5 = v5 * np.cos(alpha5)
-        
-            self.Vel_Tri_S['vm5'] = vm5
-            self.Vel_Tri_S['v5']  = v5
-            self.Vel_Tri_S['vu5'] = vu5
-        
-            h05 = self.total_states['H'][4]
-            h5  = h05 - v5**2 / 2
-        
-            self.stator_losses = radial_compressor_stator_losses(
-                A4=self.A3, A4_th=self.A3_th, beta4=self.Vel_Tri_S['beta4'], C_f=0.004,
-                r3=self.params['r3'], r4=self.params['r3'], r5=self.params['r5'],
-                vm=vm5, w4=self.Vel_Tri_S['w4'], xhi3=self.Vel_Tri_S['alpha3'],
-                xhi4=self.params['xhi4'], xhi5=self.params['xhi5'],
-            )
-        
-            # Isentropic reference now uses the FREE p5, not p_ex
-            self.AS.update(CP.PSmass_INPUTS, p5, self.static_states['S'][4])
-            h5is = self.AS.hmass()
-        
-            h5_new = h5is + self.stator_losses['tot']
-        
-            self.update_static_AS(CP.HmassP_INPUTS, h5_new, p5, 5)
-            rho5 = self.AS.rhomass()
-        
-            self.update_total_AS(CP.HmassSmass_INPUTS, h05, self.static_states['S'][5], 5)
-        
-            # res1 : enthalpy consistency (same as before)
-            res1 = (h5 - h5_new) / h05
-        
-            # res2 : continuity at diffuser exit — A5 and mdot are known geometry/operating point
-            # mdot = rho5 * vm5 * A5
-            res2 = (rho5 * vm5 * self.A5 - self.inputs['m_dot']) / self.inputs['m_dot']
-        
-            return [res1, res2]
-        
-        from scipy.optimize import least_squares
+    def performance(self, exit_static, exit_total):
+        s0 = self.states['0']
+        self.work = exit_total['H'] - s0['H']
+        h_is_ts = self.state(CP.PSmass_INPUTS, exit_static['P'], s0['S'])['H']
+        h_is_tt = self.state(CP.PSmass_INPUTS, exit_total['P'], s0['S'])['H']
+        self.eta_is = (h_is_ts - s0['H'])/self.work
+        self.eta_is_tt = (h_is_tt - s0['H'])/self.work
+        self.W_dot = self.m_dot*self.work
 
-        v5_guess     = self.inputs['m_dot'] / (self.static_states['D'][4] * self.A5)
-        v5_upper    = self.inputs['m_dot'] / (self.static_states['D'][4] * self.A5)
+    def set_inlet(self, P_su, T_su, fluid):
+        self.set_fluid(fluid)
+        self.states = {'0': self.state(CP.PT_INPUTS, P_su, T_su)}
 
-        p5_guess = 1.1*self.inputs['P_su']
-
-        p5_lower    = 1.01*self.inputs['P_su']
-        p5_upper    = 1.5*self.inputs['P_su']
-
-        self.sol_sys_stator = least_squares(
-            system_stator,
-            x0     = [v5_guess, p5_guess],
-            bounds = ([1.0, p5_lower], [v5_upper, p5_upper]),
-            method = 'trf',
-        )
-        
-        v5_sol, p5_sol = self.sol_sys_stator.x
-        
-        return
-
-#%%
+    #%% Component use (off-design)
 
     def solve(self):
-        
-        # 0) Setup the solving
-        
+        self.solved = False
         self.check_calculable()
         self.check_parametrized()
-        # self.print_setup()
-        
-        if not self.calculable:
-            self.solved = False
-            print("CompressorRadialMeanLine could not be solved. It is not calculable.")
+        if not (self.calculable and self.parametrized):
             return
-            
-        if not self.parametrized:
-            self.solved = False
-            print("CompressorRadialMeanLine could not be solved. It is not parametrized.")
-            return
-        
-        # 1) Setup the inlet
+        self.set_inlet(self.su.p, self.su.T, self.su.fluid)
+        self.solve_impeller(self.inputs['m_dot'], self.inputs['N_rot'])
+        self.vaneless_offdesign()
+        if self.has_vaned_diffuser():
+            self.vaned_offdesign()
+        exit_station = self.exit_station()
+        self.performance(self.states[exit_station], self.states['0' + exit_station])
+        self.update_connectors()
+        self.solved = True
 
-        self.AS = CP.AbstractState('HEOS', self.su.fluid)
-        self.update_total_AS(CP.PT_INPUTS, self.su.p, self.su.T, 1)
-        
-        # 2) Rotor 
-        self.solve_Rotor()
-        
-        # 3) Stator
-        self.solve_Stator()
+    def exit_station(self):
+        """'5' with a vaned diffuser, else '3'."""
+        return '5' if self.has_vaned_diffuser() else '3'
 
-        # Total-static efficiency
-        self.AS.update(CP.PSmass_INPUTS, self.static_states['P'][5], self.total_states['S'][1])
-        hout_is = self.AS.hmass()
-        self.eta_is = (hout_is - self.total_states['H'][1]) / \
-                      (self.static_states['H'][5] - self.total_states['H'][1])
-        
-        # Total-total efficiency
-        self.AS.update(CP.PSmass_INPUTS, self.total_states['P'][5], self.total_states['S'][1])
-        hout_is = self.AS.hmass()
-        self.eta_is_tt = (hout_is - self.total_states['H'][1]) / \
-                         (self.total_states['H'][5] - self.total_states['H'][1])
-        
-        w = self.total_states['H'][5] - self.total_states['H'][1]
-        
-        self.update_connectors(self.total_states['H'][5], self.total_states['P'][5], w, w*self.inputs['m_dot']) 
-               
-        return 
-    
-    def update_connectors(self, h_ex, p_ex, w, W_dot):
-        
+    def update_connectors(self):
+        self.su.set_m_dot(self.m_dot)
         self.ex.reset()
-        
-        self.ex.set_h(h_ex)
-        self.ex.set_p(p_ex)
         self.ex.set_fluid(self.su.fluid)
-        self.ex.set_m_dot(self.su.m_dot)
-        
-        self.W.set_w(w)
-        self.W.set_W_dot(W_dot)
+        self.ex.set_p(self.states[self.exit_station()]['P'])
+        self.ex.set_h(self.states['0' + self.exit_station()]['H'])
+        self.ex.set_m_dot(self.m_dot)
+        self.W.set_W_dot(self.W_dot)
+        self.W.set_N_rot(self.inputs['N_rot'])
 
     def print_results(self):
-        print("=== Compressor Results ===")
-        print("Connectors:")
-        print(f"  - su: fluid={self.su.fluid}, T={self.su.T}, p={self.su.p}, h={self.su.h}")
-        print(f"  - ex: fluid={self.ex.fluid}, T={self.ex.T}, p={self.ex.p}, h={self.ex.h}")
-
-        print("\nResults:")
-        print(f"  - p_ex: {self.ex.p}")
-        print(f"  - h_ex: {self.ex.h}")
-        print(f"  - T_ex: {self.ex.T}")
-        print(f"  - eta_is_tt: {self.eta_is_tt}")
-        print(f"  - W_dot: {self.W.W_dot}")
-        print("=========================")
-
-    def print_states_connectors(self):
-        print("=== Compressor Results ===")
-        print("Mass connectors:")
-        print(f"  - su: fluid={self.su.fluid}, T={self.su.T} [K], p={self.su.p} [Pa], h={self.su.h} [J/kg], s={self.su.s} [J/K.kg], m_dot={self.su.m_dot} [kg/s]")
-        print(f"  - ex: fluid={self.ex.fluid}, T={self.ex.T} [K], p={self.ex.p} [Pa], h={self.ex.h} [J/kg], s={self.ex.s} [J/K.kg], m_dot={self.ex.m_dot} [kg/s]")
-        print("=========================")
+        print("=== Radial compressor ===")
+        print(f"  m_dot = {self.m_dot:.4g} kg/s, N = {self.inputs['N_rot']:.0f} rpm")
+        exit_station = self.exit_station()
+        print(f"  P_ex (static, diffuser exit) = {self.states[exit_station]['P']/1e5:.4f} bar, "
+              f"total {self.states['0' + exit_station]['P']/1e5:.4f} bar")
+        print(f"  W_dot = {self.W_dot/1e3:.2f} kW, eta_ts = {self.eta_is:.4f}, eta_tt = {self.eta_is_tt:.4f}")

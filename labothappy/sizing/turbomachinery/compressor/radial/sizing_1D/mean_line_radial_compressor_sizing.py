@@ -1,986 +1,287 @@
-# --- loading libraries 
+"""
+Radial (centrifugal) compressor sizing: impeller + vaneless diffuser, mean line (2026-12-24 rewrite).
 
-from CoolProp.CoolProp import PropsSI
-from scipy.optimize import minimize, brentq
+Design model of Meroni et al., Applied Energy 232 (2018) 139-156 (Meroni PhD thesis DTU 2018, ch. 4.2, Table 4.1):
+decision variables psi_is, r1s/r2, r1h/r1s, b2/r2, beta2b (and the speed if bounded), blade number from eq. 4.1.
+The geometry is evaluated with the equations of the off-design model (component/compressor/compressor_radial_mean_line.py),
+so that the off-design model gives the design point back.
+Changes against Meroni (Basile 2026-12-24): inlet blade angles from the flow at zero incidence loss (no decision
+variable), vaneless diffuser radius from the radial integration up to the exit static pressure (Meroni: lumped
+relations with CP fixed to 0.44).
+Vaned diffuser (params diffuser = 'vaned', 2026-12-24): vaneless space up to r3 = r3_r2 r2, vane inlet angle = flow
+angle (zero incidence), throat opening o4 = 2 pi r3/Z_vd cos(alpha3b) - t_b3, vane exit radius r5 = r5_r3 r3 (decision
+variable), exit angle from the exit static pressure (Meroni p. 90).
+"""
 
-import CoolProp.CoolProp as CP
-import matplotlib.pyplot as plt
 import numpy as np
 import pyswarms as ps
+import CoolProp.CoolProp as CP
 
-from labothappy.correlations.turbomachinery.loss_models.radial_compressor_losses import radial_compressor_rotor_losses, radial_compressor_stator_losses
+from labothappy.component.compressor.compressor_radial_mean_line import CompressorRadialMeanLine
 
-import warnings
-warnings.filterwarnings("ignore")
-
-# ---------------------------------------------------------------------------
-# Helper: create a blank state dict with keys H, S, P, D, A, V
-# indexed by integer positions 1–5 (matching the old DataFrame indices).
-# ---------------------------------------------------------------------------
 
 class RadialCPMLDesign(object):
+    """
+    Inputs : mdot [kg/s], p0_su [Pa], T0_su [K] (total inlet), p_ex [Pa] (STATIC pressure at the diffuser exit).
+    Parameters:
+      Omega [rpm] (or Omega_bounds), t_b (blade thickness [m]; or t_b1, t_b2), eps_imp (tip clearance [m]),
+      eps_bf_imp (backface clearance [m]), k_imp (roughness [m]), b3_b2_ratio (default 1), r3_r2_max (default 3),
+      bounds psi_is_bounds, r1s_r2_bounds, r1h_r1s_bounds, b2_r2_bounds, xhi2_bounds (beta2b [deg]),
+      constraints M1s_rel_max, M1_rel_max, W2_W1s_min, alpha2_max [deg], o1_min, o1_max [m], DR_min, DR_max,
+      U2_max [m/s], r3_r2_min, r3_r2_max.
+      Vaned diffuser: diffuser = 'vaned', Z_vd [-], r3_r2 (vaneless space, default 1.05), t_b3, t_b5 (vane thickness at the
+      throat and exit [m], default 0), r5_r3_bounds; constraint alpha5_max [deg] (default 85).
+    Results: eta_is (total-to-static), eta_is_tt, W_dot, geometry (params), export_params_dict().
+    """
 
     def __init__(self, fluid):
-        # Inputs
-        self.inputs = {}
-        
-        # Params
-        self.params = {}  
-
-        # Abstract State 
         self.fluid = fluid
-        self.AS = CP.AbstractState('HEOS', fluid)
-        
-        # Blade Dictionary
-        self.stages = []
+        self.inputs = {}
+        self.params = {}
+        self.comp = CompressorRadialMeanLine()
+        self.reject_reason = None
 
-        # Velocity Triangle Data
-        self.Vel_Tri_R = {}
-        self.Vel_Tri_S = {}
-        
-        # Blade Row Efficiency
-        self.eta_blade_row = None
-        
-        self._STATE_KEYS = ('H', 'S', 'P', 'D', 'A', 'V')
-        
-        # State dicts – replaces pd.DataFrame(columns=[…], index=[1,2,3,4,5])
-        self.total_states  = {k: {i: np.nan for i in range(1, 6)} for k in self._STATE_KEYS}
-        self.static_states = {k: {i: np.nan for i in range(1, 6)} for k in self._STATE_KEYS}
-        
-        self.AS = CP.AbstractState('HEOS', fluid)
-            
-        # Nozzle and rotor losses initiated to 0
-        self.losses = { 
-            'DP0_S_volute' : 0,
-            'Dh_S_nozzle' : 0,
-        }
-        
-    def update_total_AS(self, CP_INPUTS, input_1, input_2, position):
-        self.AS.update(CP_INPUTS, input_1, input_2)
-        
-        self.total_states['H'][position] = self.AS.hmass()            
-        self.total_states['S'][position] = self.AS.smass()            
-        self.total_states['P'][position] = self.AS.p()            
-        self.total_states['D'][position] = self.AS.rhomass()            
-
-        try:        
-            self.total_states['A'][position] = self.AS.speed_sound()            
-        except:
-            self.total_states['A'][position] = -1  
-            
-        self.total_states['V'][position] = self.AS.viscosity()            
-        
-        return
-    
-    def update_static_AS(self, CP_INPUTS, input_1, input_2, position):
-        self.AS.update(CP_INPUTS, input_1, input_2)
-        
-        self.static_states['H'][position] = self.AS.hmass()            
-        self.static_states['S'][position] = self.AS.smass()            
-        self.static_states['P'][position] = self.AS.p()            
-        self.static_states['D'][position] = self.AS.rhomass()    
-        
-        try:        
-            self.static_states['A'][position] = self.AS.speed_sound()            
-        except:
-            self.static_states['A'][position] = -1            
-            
-        self.static_states['V'][position] = self.AS.viscosity()            
-
-        return
-    
-    # ---------------- Data Handling ----------------------------------------------------------------------
-    
-    def set_inputs(self, **parameters):
-        for key, value in parameters.items():
+    def set_inputs(self, **inputs):
+        for key, value in inputs.items():
             self.inputs[key] = value
-            
+
     def set_parameters(self, **parameters):
-            for key, value in parameters.items():
-                self.params[key] = value
+        for key, value in parameters.items():
+            self.params[key] = value
 
-    # ---------------- Flow Computations ------------------------------------------------------------------
-    
-    def designRotor(self):
-        
-        "R0) Initiate Rotor Design"
-        
-        self.AS.update(CP.PSmass_INPUTS, self.inputs['p_ex'], self.total_states['S'][1])
-        
-        h0s = self.AS.hmass()
-        self.Dh0s = h0s - self.total_states['H'][1]
-        
-        self.Vel_Tri_R['u2'] = u2 = np.sqrt(self.Dh0s / self.inputs['psi_is'])
-        
-        self.params['r2'] = r2 = u2 / self.omega
-        
-        self.Q   = self.inputs['mdot'] / self.total_states['D'][1]
-        self.phi = 4 * self.Q / (np.pi * u2 * (2*r2)**2)
-        
-        "R1) Rotor Inlet"
-        
-        self.params['r1s'] = r1s = r2 * self.inputs['r1s_r2']
-        self.params['r1h'] = r1h = r1s * self.inputs['r1h_r1s']
-        self.params['b1']  = b1  = r1s - r1h
-        
-        self.params['r1']    = r1     = np.sqrt((r1s**2 + r1h**2) / 2)
-        self.params['pitch1']= pitch1 = 2*np.pi*r1 / self.n_blade_R
-        self.params['b2']    = b2     = r2 * self.inputs['b2_r2']
+    #%% Geometry from the design variables
 
-        self.params['r1']       = r1  = (r1s + r1h) / 2
-        self.Vel_Tri_R['u1']    = u1  = self.omega * r1
-        
-        u1h = self.omega * r1h
-        u1s = self.omega * r1s
-        
-        self.A1 = b1 * pitch1 * self.n_blade_R
-        self.o1 = pitch1 * np.cos(np.pi/180 * self.inputs['xhi1']) - self.params['t_b']
-        
-        self.impeller_inlet_blockage = (
-            1 - self.n_blade_R * self.params['t_b']
-            / (np.pi * r1 * 2 * np.sin(np.pi * abs(self.inputs['xhi1']) / 180))
-        )
-        self.A1_th = np.pi * (r1s**2 - r1h**2) * self.impeller_inlet_blockage
+    def build_geometry(self, psi_is, r1s_r2, r1h_r1s, b2_r2, beta2b_deg, Omega):
+        """Impeller geometry [m, rad] of the design variables. Omega [rpm]."""
+        p, comp = self.params, self.comp
+        comp.set_inlet(self.inputs['p0_su'], self.inputs['T0_su'], self.fluid)
+        s0 = comp.states['0']
+        omega = Omega*2*np.pi/60
 
-        def compute_h1_new(h1): 
-            self.update_static_AS(CP.HmassSmass_INPUTS, h1, self.total_states['S'][1], 1)
-                        
-            self.Vel_Tri_R['vm1'] = vm1 = self.inputs['mdot'] / (self.static_states['D'][1] * self.A1_th)
-            
-            self.Vel_Tri_R['beta1'] = beta1 = 0
-            self.Vel_Tri_R['w1']    = w1    = vm1 / np.cos(beta1)
-            self.Vel_Tri_R['wu1']   = w1 * np.sin(beta1)
-            
-            self.Vel_Tri_R['vu1']   = vu1 = self.Vel_Tri_R['wu1'] + self.Vel_Tri_R['u1']
-            self.Vel_Tri_R['v1']    = v1  = np.sqrt(vm1**2 + vu1**2)
-            self.Vel_Tri_R['alpha1']= np.arccos(vm1 / v1)
-            
-            self.beta1h = np.arctan(u1h / vm1)
-            self.beta1s = np.arctan(u1s / vm1)
-            
-            self.w1s = vm1 / np.cos(self.beta1s)
-            self.w1h = vm1 / np.cos(self.beta1h)
-                        
-            h1_new = self.total_states['H'][1] - v1**2 / 2
-                        
-            return h1_new
+        # Exit radius from the isentropic work coefficient psi_is = Dh0s/u2^2 (Dh0s to the static exit pressure)
+        h_is = comp.state(CP.PSmass_INPUTS, self.inputs['p_ex'], s0['S'])['H']
+        self.Dh0s = h_is - s0['H']
+        u2 = np.sqrt(self.Dh0s/psi_is)
+        r2 = u2/omega
+        r1s = r1s_r2*r2
+        r1h = r1h_r1s*r1s
+        b2 = b2_r2*r2
 
-        def residual_h1(h1):
-            return h1 - compute_h1_new(h1)
-        
-        h1_min = self.total_states['H'][1] * 0.95
-        h1_max = self.total_states['H'][1]
-        
-        h1_solution = brentq(residual_h1, h1_min, h1_max, xtol=1e-6)
-                
-        "R2) Rotor Outlet"
-        
-        self.params['pitch2'] = pitch2 = 2*np.pi*r2 / self.n_blade_R
-        self.A2_th = b2 * pitch2 * self.n_blade_R
-        
-        self.A2_th = (
-            (2*np.pi*r2*b2 - self.n_blade_R*b2*self.params['t_b'])
-            * np.cos(np.pi * abs(self.inputs['xhi2']) / 180)
-        )
-        
-        # Slip Factor
-        self.sigma = 1 - np.sqrt(np.cos(self.inputs['xhi2']*np.pi/180)) / self.n_blade_R**0.7
-        angle_star_deg = 19 + 0.2*(90 - self.inputs['xhi2'])
-        sigma_star = np.sin(np.pi/180 * angle_star_deg)
-        
-        r1_r2_lim = (self.sigma - sigma_star) / (1 - sigma_star)
-        
-        if r1/r2 > r1_r2_lim:
-            num  = (r1/r2) - r1_r2_lim**(np.sqrt((90 - self.inputs['xhi2'])/10))
-            fact = 1 - (num / (1 - sigma_star))
-            self.sigma = self.sigma * fact
-        
-        def system_rotor(vm2):
+        # Blade number, Meroni eq. 4.1 (no splitter blades), with the total-to-static pressure ratio
+        PR = self.inputs['p_ex']/self.inputs['p0_su']
+        Z_full = int(np.floor(12.03 + 2.544*PR))
 
-            self.Vel_Tri_R['vm2'] = vm2
-        
-            rho2 = self.inputs['mdot'] / (vm2 * self.A2_th)
-            
-            self.Vel_Tri_R['vu2'] = vu2 = (
-                self.sigma * self.Vel_Tri_R['u2']
-                - vm2 * np.tan(self.inputs['xhi2'] * np.pi/180)
-            )
-            
-            self.dh0 = vu2*self.Vel_Tri_R['u2'] - self.Vel_Tri_R['vu1']*self.Vel_Tri_R['u1']
-            
-            h02 = self.total_states['H'][1] + self.dh0
-            
-            self.Vel_Tri_R['v2'] = v2 = np.sqrt(vu2**2 + vm2**2)
-            h2 = h02 - v2**2 / 2
-            
-            try:
-                self.AS.update(CP.DmassHmass_INPUTS, h2, rho2)
-                s2 = self.AS.smass()
-            except:   
-                try:
-                    s2 = PropsSI('S', 'H', h2, 'D', rho2, self.AS.fluid_names()[0]) 
-                except:
-                    return 1e6
+        # Axial length: former code r2 (0.1 + 2 phi), phi = 4 Q/(pi u2 (2 r2)^2) (source not given in the code)
+        Q = self.inputs['mdot']/s0['D']
+        phi = 4*Q/(np.pi*u2*(2*r2)**2)
+        L_z = r2*(0.1 + 2*phi)
 
-            self.update_static_AS(CP.HmassSmass_INPUTS, h2, s2, 2)
-            self.update_total_AS(CP.HmassSmass_INPUTS, h02, self.static_states['S'][2], 2)
+        t_b1 = p.get('t_b1', p.get('t_b'))
+        t_b2 = p.get('t_b2', p.get('t_b'))
 
-            self.AS.update(CP.PSmass_INPUTS, self.total_states['P'][2], self.total_states['S'][1])
-            h_is = self.AS.hmass()
-            
-            self.Vel_Tri_R['alpha2'] = alpha2 = np.arccos(vm2 / v2)
-            
-            if "L_z" not in self.params:
-                self.params['L_z'] = L_z = self.params['r2'] * (0.1 + 2*self.phi)
-            else:
-                L_z = self.params['L_z']
-                
-            self.Vel_Tri_R['wu2'] = wu2 = self.Vel_Tri_R['vu2'] - self.Vel_Tri_R['u2']
-            self.Vel_Tri_R['w2']  = w2  = np.sqrt(wu2**2 + vm2**2)
-            self.Vel_Tri_R['beta2'] = beta2 = np.arccos(vm2 / w2)
-            
-            self.rotor_losses = radial_compressor_rotor_losses(
-                A1=self.A1, A1_th=self.A1_th, alpha2=alpha2,
-                beta1=self.Vel_Tri_R['beta1'], beta1h=self.beta1h, beta1s=self.beta1s,
-                beta2=self.Vel_Tri_R['beta2'], b2=self.params['b2'], C_df=0.004, C_fi=0.004,
-                Dh0=self.dh0, eps_a=self.params['eps_imp'], eps_b=self.params['eps_bf_imp'],
-                eps_r=self.params['eps_imp'], k_roughness=self.params['k_imp'], L_z=L_z,
-                mdot=self.inputs['mdot'], mu1=self.static_states['V'][1],
-                mu2=self.static_states['V'][2], n_bl_r=self.n_blade_R,
-                rho1=self.static_states['D'][1], rho2=self.static_states['D'][2],
-                r1h=self.params['r1h'], r1s=self.params['r1s'], r2=self.params['r2'],
-                u2=self.Vel_Tri_R['u2'], vu2=vu2, v1m=self.Vel_Tri_R['vm1'], v2=v2,
-                w1=self.Vel_Tri_R['w1'], w1_th=self.Vel_Tri_R['w1'], w1h=self.w1h,
-                w1s=self.w1s, w2=w2, xhi1=self.inputs['xhi1']*np.pi/180,
-                xhi2=self.inputs['xhi2']*np.pi/180,
-            )
-            
-            h02_new = self.rotor_losses['tot'] + h_is
-            h2_new  = h02_new - v2**2 / 2
-            
-            self.update_static_AS(CP.HmassSmass_INPUTS, h2_new, self.static_states['S'][2], 2)
-            
-            try:
-                s2 = self.static_states['S'][2]
-                self.update_total_AS(CP.HmassSmass_INPUTS, h02, s2, 2)
-            except Exception:
-                return 1e6
-            
-            res = (h2 - h2_new) / h2_new
-            self.res_rotor_ex = res
-            
-            return res
-        
-        rho2_max_phys = 3.0 * self.static_states['D'][1]
-        vm2_min = self.inputs['mdot'] / (rho2_max_phys * self.A2_th)
-        vm2_max = self.inputs['mdot'] / (self.static_states['D'][1] * self.A2_th)
-        
-        res_min = system_rotor(vm2_min)
-        res_max = system_rotor(vm2_max)
-        
-        if res_min * res_max > 0:
-            raise ValueError()
-        
-        self.sol_rotor_ex = brentq(system_rotor, vm2_min, vm2_max, xtol=1e-6)
-        
-        if self.rotor_losses['tot'] > self.dh0:
-            raise ValueError()
-        
-        "Compute constraint terms"
-        
-        self.M1s_rel = self.w1s / self.static_states['A'][1]
-        self.M1_rel  = self.Vel_Tri_R['w1'] / self.static_states['A'][1]
-        self.W2_W1s  = self.Vel_Tri_R['w2'] / self.w1s
-        
-        vu1 = self.Vel_Tri_R['vu1']
-        vu2 = self.Vel_Tri_R['vu2']
-        u2  = self.Vel_Tri_R['u2']
-        self.DR = 1.0 - (vu2 + vu1) / (2.0 * u2)
-        
-        return
+        # Inlet blade angles: flow angle at the RMS radius at zero incidence loss, beta1_opt = beta1 (Meroni eq. C.1:
+        # tan(beta1b) = A_th1/A1 tan(beta1)), A_th1 depends on beta1b: fixed point. tan(beta) proportional to r.
+        r1 = np.sqrt((r1s**2 + r1h**2)/2)
+        A1 = np.pi*(r1s**2 - r1h**2)
+        h01, s01 = s0['H'], s0['S']
+        rho1 = s0['D']
+        for _ in range(100):
+            vm1 = self.inputs['mdot']/(rho1*A1)
+            rho_new = comp.state(CP.HmassSmass_INPUTS, h01 - vm1**2/2, s01)['D']
+            if abs(rho_new - rho1) < 1e-12*rho1:
+                break
+            rho1 = rho_new
+        tan_beta1 = omega*r1/vm1
+        beta1b = np.arctan(tan_beta1)
+        for _ in range(100):
+            A_th1 = A1 - Z_full*t_b1*(r1s - r1h)/np.cos(beta1b)
+            beta1b_new = np.arctan(A_th1/A1*tan_beta1)
+            if abs(beta1b_new - beta1b) < 1e-12:
+                break
+            beta1b = beta1b_new
+        beta1bs = np.arctan(np.tan(beta1b)*r1s/r1)
+        beta1bh = np.arctan(np.tan(beta1b)*r1h/r1)
 
-#%%
+        return dict(r1s=r1s, r1h=r1h, r2=r2, b2=b2, L_z=L_z, Z_full=Z_full, Z_splitter=0, LR_splitter=0,
+                    beta1bs=beta1bs, beta1bh=beta1bh, beta2b=np.radians(beta2b_deg), t_b1=t_b1, t_b2=t_b2,
+                    eps_a=p['eps_imp'], eps_r=p['eps_imp'], eps_b=p['eps_bf_imp'], k_s=p['k_imp'])
 
-    def designStator(self):
+    #%% One design
 
-        "S3) Vaneless Space Exhaust"
-        self.static_states['P'][3] = p3 = (
-            self.static_states['P'][2]
-            + self.params["CP"] * (self.total_states['P'][2] - self.static_states['P'][2])
-        )
-        self.total_states['H'][3] = h03 = self.total_states['H'][2]
-        
-        def vaneless_system(x):
-        
-            s3 = x
-        
-            self.update_total_AS(CP.HmassSmass_INPUTS, self.total_states['H'][3], s3, 3)
-            self.update_static_AS(CP.PSmass_INPUTS, self.static_states['P'][3], s3, 3)
-        
-            p03 = self.total_states['P'][3]
-            K   = (self.total_states['P'][2] - p03) / (self.total_states['P'][2] - self.static_states['P'][2])
-            CP_id = self.params['CP'] + K 
-        
-            self.Vel_Tri_S['v3']    = v3  = np.sqrt(2*(self.total_states['H'][3] - self.static_states['H'][3]))
-            self.Vel_Tri_S['alpha3'] = self.Vel_Tri_R['alpha2']
-            self.Vel_Tri_S['vm3']   = vm3 = v3 * np.cos(self.Vel_Tri_S['alpha3'])
-            self.Vel_Tri_S['vu3']   = vu3 = v3 * np.sin(self.Vel_Tri_S['alpha3'])
-            self.Vel_Tri_S['u3']    = u3  = self.Vel_Tri_R['u2'] * self.inputs['r3_r2']
-            self.Vel_Tri_S['wu3']   = wu3 = vu3 - u3
-            self.Vel_Tri_S['wm3']   = wm3 = vm3
-            self.Vel_Tri_S['w3']    = np.sqrt(wm3**2 + wu3**2)
-            self.Vel_Tri_S['beta3'] = beta3 = np.arctan(wu3 / wm3)
-            
-            res = (self.inputs['mdot'] - (vm3 * self.static_states['D'][3] * self.A2_th) * (1-CP_id)**(-0.5))**2
-            
-            return res
-            
-        self.AS.update(CP.HmassP_INPUTS, h03, p3)
-        s3_max = self.AS.smass()
-        s3_min = self.static_states['S'][2]
-        
-        sol = minimize(vaneless_system, s3_min, method='L-BFGS-B', bounds=[(s3_min, s3_max)],
-                       options={'ftol': 1e-8, 'gtol': 1e-8})
-    
-        "S4) Vaned Diffuser Inlet"
-        s4  = self.static_states['S'][3]
-        h04 = self.total_states['H'][3]
-        
-        self.update_total_AS(CP.HmassSmass_INPUTS, h04, s4, 4)
-        self.params['r3']  = self.params['r2'] * self.inputs['r3_r2']
-        self.Vel_Tri_R['u3'] = self.Vel_Tri_R['u2'] * self.inputs['r3_r2']
-        self.params['b3']  = self.params['b2'] * self.params['b3_b2_ratio']
+    def design_point(self, psi_is, r1s_r2, r1h_r1s, b2_r2, beta2b_deg, Omega=None, r5_r3=None):
+        """
+        One design without optimisation. Omega [rpm] (default params['Omega']); r5_r3: vane exit / inlet radius ratio
+        (vaned diffuser only). Raises ValueError with the reason when the design cannot be solved (choked row, exit
+        pressure not reached). Returns eta_is (total-to-static).
+        """
+        Omega = self.params['Omega'] if Omega is None else Omega
+        self.Omega = Omega
+        comp = self.comp
+        comp.params = {}
+        comp.set_parameters(**self.build_geometry(psi_is, r1s_r2, r1h_r1s, b2_r2, beta2b_deg, Omega))
+        comp.solve_impeller(self.inputs['mdot'], Omega)
+        if self.params.get('diffuser', 'vaneless') == 'vaned':
+            self.design_vaned_diffuser(r5_r3)
+            comp.performance(comp.states['5'], comp.states['05'])
+        else:
+            comp.vaneless_design_radius(self.inputs['p_ex'], b3_b2=self.params.get('b3_b2_ratio', 1.0),
+                                        r3_r2_max=self.params.get('r3_r2_max', 3.0))
+            comp.performance(comp.states['3'], comp.states['03'])
+        self.eta_is, self.eta_is_tt, self.W_dot = comp.eta_is, comp.eta_is_tt, comp.W_dot
+        return self.eta_is
 
-        self.params['pitch3'] = pitch3 = 2*np.pi*self.params['r3'] / self.n_blade_R
-        self.A3 = pitch3 * self.params['b2'] * self.n_blade_R
-        
-        def vaned_diffuser_inlet_system(x):
-            h4 = x
-            self.update_static_AS(CP.HmassSmass_INPUTS, h4, s4, 4)
+    def design_vaned_diffuser(self, r5_r3):
+        """Vaneless space up to r3 = r3_r2 r2, then vaned diffuser: inlet vane angle = flow angle, throat opening from
+        the vane pitch, exit angle from the exit static pressure (see the module docstring)."""
+        p, comp = self.params, self.comp
+        cp = comp.params
+        cp['r3'] = p.get('r3_r2', 1.05)*cp['r2']
+        cp['b3'] = p.get('b3_b2_ratio', 1.0)*cp['b2']
+        comp.vaneless_offdesign()
+        alpha3b = comp.velocities['alpha3']
+        cp['Z_vd'] = p['Z_vd']
+        cp['alpha3b'] = alpha3b
+        cp['o4'] = 2*np.pi*cp['r3']/p['Z_vd']*np.cos(alpha3b) - p.get('t_b3', 0.0)
+        cp['b4'] = cp['b3']
+        cp['b5'] = cp['b3']
+        cp['r5'] = r5_r3*cp['r3']
+        cp['t_b5'] = p.get('t_b5', 0.0)
+        if cp['o4'] <= 0:
+            raise ValueError("vaned diffuser: throat opening <= 0 (vane thickness larger than the pitch)")
+        comp.vaned_design_angle(self.inputs['p_ex'], alpha5_max=np.radians(p.get('alpha5_max', 85.0)))
 
-            self.Vel_Tri_S['v4']  = v4  = np.sqrt(2*(self.total_states['H'][4] - h4))
-            self.Vel_Tri_S['vu4'] = vu4 = self.Vel_Tri_S['vu3']
-            self.Vel_Tri_S['vm4'] = vm4 = np.sqrt(max(v4**2 - vu4**2, 0))
-            self.Vel_Tri_S['alpha4'] = alpha4 = np.arctan(vu4 / vm4)
-            
-            self.Vel_Tri_S['u4']   = u4  = self.Vel_Tri_R['u3']
-            self.Vel_Tri_S['wu4']  = wu4 = vu4 - u4
-            self.Vel_Tri_S['wm4']  = wm4 = vm4
-            self.Vel_Tri_S['w4']   = np.sqrt(wm4**2 + wu4**2)
-            self.Vel_Tri_S['beta4']= beta4 = np.arctan(wu4 / wm4)
-            
-            res = vm4 - self.inputs['mdot'] / (self.static_states['D'][4] * self.A3)
-            self.res_diff_in = res
-            return res
-        
-        h4_min = self.static_states['H'][3] * 0.9
-        h4_max = self.total_states['H'][4]
-        
-        self.sol_vaned_diff = brentq(vaned_diffuser_inlet_system, h4_min, h4_max, xtol=1e-6)
-        
-        self.o4    = pitch3 * np.cos(self.Vel_Tri_S['alpha4']) - self.params['t_b']
-        self.A3_th = self.o4 * self.params['b2'] * self.n_blade_R
-        
-        self.params['xhi4'] = self.Vel_Tri_S['alpha4']
-
-        "S5) Vaned Diffuser Outlet"
-        
-        self.params['r5'] = self.params['r3'] * self.inputs['r5_r3']
-        self.A5 = self.A3_th * self.params['b5_b3'] * self.inputs['r5_r3']
-        self.params['b5'] = self.params['b3'] * self.params['b5_b3']
-        
-        def system_stator(x):
-            alpha5 = x[0]
-            v5     = x[1]
-        
-            vu5 = v5 * np.sin(alpha5)
-            vm5 = v5 * np.cos(alpha5)
-        
-            self.Vel_Tri_S['alpha5'] = alpha5
-            self.Vel_Tri_S['vm5']    = vm5
-            self.Vel_Tri_S['v5']     = v5
-            self.Vel_Tri_S['vu5']    = vu5
-        
-            h05 = self.total_states['H'][4]
-            h5  = h05 - v5**2 / 2
-        
-            self.stator_losses = radial_compressor_stator_losses(
-                A4=self.A3, A4_th=self.A3_th, beta4=self.Vel_Tri_S['beta4'], C_f=0.004,
-                r3=self.params['r3'], r4=self.params['r3'], r5=self.params['r5'],
-                vm=vm5, w4=self.Vel_Tri_S['w4'], xhi3=self.Vel_Tri_S['alpha3'],
-                xhi4=self.Vel_Tri_S['alpha4'], xhi5=alpha5,
-            )
-        
-            self.AS.update(CP.PSmass_INPUTS, self.inputs['p_ex'], self.static_states['S'][4])
-            h5is = self.AS.hmass()
-        
-            h5_new = h5is + self.stator_losses['tot']
-            self.AS.update(CP.HmassSmass_INPUTS, h5_new, self.static_states['S'][4])
-            p5 = self.AS.p()
-            self.update_static_AS(CP.HmassP_INPUTS, h5_new, p5, 5)
-            self.update_total_AS(CP.HmassSmass_INPUTS, h05, self.static_states['S'][5], 5)
-        
-            res1 = (h5 - h5_new) / h05
-            res2 = (self.A5*self.Vel_Tri_S['vm5']*self.static_states['D'][5] - self.inputs['mdot'])/self.inputs['mdot']
-        
-            self.params['xhi5'] = alpha5
-        
-            return [res1, res2]
-        
-        from scipy.optimize import least_squares
-
-        alpha5_guess = self.Vel_Tri_S['alpha4'] * 0.5
-        v5_guess     = self.inputs['mdot'] / (self.static_states['D'][4] * self.A5)
-        
-        v5_upper    = self.inputs['mdot'] / (self.static_states['D'][4] * self.A5)
-        alpha5_lb   = 0 * np.pi/180
-        alpha5_ub   = 85 * np.pi/180
-        
-        self.sol_sys_stator = least_squares(
-            system_stator,
-            x0     = [alpha5_guess, v5_guess],
-            bounds = ([alpha5_lb, 1.0], [alpha5_ub, v5_upper]),
-            method = 'trf',
-        )
-        
-        alpha5_sol, v5_sol = self.sol_sys_stator.x
-        
-        return
-
-#%%
+    def constraint_values(self):
+        """Values checked against the constraints of Meroni Table 4.1."""
+        comp, p = self.comp, self.comp.params
+        V, g, st1 = comp.velocities, comp.geometry, comp.states['1']
+        pitch1 = 2*np.pi*g['r1']/p['Z_full']
+        return dict(M1s_rel=V['w1s']/st1['A'],
+                    M1_rel=V['w1']/st1['A'],
+                    W2_W1s=V['w2']/V['w1s'],
+                    alpha2=np.degrees(V['alpha2']),
+                    o1=pitch1*np.cos(g['beta1b']) - p['t_b1'],
+                    DR=1 - V['vu2']/(2*V['u2']),            # degree of reaction, no inlet swirl
+                    U2=V['u2'],
+                    r3_r2=p['r3']/p['r2'])
 
     def designSystem(self, x):
-        
-        self.penalty_factor = 100
-        
-        if "Omega_bounds" in self.params or "omega_bounds" in self.params:   
-            self.inputs['psi_is']   = x[0]
-            self.inputs['r1s_r2']   = x[1]
-            self.inputs['r1h_r1s']  = x[2]
-            self.inputs['b2_r2']    = x[3]
-            self.inputs['r5_r3']    = x[4]
-            self.inputs['r3_r2']    = x[5]
-            self.inputs['xhi1']     = x[6]
-            self.inputs['xhi2']     = x[7]
-            self.inputs['Omega']    = self.params['Omega'] = x[8]
-        else:
-            self.inputs['psi_is']   = x[0]
-            self.inputs['r1s_r2']   = x[1]
-            self.inputs['r1h_r1s']  = x[2]
-            self.inputs['b2_r2']    = x[3]
-            self.inputs['r5_r3']    = x[4]
-            self.inputs['r3_r2']    = x[5]
-            self.inputs['xhi1']     = x[6]
-            self.inputs['xhi2']     = x[7]
-        
-        self.update_total_AS(CP.PT_INPUTS, self.inputs['p0_su'], self.inputs['T0_su'], 1)
-        self.update_static_AS(CP.PT_INPUTS, self.inputs['p0_su'], self.inputs['T0_su'], 1)
-    
-        self.PR       = self.inputs['p_ex'] / self.inputs['p0_su']
-        self.n_blade_R = np.floor(12.03 + 2.544*self.PR)
-        self.omega    = self.params['Omega'] * (2*np.pi) / 60
-        
-        try:            
-            self.designRotor()
-            
-            eta_diff_min = 0.95
-            p_req = self.inputs['p_ex'] / eta_diff_min
-            
-            if self.total_states['P'][2] < p_req:
-                res = abs((p_req - self.total_states['P'][2]) / p_req)
-                return res * 500
+        """Objective of the PSO: -eta_is + penalties (1000 + 0 when the design cannot be solved)."""
+        self.reject_reason = None
+        vaned = self.params.get('diffuser', 'vaneless') == 'vaned'
+        r5_r3 = x[5] if vaned else None
+        n_base = 6 if vaned else 5
+        Omega = x[n_base] if len(x) > n_base else None
+        try:
+            self.design_point(*x[:5], Omega=Omega, r5_r3=r5_r3)
+        except ValueError as error:
+            self.reject_reason = str(error)
+            return 1000
 
-        except:
-            return 2222
-        
-        try:            
-            self.designStator()
-        except:
-            return 1100
-        
         p = self.params
-    
+        values = self.constraint_values()
         self.error_log = []
         penalty = 0.0
-        
-        if self.M1s_rel > p['M1s_rel_max']:
-            delta = (self.M1s_rel - p['M1s_rel_max']) / p['M1s_rel_max']
-            penalty += delta
-            self.error_log.append(('M1s_rel', delta))
-        
-        if self.M1_rel > p['M1_rel_max']:
-            delta = (self.M1_rel - p['M1_rel_max']) / p['M1_rel_max']
-            penalty += delta
-            self.error_log.append(('M1_rel', delta))
-        
-        if self.W2_W1s < p['W2_W1s_min']:
-            delta = (p['W2_W1s_min'] - self.W2_W1s) / p['W2_W1s_min']
-            penalty += delta
-            self.error_log.append(('W2_W1s', delta))
-        
-        alpha2_deg = abs(self.Vel_Tri_R['alpha2']) * 180.0 / np.pi
-        if alpha2_deg > p['alpha2_max']:
-            delta = (alpha2_deg - p['alpha2_max']) / p['alpha2_max']
-            penalty += delta
-            self.error_log.append(('alpha2_deg', delta))
-        
-        if self.o1 < p['o1_min']:
-            delta = (p['o1_min'] - self.o1) / p['o1_min']
-            penalty += delta
-            self.error_log.append(('o1_low', delta))
-        elif self.o1 > p['o1_max']:
-            delta = (self.o1 - p['o1_max']) / p['o1_max']
-            penalty += delta
-            self.error_log.append(('o1_high', delta))
-        
-        if self.DR < p['DR_min']:
-            delta = (p['DR_min'] - self.DR) / (p['DR_max'] - p['DR_min'])
-            penalty += delta
-            self.error_log.append(('DR_low', delta))
-        elif self.DR > p['DR_max']:
-            delta = (self.DR - p['DR_max']) / (p['DR_max'] - p['DR_min'])
-            penalty += delta
-            self.error_log.append(('DR_high', delta))
-        
-        if self.Vel_Tri_R['u2'] > p['U2_max']:
-            delta = (self.Vel_Tri_R['u2'] - p['U2_max']) / p['U2_max']
-            penalty += delta
-            self.error_log.append(('u2', delta))
-        
-        if self.inputs['r3_r2'] < p['r3_r2_min']:
-            delta = (p['r3_r2_min'] - self.inputs['r3_r2']) / p['r3_r2_min']
-            penalty += delta
-            self.error_log.append(('r3_r2_low', delta))
-        elif self.inputs['r3_r2'] > p['r3_r2_max']:
-            delta = (self.inputs['r3_r2'] - p['r3_r2_max']) / p['r3_r2_max']
-            penalty += delta
-            self.error_log.append(('r3_r2_high', delta))
-        
-        # Total-static efficiency
-        self.AS.update(CP.PSmass_INPUTS, self.static_states['P'][5], self.total_states['S'][1])
-        hout_is = self.AS.hmass()
-        self.eta_is = (hout_is - self.total_states['H'][1]) / \
-                      (self.static_states['H'][5] - self.total_states['H'][1])
-        
-        # Total-total efficiency
-        self.AS.update(CP.PSmass_INPUTS, self.total_states['P'][5], self.total_states['S'][1])
-        hout_is = self.AS.hmass()
-        self.eta_is_tt = (hout_is - self.total_states['H'][1]) / \
-                         (self.total_states['H'][5] - self.total_states['H'][1])
-        
-        if self.res_rotor_ex > 1e-3:
-            penalty += self.res_rotor_ex
-            
-        if penalty > 0:
-            return -self.eta_is + penalty * self.penalty_factor
-        
-        self.AS.update(CP.PSmass_INPUTS, self.total_states['P'][5], self.total_states['S'][1])
-        h05_is = self.AS.hmass()
-        self.Dh0s_2 = h05_is - self.total_states['H'][1]
-               
-        return -self.eta_is
-    
-    def design(self, n_particles = 100, max_iter = 100, patience = 15):
-        
-        if "omega_bounds" in self.params:
-            bounds = (np.array([
-                self.params['psi_is_bounds'][0],
-                self.params['r1s_r2_bounds'][0],
-                self.params['r1h_r1s_bounds'][0],
-                self.params['b2_r2_bounds'][0],
-                self.params['r5_r3_bounds'][0],
-                self.params['r3_r2_bounds'][0],
-                self.params['xhi1_bounds'][0],
-                self.params['xhi2_bounds'][0],
-                self.params['omega_bounds'][0],
-            ]),
-            np.array([
-                self.params['psi_is_bounds'][1],
-                self.params['r1s_r2_bounds'][1],
-                self.params['r1h_r1s_bounds'][1],
-                self.params['b2_r2_bounds'][1],
-                self.params['r5_r3_bounds'][1],
-                self.params['r3_r2_bounds'][1],
-                self.params['xhi1_bounds'][1],
-                self.params['xhi2_bounds'][1],
-                self.params['omega_bounds'][1],
-            ]))
-            
-        elif "Omega_bounds" in self.params:
-            bounds = (np.array([
-                self.params['psi_is_bounds'][0],
-                self.params['r1s_r2_bounds'][0],
-                self.params['r1h_r1s_bounds'][0],
-                self.params['b2_r2_bounds'][0],
-                self.params['r5_r3_bounds'][0],
-                self.params['r3_r2_bounds'][0],
-                self.params['xhi1_bounds'][0],
-                self.params['xhi2_bounds'][0],
-                self.params['Omega_bounds'][0],
-            ]),
-            np.array([
-                self.params['psi_is_bounds'][1],
-                self.params['r1s_r2_bounds'][1],
-                self.params['r1h_r1s_bounds'][1],
-                self.params['b2_r2_bounds'][1],
-                self.params['r5_r3_bounds'][1],
-                self.params['r3_r2_bounds'][1],
-                self.params['xhi1_bounds'][1],
-                self.params['xhi2_bounds'][1],
-                self.params['Omega_bounds'][1],
-            ]))
-            
-        else:
-            bounds = (np.array([
-                self.params['psi_is_bounds'][0],
-                self.params['r1s_r2_bounds'][0],
-                self.params['r1h_r1s_bounds'][0],
-                self.params['b2_r2_bounds'][0],
-                self.params['r5_r3_bounds'][0],
-                self.params['r3_r2_bounds'][0],
-                self.params['xhi1_bounds'][0],
-                self.params['xhi2_bounds'][0],
-            ]),
-            np.array([
-                self.params['psi_is_bounds'][1],
-                self.params['r1s_r2_bounds'][1],
-                self.params['r1h_r1s_bounds'][1],
-                self.params['b2_r2_bounds'][1],
-                self.params['r5_r3_bounds'][1],
-                self.params['r3_r2_bounds'][1],
-                self.params['xhi1_bounds'][1],
-                self.params['xhi2_bounds'][1],
-            ]))
-    
-        def objective_wrapper(x):
-            costs = []
-            for xi in x:
-                c = self.designSystem(xi)
-                costs.append(c)
-            return np.asarray(costs, dtype=float)
-    
-        optimizer = ps.single.GlobalBestPSO(
-            n_particles=n_particles,
-            dimensions=len(bounds[0]),
-            options={'c1': 1.5, 'c2': 2.0, 'w': 0.7},
-            bounds=bounds,
-        )
-    
-        tol              = 1e-3
-        no_improve_counter = 0
-        best_cost        = np.inf
-    
-        for i in range(max_iter):
-            optimizer.optimize(objective_wrapper, iters=1, verbose=False)
-            current_best = optimizer.swarm.best_cost
-    
-            print(f"--------------------------")
-            print(f"Iteration: {i+1}/{max_iter}")
-            print(f"Current best: {current_best}")
-            print(f"--------------------------")
+        maxima = dict(M1s_rel='M1s_rel_max', M1_rel='M1_rel_max', alpha2='alpha2_max', o1='o1_max', DR='DR_max',
+                      U2='U2_max', r3_r2='r3_r2_max')
+        minima = dict(W2_W1s='W2_W1s_min', o1='o1_min', DR='DR_min', r3_r2='r3_r2_min')
+        if vaned:
+            # r3 is fixed by r3_r2 with a vaned diffuser: the vaneless radius ratio constraints do not apply
+            del maxima['r3_r2'], minima['r3_r2']
+        for name, key in maxima.items():
+            if key in p and values[name] > p[key]:
+                delta = (values[name] - p[key])/abs(p[key])
+                penalty += delta
+                self.error_log.append((name, delta))
+        for name, key in minima.items():
+            if key in p and values[name] < p[key]:
+                delta = (p[key] - values[name])/max(abs(p[key]), 1e-12)
+                penalty += delta
+                self.error_log.append((name, delta))
+        return -self.eta_is + 100*penalty
 
-            batch_best = getattr(self, "_last_batch_max_wdot", self.inputs.get("W_dot", 0.0))
-            if batch_best > self.inputs.get("W_dot", 0.0):
-                self.inputs["W_dot"] = batch_best
-    
+    #%% Optimisation
+
+    def design(self, n_particles=100, max_iter=100, patience=15):
+        names = ['psi_is_bounds', 'r1s_r2_bounds', 'r1h_r1s_bounds', 'b2_r2_bounds', 'xhi2_bounds']
+        if self.params.get('diffuser', 'vaneless') == 'vaned':
+            names.append('r5_r3_bounds')
+        if 'Omega_bounds' in self.params:
+            names.append('Omega_bounds')
+        lower = np.array([self.params[name][0] for name in names], dtype=float)
+        upper = np.array([self.params[name][1] for name in names], dtype=float)
+
+        def objective(X):
+            return np.array([self.designSystem(x) for x in X], dtype=float)
+
+        optimizer = ps.single.GlobalBestPSO(n_particles=n_particles, dimensions=len(names),
+                                            options={'c1': 1.5, 'c2': 2.0, 'w': 0.7}, bounds=(lower, upper))
+        tol = 1e-3
+        best_cost = np.inf
+        no_improve = 0
+        for i in range(max_iter):
+            optimizer.optimize(objective, iters=1, verbose=False)
+            current_best = optimizer.swarm.best_cost
+            print(f"Iteration {i + 1}/{max_iter}: best cost {current_best:.5f}")
             if current_best < best_cost - tol:
                 best_cost = current_best
-                no_improve_counter = 0
+                no_improve = 0
             else:
-                no_improve_counter += 1
-
-            if no_improve_counter >= patience:
+                no_improve += 1
+            if no_improve >= patience:
                 print("Stopping early due to stagnation.")
                 break
-    
-        best_pos = optimizer.swarm.best_pos
-        self.designSystem(best_pos)
-        
-        return
+        self.best_pos = optimizer.swarm.best_pos
+        self.designSystem(self.best_pos)
+        return self.best_pos
+
+    #%% Export
+
+    def export_params_dict(self):
+        """Geometry for the off-design model: CompressorRadialMeanLine.set_parameters(**export) works, plus the design
+        point (mdot_rated [kg/s], N_rot_rated [rpm], p0_su, T0_su, p_ex [Pa], efficiencies)."""
+        params = dict(self.comp.params)
+        params.update(type='Radial Compressor', mdot_rated=self.inputs['mdot'], N_rot_rated=self.Omega,
+                      p0_su=self.inputs['p0_su'], T0_su=self.inputs['T0_su'], p_ex=self.inputs['p_ex'],
+                      W_dot_rated=self.W_dot, total_to_static_efficiency=self.eta_is,
+                      total_to_total_efficiency=self.eta_is_tt)
+        return params
+
 
 if __name__ == "__main__":
 
-    fluid = "CO2" # CO2 / R134a / Air_1 / Air_2 / Air_3    
-    
-    eta_is_vec = []
-    
-    for i in range(1):
-        
-        if fluid == "CO2":
-            Comp_des = RadialCPMLDesign('CO2')
-            
-            Comp_des.set_inputs(
-                mdot  = 2.15,
-                p0_su = 76.9*1e5,
-                T0_su = 305.97,
-                p_ex  = 96.894*1e5,
-            )
-            
-            Comp_des.set_parameters(
-                t_b          = 0.762*1e-3,
-                eps_imp      = 0.254*1e-3,
-                eps_bf_imp   = 0.254*1e-3,
-                k_imp        = 0.01*1e-3,
-                b3_b2_ratio  = 1,
-                b5_b3        = 1,
-                L_z          = 0.1137,
-                CP           = 0.44,
-                Omega        = 50000,
-                
-                psi_is_bounds  = [0.3, 1.1],
-                r1s_r2_bounds  = [0.4, 0.7],
-                r1h_r1s_bounds = [0.25, 0.4],
-                b2_r2_bounds   = [0.02, 0.1],
-                r5_r3_bounds   = [1.01, 1.5],
-                r3_r2_bounds   = [1.05, 2],
-                xhi1_bounds    = [40, 70],
-                xhi2_bounds    = [20, 55],
-                
-                M1s_rel_max  = 1.4,
-                M1_rel_max   = 0.9,
-                W2_W1s_min   = 0.25,
-                alpha2_max   = 85.0,
-                o1_min       = 1.49e-3,
-                o1_max       = 50e-3,
-                DR_min       = -0.1,
-                DR_max       = 0.9,
-                U2_max       = 400.0,
-                r3_r2_min    = 1.05,
-                r3_r2_max    = 2.0,
-            )
-            
-            Comp_des.design()
-        
-        elif fluid == "CO2_MW":
-            Comp_des = RadialCPMLDesign('CO2')
-            
-            # Comp_des.set_inputs(
-            #     mdot  = 5*10.84,
-            #     p0_su = 4069717,
-            #     T0_su = 299.13,
-            #     p_ex  = 8406420,
-            # )
-            
-            # Comp_des.set_inputs(
-            #     mdot  = 5*10.84,
-            #     p0_su = 8406420,
-            #     T0_su = 65+273.15,
-            #     p_ex  = 17364328,
-            # )
-            
-            Comp_des.set_inputs(
-                mdot  = 5*10.84,
-                p0_su = 4069717,
-                T0_su = 299.13,
-                p_ex  = 17364328,
-            )
-            
-            Comp_des.set_parameters(
-                t_b          = 0.762*1e-3,
-                eps_imp      = 0.254*1e-3,
-                eps_bf_imp   = 0.254*1e-3,
-                k_imp        = 0.01*1e-3,
-                b3_b2_ratio  = 1,
-                b5_b3        = 1,
-                # L_z          = 0.1137,
-                CP           = 0.44,
-                Omega        = 20000,
-                psi_is_bounds  = [0.3, 1.1],
-                r1s_r2_bounds  = [0.4, 0.7],
-                r1h_r1s_bounds = [0.25, 0.4],
-                b2_r2_bounds   = [0.02, 0.1],
-                r5_r3_bounds   = [1.01, 1.5],
-                r3_r2_bounds   = [1.05, 2],
-                xhi1_bounds    = [40, 70],
-                xhi2_bounds    = [20, 55],
-                M1s_rel_max  = 1.4,
-                M1_rel_max   = 0.9,
-                W2_W1s_min   = 0.25,
-                alpha2_max   = 85.0,
-                o1_min       = 1.49e-3,
-                o1_max       = 50e-3,
-                DR_min       = -0.1,
-                DR_max       = 0.9,
-                U2_max       = 400.0,
-                r3_r2_min    = 1.05,
-                r3_r2_max    = 2.0,
-            )
-            
-            Comp_des.design()
-        
-        elif fluid == "R134a":
-            Comp_des = RadialCPMLDesign('R134a')
-            
-            Comp_des.set_inputs(
-                mdot  = 0.039,
-                p0_su = 1.65*1e5,
-                T0_su = 265,
-                p_ex  = 3.8775*1e5,
-            )
-            
-            Comp_des.set_parameters(
-                t_b          = 0.1*1e-3,
-                eps_imp      = 0.15*1e-3,
-                eps_bf_imp   = 1*1e-3,
-                k_imp        = 0.01*1e-3,
-                b3_b2_ratio  = 1,
-                b5_b3        = 1,
-                L_z          = 0.007693,
-                CP           = 0.44,
-                Omega        = 180000,
-                psi_is_bounds  = [0.3, 0.5],
-                r1s_r2_bounds  = [0.6, 0.7],
-                r1h_r1s_bounds = [0.3, 0.4],
-                b2_r2_bounds   = [0.02, 0.3],
-                r5_r3_bounds   = [1.01, 1.3],
-                r3_r2_bounds   = [1.05, 1.2],
-                xhi1_bounds    = [40, 60],
-                xhi2_bounds    = [40, 55],
-                M1s_rel_max  = 1.4,
-                M1_rel_max   = 0.9,
-                W2_W1s_min   = 0.25,
-                alpha2_max   = 85.0,
-                o1_min       = 1e-3,
-                o1_max       = 50e-3,
-                DR_min       = -0.1,
-                DR_max       = 0.9,
-                U2_max       = 400.0,
-                r3_r2_min    = 1.05,
-                r3_r2_max    = 2.0,
-            )
-            
-            Comp_des.design()
-        
-        elif fluid == "Air_1":
-            Comp_des = RadialCPMLDesign('Air')
-            
-            Comp_des.set_inputs(
-                mdot  = 5.32,
-                p0_su = 1.01*1e5,
-                T0_su = 288.15,
-                p_ex  = 2.02*1e5,
-            )
-            
-            Comp_des.set_parameters(
-                t_b          = 2.11*1e-3,
-                eps_imp      = 0.372*1e-3,
-                eps_bf_imp   = 0.372*1e-3,
-                k_imp        = 0.002*1e-3,
-                b3_b2_ratio  = 1,
-                b5_b3        = 1,
-                L_z          = 0.13,
-                CP           = 0.44,
-                Omega        = 14000,
-                psi_is_bounds  = [0.3, 0.7],
-                r1s_r2_bounds  = [0.4, 0.7],
-                r1h_r1s_bounds = [0.25, 0.4],
-                b2_r2_bounds   = [0.02, 0.8],
-                r5_r3_bounds   = [1.01, 1.5],
-                r3_r2_bounds   = [1.05, 2],
-                xhi1_bounds    = [40, 70],
-                xhi2_bounds    = [20, 55],
-                M1s_rel_max  = 1.4,
-                M1_rel_max   = 0.9,
-                W2_W1s_min   = 0.25,
-                alpha2_max   = 85.0,
-                o1_min       = 1e-3,
-                o1_max       = 50e-3,
-                DR_min       = -0.1,
-                DR_max       = 0.9,
-                U2_max       = 400.0,
-                r3_r2_min    = 1.05,
-                r3_r2_max    = 2.0,
-            )
-            
-            Comp_des.design()
-        
-        elif fluid == "Air_2":
-            Comp_des = RadialCPMLDesign('Air')
-            
-            Comp_des.set_inputs(
-                mdot  = 4.54,
-                p0_su = 1.01*1e5,
-                T0_su = 288.15,
-                p_ex  = 1.8281*1e5,
-            )
-            
-            Comp_des.set_parameters(
-                t_b          = 2.11*1e-3,
-                eps_imp      = 0.235*1e-3,
-                eps_bf_imp   = 0.235*1e-3,
-                k_imp        = 0.002*1e-3,
-                b3_b2_ratio  = 1,
-                b5_b3        = 1,
-                L_z          = 0.13,
-                CP           = 0.44,
-                Omega        = 14000,
-                psi_is_bounds  = [0.3, 1.1],
-                r1s_r2_bounds  = [0.4, 0.7],
-                r1h_r1s_bounds = [0.25, 0.4],
-                b2_r2_bounds   = [0.02, 0.8],
-                r5_r3_bounds   = [1.01, 1.5],
-                r3_r2_bounds   = [1.05, 2],
-                xhi1_bounds    = [40, 70],
-                xhi2_bounds    = [20, 55],
-                M1s_rel_max  = 1.4,
-                M1_rel_max   = 0.9,
-                W2_W1s_min   = 0.25,
-                alpha2_max   = 85.0,
-                o1_min       = 1e-3,
-                o1_max       = 50e-3,
-                DR_min       = -0.1,
-                DR_max       = 0.9,
-                U2_max       = 400.0,
-                r3_r2_min    = 1.05,
-                r3_r2_max    = 2.0,
-            )
-            
-            Comp_des.design()
-            
-        elif fluid == "Air_3":
-            Comp_des = RadialCPMLDesign('Air')
-            
-            Comp_des.set_inputs(
-                mdot  = 4.54,
-                p0_su = 1.01*1e5,
-                T0_su = 288.15,
-                p_ex  = 1.6867*1e5,
-            )
-            
-            Comp_des.set_parameters(
-                t_b          = 2.11*1e-3,
-                eps_imp      = 0.372*1e-3,
-                eps_bf_imp   = 0.372*1e-3,
-                k_imp        = 0.002*1e-3,
-                b3_b2_ratio  = 1,
-                b5_b3        = 1,
-                L_z          = 0.13,
-                CP           = 0.44,
-                Omega        = 14000,
-                psi_is_bounds  = [0.3, 1.1],
-                r1s_r2_bounds  = [0.4, 0.7],
-                r1h_r1s_bounds = [0.25, 0.4],
-                b2_r2_bounds   = [0.02, 0.8],
-                r5_r3_bounds   = [1.01, 1.5],
-                r3_r2_bounds   = [1.05, 2],
-                xhi1_bounds    = [40, 70],
-                xhi2_bounds    = [20, 55],
-                M1s_rel_max  = 1.4,
-                M1_rel_max   = 0.9,
-                W2_W1s_min   = 0.25,
-                alpha2_max   = 85.0,
-                o1_min       = 1e-3,
-                o1_max       = 50e-3,
-                DR_min       = -0.1,
-                DR_max       = 0.9,
-                U2_max       = 400.0,
-                r3_r2_min    = 1.05,
-                r3_r2_max    = 2.0,
-            )
-            
-            Comp_des.design()
-        
-        try:
-            eta_is_vec.append(Comp_des.eta_is)    
-        except:
-            eta_is_vec.append(-1)
+    case = "CO2"   # "CO2" / "R134a" / "Air"
+
+    if case == "CO2":
+        # Inlet conditions of the Sandia sCO2 compressor (Meroni Table C.1; Wright et al. 2010), vaned diffuser with
+        # 17 vanes after a short vaneless space (r3/r2 = 1.02) as the Sandia compressor. About 3 s per design.
+        Comp_des = RadialCPMLDesign('CO2')
+        Comp_des.set_inputs(mdot=2.15, p0_su=76.9*1e5, T0_su=305.97, p_ex=96.894*1e5)
+        Comp_des.set_parameters(t_b=0.762*1e-3, eps_imp=0.254*1e-3, eps_bf_imp=0.254*1e-3, k_imp=0.01*1e-3,
+                                Omega=50000, psi_is_bounds=[0.3, 1.1], r1s_r2_bounds=[0.4, 0.7],
+                                r1h_r1s_bounds=[0.25, 0.4], b2_r2_bounds=[0.02, 0.1], xhi2_bounds=[20, 55],
+                                diffuser='vaned', Z_vd=17, r3_r2=1.02, r5_r3_bounds=[1.1, 1.6])
+
+    elif case == "R134a":
+        # Inlet conditions of the Schiffmann and Favrat compressor (Meroni Table C.1)
+        Comp_des = RadialCPMLDesign('R134a')
+        Comp_des.set_inputs(mdot=0.039, p0_su=1.65*1e5, T0_su=265, p_ex=3.8775*1e5)
+        Comp_des.set_parameters(t_b=0.1*1e-3, eps_imp=0.15*1e-3, eps_bf_imp=1*1e-3, k_imp=0.01*1e-3,
+                                Omega=180000, psi_is_bounds=[0.3, 0.8], r1s_r2_bounds=[0.4, 0.7],
+                                r1h_r1s_bounds=[0.25, 0.4], b2_r2_bounds=[0.02, 0.3], xhi2_bounds=[20, 55])
+
+    elif case == "Air":
+        # Inlet conditions of the Eckardt O compressor (Meroni Table C.1)
+        Comp_des = RadialCPMLDesign('Air')
+        Comp_des.set_inputs(mdot=5.32, p0_su=1.01325*1e5, T0_su=288.15, p_ex=1.8*1e5)
+        Comp_des.set_parameters(t_b=2.11*1e-3, eps_imp=0.372*1e-3, eps_bf_imp=0.372*1e-3, k_imp=0.002*1e-3,
+                                Omega=14000, psi_is_bounds=[0.3, 1.1], r1s_r2_bounds=[0.4, 0.7],
+                                r1h_r1s_bounds=[0.25, 0.4], b2_r2_bounds=[0.02, 0.15], xhi2_bounds=[0, 55])
+
+    # Constraints of Meroni Table 4.1
+    Comp_des.set_parameters(M1s_rel_max=1.4, M1_rel_max=0.9, W2_W1s_min=0.25, alpha2_max=85.0, o1_min=1e-3,
+                            o1_max=50e-3, DR_min=-0.1, DR_max=0.9, U2_max=400.0, r3_r2_min=1.05, r3_r2_max=2.0)
+
+    Comp_des.design(n_particles=30, max_iter=30, patience=8)
+    print(f"eta_ts = {Comp_des.eta_is:.4f}, eta_tt = {Comp_des.eta_is_tt:.4f}, W_dot = {Comp_des.W_dot/1e3:.2f} kW")
+    print({k: round(float(v), 5) for k, v in Comp_des.export_params_dict().items() if np.isscalar(v)
+           and not isinstance(v, str)})

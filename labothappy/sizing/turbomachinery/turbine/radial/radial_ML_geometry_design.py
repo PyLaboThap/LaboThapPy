@@ -132,6 +132,15 @@ class RadialTurbineGeometryDesign(RadialTurbineMeanLineDesign):
                                      'alpha2': self.Vel_Tri_S['alpha2'],
                                      'v2': self.Vel_Tri_S['v2']}
 
+    def export_params_dict(self):
+        """Export of the mean-line model + the volute (2026-12-24): inlet area A_volute [m2] and loss coefficient
+        volute_Ks [-], read by the off-design model RadialTurbineMeanLine (0, 0 when Ks = 0: no volute loss)."""
+        params = super().export_params_dict()
+        volute = getattr(self, 'volute', None) or {}
+        params['A_volute'] = volute.get('A_inlet', 0)
+        params['volute_Ks'] = volute.get('Ks', 0)
+        return params
+
     # ---------------- Design: geometry of the final design --------------------------------------
 
     def design_point(self, psi, phi, xhi, r5_r4_ratio, r5h_r5t_ratio):

@@ -82,7 +82,7 @@ class RadialTurbineMeanLine(BaseComponent):
     def get_required_parameters(self):
         if self.params.get('solve_type') == 'map':
             return []
-        return ['n_blades_S', 'xhi2', 'r2', 'b2', 't2', 'o_S', 'pitch_S', 'r_th', 'chord_S', 'r3', 'b3', 't3',   # stator
+        return ['n_blades_S', 'xhi2', 'r2', 'b2', 'o_S', 'pitch_S', 'r_th', 'chord_S', 'r3', 'b3',               # stator
                 'n_blades_R', 'r4', 'b4', 't4', 'r5', 'r5h', 'r5t', 't5h', 't5t', 'xhi5', 'b5',                  # rotor
                 'Lz', 'cl_a', 'cl_r']
 
@@ -213,9 +213,11 @@ class RadialTurbineMeanLine(BaseComponent):
         A_th     = n_S*p['o_S']*p['b3']
         alpha_th = np.arccos(p['o_S']/p['pitch_S'])
         
-        # Flow areas with blade blockage (thickness projected on the tangential direction)
-        self.A2 = A2 = p['b2']*(2*np.pi*p['r2'] - n_S*p['t2']/np.cos(p['xhi2']))
-        self.A3 = A3 = p['b3']*(2*np.pi*p['r3'] - n_S*p['t3']/np.cos(alpha_th))
+        # Flow areas without blade blockage, as Aqel 2023 (PhD thesis, Brunel) eq. 5.69 (inlet) and 5.54 (outlet) and the
+        # sizing model (2026-12-24; was b (2 pi r - n_S t/cos(angle)): about 16 % blockage at the outlet, P_ex +2 to 4 %
+        # and W -1 to 3 % against the sizing at its design point). Blockage only in the rotor, as Aqel.
+        self.A2 = A2 = 2*np.pi*p['r2']*p['b2']
+        self.A3 = A3 = 2*np.pi*p['r3']*p['b3']
 
         """
         1 -> 2 : Volute

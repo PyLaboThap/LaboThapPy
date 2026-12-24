@@ -256,6 +256,13 @@ class RadialTurbineMeanLineDesign(object):
             'chord_S': self.params['chord_S'],
 
             'Lz': self.params['Lz'],
+
+            # 2026-12-24: also needed by the off-design model RadialTurbineMeanLine (blade numbers, stator inlet
+            # vane angle, rotor outlet blade angle = design flow angle beta5, no deviation) [-, -, rad, rad]
+            'n_blades_S': int(self.n_blades_S),
+            'n_blades_R': int(self.n_blades_R),
+            'xhi2': self.params['beta2_S'],
+            'xhi5': self.Vel_Tri_R['beta5'],
             
             "CAPEX": self.CAPEX,
         }
