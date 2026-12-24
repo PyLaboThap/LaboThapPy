@@ -13,11 +13,33 @@ angle (zero incidence), throat opening o4 = 2 pi r3/Z_vd cos(alpha3b) - t_b3, va
 variable), exit angle from the exit static pressure (Meroni p. 90).
 """
 
+import pickle
+import warnings
+
 import numpy as np
 import pyswarms as ps
 import CoolProp.CoolProp as CP
+from joblib import Parallel, delayed
 
 from labothappy.component.compressor.compressor_radial_mean_line import CompressorRadialMeanLine
+
+
+# Parallel PSO (2026-12-24): one design object per worker process, rebuilt when the case changes
+_WORKER_DESIGN = None
+_WORKER_CASE = None
+
+
+def _evaluate_particle(x, fluid, params, inputs):
+    """PSO cost of the design variables x, in a worker process."""
+    global _WORKER_DESIGN, _WORKER_CASE
+    warnings.filterwarnings("ignore")
+    case = pickle.dumps((fluid, params, inputs))
+    if _WORKER_DESIGN is None or case != _WORKER_CASE:
+        _WORKER_DESIGN = RadialCPMLDesign(fluid)
+        _WORKER_DESIGN.set_inputs(**inputs)
+        _WORKER_DESIGN.set_parameters(**params)
+        _WORKER_CASE = case
+    return _WORKER_DESIGN.designSystem(np.asarray(x, dtype=float))
 
 
 class RadialCPMLDesign(object):
@@ -201,7 +223,9 @@ class RadialCPMLDesign(object):
 
     #%% Optimisation
 
-    def design(self, n_particles=100, max_iter=100, patience=15):
+    def design(self, n_particles=100, max_iter=100, patience=15, n_jobs=-1):
+        """PSO on the design variables. n_jobs: worker processes for the particles (joblib; -1 = all cores, 1 = serial,
+        same results)."""
         names = ['psi_is_bounds', 'r1s_r2_bounds', 'r1h_r1s_bounds', 'b2_r2_bounds', 'xhi2_bounds']
         if self.params.get('diffuser', 'vaneless') == 'vaned':
             names.append('r5_r3_bounds')
@@ -211,7 +235,11 @@ class RadialCPMLDesign(object):
         upper = np.array([self.params[name][1] for name in names], dtype=float)
 
         def objective(X):
-            return np.array([self.designSystem(x) for x in X], dtype=float)
+            if n_jobs == 1:
+                return np.array([self.designSystem(x) for x in X], dtype=float)
+            costs = Parallel(n_jobs=n_jobs)(delayed(_evaluate_particle)(x, self.fluid, self.params, self.inputs)
+                                            for x in X)
+            return np.array(costs, dtype=float)
 
         optimizer = ps.single.GlobalBestPSO(n_particles=n_particles, dimensions=len(names),
                                             options={'c1': 1.5, 'c2': 2.0, 'w': 0.7}, bounds=(lower, upper))

@@ -53,6 +53,8 @@ class CompressorRadialMeanLine(BaseComponent):
       alpha3b, alpha5b : vane inlet and exit angles from the radial direction [rad]
       o4, b4        : throat opening and width [m] (b4 default b3);  o5, b5: exit opening and width [m] (b5 default b4)
       r5            : vane exit radius [m] (vane leading edge at r3)
+      backend       : fluid properties 'auto' (default: HEOS near the critical point / two-phase, else tables),
+                      'HEOS' or 'BICUBIC' (see set_fluid)
       k_vaneless    : constant of the vaneless friction factor C_f = k (1.8e5/Re)^0.2 (default 0.005, Meroni p. 91;
                       Japikse range 0.005-0.02). Re = rho2 U2 r2 / mu2, see vaneless_integrate.
     """
@@ -63,6 +65,9 @@ class CompressorRadialMeanLine(BaseComponent):
         self.ex = MassConnector()
         self.W = WorkConnector()
         self.AS = None
+        self.AS_heos = None
+        self.AS_tables = None
+        self.backend = 'HEOS'
         self.states = {}
         self.velocities = {}
         self.losses = {}
@@ -76,18 +81,71 @@ class CompressorRadialMeanLine(BaseComponent):
 
     #%% Fluid states
 
-    def set_fluid(self, fluid):
-        if self.AS is None or self.AS.fluid_names()[0].lower() != fluid.lower():
-            self.AS = CP.AbstractState('HEOS', fluid)
+    def set_fluid(self, fluid, P_su=None, T_su=None):
+        """
+        Fluid properties (2026-12-24): exact equation of state (HEOS) near the critical point or when the flow may reach
+        the two-phase region, else CoolProp tables (BICUBIC&HEOS, about 10 times faster, density within ~1e-6 of HEOS).
+        params 'backend': 'auto' (default), 'HEOS' or 'BICUBIC' (forced). Choice from the inlet total state (P_su, T_su):
+          HEOS when 0.9 < T/Tc < 1.2 and 0.5 < p/pc < 2 (near critical), or when the isentropic expansion from the inlet
+          to h01 - 0.75 a01^2 (local Mach number about 1.2) is two-phase.
+        Result: self.backend, self.backend_reason.
+        """
+        heos = getattr(self, 'AS_heos', None)
+        if heos is None or heos.fluid_names()[0].lower() != fluid.lower():
+            self.AS_heos = CP.AbstractState('HEOS', fluid)
+            self.AS_tables = None
+        heos = self.AS_heos
+
+        choice = self.params.get('backend', 'auto')
+        reason = 'forced'
+        if choice == 'auto':
+            choice, reason = 'BICUBIC', 'far from the critical point and from the two-phase region'
+            if P_su is not None:
+                heos.update(CP.PT_INPUTS, P_su, T_su)
+                T_reduced = T_su/heos.T_critical()
+                p_reduced = P_su/heos.p_critical()
+                h01, s01, a01 = heos.hmass(), heos.smass(), heos.speed_sound()
+                heos.update(CP.HmassSmass_INPUTS, h01 - 0.75*a01**2, s01)
+                if 0.9 < T_reduced < 1.2 and 0.5 < p_reduced < 2:
+                    choice, reason = 'HEOS', f"near the critical point (T/Tc = {T_reduced:.3f}, p/pc = {p_reduced:.3f})"
+                elif heos.phase() == CP.iphase_twophase:
+                    choice, reason = 'HEOS', "the expansion to Mach ~1.2 from the inlet is two-phase"
+        if choice == 'HEOS':
+            self.AS = heos
+        else:
+            if self.AS_tables is None:
+                self.AS_tables = CP.AbstractState('BICUBIC&HEOS', fluid)
+            self.AS = self.AS_tables
+        self.backend, self.backend_reason = choice, reason
+        self._p_guess = P_su
+
+    def update(self, CP_INPUTS, value_1, value_2):
+        """AS.update, with (h, s) inputs added for the tables (not supported by CoolProp): Newton on ln(p) along the
+        isentrope, dh = dp/rho (same method as the radial turbine model)."""
+        if CP_INPUTS != CP.HmassSmass_INPUTS or self.backend == 'HEOS':
+            self.AS.update(CP_INPUTS, value_1, value_2)
+            return
+        h, s = value_1, value_2
+        pressure = self._p_guess
+        for _ in range(30):
+            self.AS.update(CP.PSmass_INPUTS, pressure, s)
+            step = self.AS.rhomass()*(h - self.AS.hmass())/pressure
+            pressure = pressure*np.exp(min(max(step, -1), 1))
+            if abs(step) < 1e-12:
+                break
+        else:
+            raise ValueError(f"no state found at h = {h:.6g} J/kg, s = {s:.6g} J/kg/K (tables)")
+        self.AS.update(CP.PSmass_INPUTS, pressure, s)
+        self._p_guess = pressure
 
     def state(self, CP_INPUTS, value_1, value_2):
         """Updates AS and returns a dict of the state: H, S, P, D, T, A (speed of sound), V (viscosity), Q (quality).
         Two-phase states (e.g. inducer throat of CO2 compressors near the critical point) are equilibrium mixtures:
         speed of sound not defined (nan), viscosity of the saturated liquid and vapour weighted by the quality."""
-        self.AS.update(CP_INPUTS, value_1, value_2)
+        self.update(CP_INPUTS, value_1, value_2)
         result = {'H': self.AS.hmass(), 'S': self.AS.smass(), 'P': self.AS.p(), 'D': self.AS.rhomass(),
                   'T': self.AS.T(), 'Q': -1.0}
-        if self.AS.phase() == CP.iphase_twophase:
+        if self.backend == 'HEOS' and self.AS.phase() == CP.iphase_twophase:
             quality = self.AS.Q()
             result['Q'] = quality
             result['A'] = np.nan
@@ -98,6 +156,18 @@ class CompressorRadialMeanLine(BaseComponent):
             result['A'] = self.AS.speed_sound()
             result['V'] = self.AS.viscosity()
         return result
+
+    def property(self, CP_INPUTS, value_1, value_2, key):
+        """One property of a state (key 'D', 'P', 'S' or 'H'): faster than state(), used inside the root searches
+        (no speed of sound, no viscosity)."""
+        self.update(CP_INPUTS, value_1, value_2)
+        if key == 'D':
+            return self.AS.rhomass()
+        if key == 'P':
+            return self.AS.p()
+        if key == 'S':
+            return self.AS.smass()
+        return self.AS.hmass()
 
     #%% Geometry derived from the parameters
 
@@ -137,16 +207,17 @@ class CompressorRadialMeanLine(BaseComponent):
     def subsonic_density(self, residual, rho_high, row):
         """Largest density root of residual(rho) below rho_high (subsonic branch). The residual has a maximum (choking,
         Meroni Fig. 4.3): no root = choked row."""
+        # Scan from rho_high downwards, stop at the first sign change (2026-12-24: was the whole grid first)
         grid = np.linspace(rho_high, 0.05*rho_high, 60)
-        values = []
-        for rho in grid:
+        value_previous = np.nan
+        for k, rho in enumerate(grid):
             try:
-                values.append(residual(rho))
+                value = residual(rho)
             except ValueError:
-                values.append(np.nan)
-        for k in range(len(grid) - 1):
-            if np.isfinite(values[k]) and np.isfinite(values[k + 1]) and values[k]*values[k + 1] <= 0:
-                return brentq(residual, grid[k + 1], grid[k], xtol=1e-10*rho_high)
+                value = np.nan
+            if k > 0 and np.isfinite(value_previous) and np.isfinite(value) and value_previous*value <= 0:
+                return brentq(residual, rho, grid[k - 1], xtol=1e-10*rho_high)
+            value_previous = value
         raise CompressorChokedError(row, self.m_dot)
 
     def solve_impeller(self, m_dot, N_rot):
@@ -164,7 +235,7 @@ class CompressorRadialMeanLine(BaseComponent):
         # 1) Impeller inlet, no pre-swirl: h1 = h01 - C1m^2/2, isentropic
         def inlet_residual(rho1):
             vm1 = m_dot/(rho1*g['A1'])
-            return self.state(CP.HmassSmass_INPUTS, h01 - vm1**2/2, s01)['D'] - rho1
+            return self.property(CP.HmassSmass_INPUTS, h01 - vm1**2/2, s01, 'D') - rho1
         rho1 = self.subsonic_density(inlet_residual, s0['D'], 'inlet')
         vm1 = m_dot/(rho1*g['A1'])
         st1 = self.state(CP.HmassSmass_INPUTS, h01 - vm1**2/2, s01)
@@ -180,8 +251,8 @@ class CompressorRadialMeanLine(BaseComponent):
 
         def throat_residual(rho):
             w_th = m_dot/(rho*A_th_normal)
-            return self.state(CP.HmassSmass_INPUTS, h01 - w_th**2/2 + u1**2/2, s01)['D'] - rho
-        rho_th = self.subsonic_density(throat_residual, self.state(CP.HmassSmass_INPUTS, h01 + u1**2/2, s01)['D'],
+            return self.property(CP.HmassSmass_INPUTS, h01 - w_th**2/2 + u1**2/2, s01, 'D') - rho
+        rho_th = self.subsonic_density(throat_residual, self.property(CP.HmassSmass_INPUTS, h01 + u1**2/2, s01, 'D'),
                                        'inducer')
         V['w_th'] = m_dot/(rho_th*A_th_normal)
         st_th = self.state(CP.HmassSmass_INPUTS, h01 - V['w_th']**2/2 + u1**2/2, s01)
@@ -193,7 +264,7 @@ class CompressorRadialMeanLine(BaseComponent):
         Dh_inc = losses.impeller_incidence_loss(V['w1'], V['beta1'], beta1_opt)
 
         # 3) Impeller exit: unknown density rho2
-        def exit_state(rho2):
+        def exit_state(rho2, full=True):
             vm2 = m_dot/(rho2*g['A2'])
             vu2 = g['sigma']*u2 - vm2*np.tan(p['beta2b'])             # eq. 4.9
             Dh_euler = u2*vu2                                         # eq. 4.7, no inlet swirl
@@ -231,9 +302,12 @@ class CompressorRadialMeanLine(BaseComponent):
             Dh_external = Dh_df + Dh_rc
 
             # Exit total pressure from the internal losses (eq. 4.8): h(p02, s01) = h01 + Dh_euler - Dh_internal
-            p02 = self.state(CP.HmassSmass_INPUTS, h01 + Dh_euler - Dh_internal, s01)['P']
+            p02 = self.property(CP.HmassSmass_INPUTS, h01 + Dh_euler - Dh_internal, s01, 'P')
             # External losses: work at constant pressure
             h02 = h01 + Dh_euler + Dh_external
+            if not full:                     # root search: exit static density only
+                s02 = self.property(CP.HmassP_INPUTS, h02, p02, 'S')
+                return self.property(CP.HmassSmass_INPUTS, h02 - v2**2/2, s02, 'D')
             st02 = self.state(CP.HmassP_INPUTS, h02, p02)
             st2 = self.state(CP.HmassSmass_INPUTS, h02 - v2**2/2, st02['S'])
             result = dict(vm2=vm2, vu2=vu2, wu2=wu2, w2=w2, v2=v2, alpha2=alpha2, beta2=np.arctan2(wu2, vm2),
@@ -244,7 +318,7 @@ class CompressorRadialMeanLine(BaseComponent):
             return result
 
         def exit_residual(rho2):
-            return exit_state(rho2)['st2']['D'] - rho2
+            return exit_state(rho2, full=False) - rho2
 
         # Passes: the friction losses use the exit density and viscosity of the previous pass (first: inlet)
         self._st2_previous = st1
@@ -276,7 +350,7 @@ class CompressorRadialMeanLine(BaseComponent):
         rho = st2['D']
         for _ in range(50):
             vm = self.m_dot/(rho*area)
-            rho_new = self.state(CP.HmassSmass_INPUTS, h02 - (vm**2 + V['vu2']**2)/2, st2['S'])['D']
+            rho_new = self.property(CP.HmassSmass_INPUTS, h02 - (vm**2 + V['vu2']**2)/2, st2['S'], 'D')
             if abs(rho_new - rho) < 1e-12*rho:
                 break
             rho = rho_new
@@ -424,7 +498,7 @@ class CompressorRadialMeanLine(BaseComponent):
         # Throat (eq. 4.18-4.20)
         def throat_residual(rho4):
             C4 = self.m_dot/(rho4*A_th4)
-            return self.state(CP.HmassSmass_INPUTS, h03 - C4**2/2, s3)['D'] - rho4
+            return self.property(CP.HmassSmass_INPUTS, h03 - C4**2/2, s3, 'D') - rho4
         rho4 = self.subsonic_density(throat_residual, st03['D'], 'vaned diffuser throat')
         C4 = self.m_dot/(rho4*A_th4)
         st4 = self.state(CP.HmassSmass_INPUTS, h03 - C4**2/2, s3)
@@ -432,22 +506,26 @@ class CompressorRadialMeanLine(BaseComponent):
         # Exit (eq. 4.21-4.23) with the friction loss (eq. C.18-C.20)
         d_h = p['o4']*b4/(p['o4'] + b4) + p['o5']*b5/(p['o5'] + b5)
 
-        def exit_state(rho5):
+        def exit_state(rho5, full=True):
             C5 = self.m_dot/(rho5*np.cos(alpha5)*A5)
             vm_vd = (C5 + max(V['v3'], C4))/2                                  # eq. C.19
             Re = st4['D']*vm_vd*d_h/st4['V']
             C_f = losses.fanning_friction_coefficient(Re, p['k_s'], d_h)
             Dh_sf = losses.vaned_diffuser_friction_loss(C_f, vm_vd, p['r3'], p['r5'], p['alpha3b'], p['alpha5b'],
                                                         p['o4'], b4, p['o5'], b5)
-            p05 = self.state(CP.HmassSmass_INPUTS, h03 - Dh_inc - Dh_sf, s3)['P']
+            p05 = self.property(CP.HmassSmass_INPUTS, h03 - Dh_inc - Dh_sf, s3, 'P')
+            if not full:                     # root search: exit static density only
+                s05 = self.property(CP.HmassP_INPUTS, h03, p05, 'S')
+                return self.property(CP.HmassSmass_INPUTS, h03 - C5**2/2, s05, 'D')
             st05 = self.state(CP.HmassP_INPUTS, h03, p05)
             st5 = self.state(CP.HmassSmass_INPUTS, h03 - C5**2/2, st05['S'])
             return dict(C5=C5, Dh_sf=Dh_sf, C_f=C_f, st05=st05, st5=st5)
 
         def exit_residual(rho5):
-            return exit_state(rho5)['st5']['D'] - rho5
+            return exit_state(rho5, full=False) - rho5
 
-        rho5 = self.subsonic_density(exit_residual, 1.5*st03['D'], 'vaned diffuser exit')
+        # Upper bound: exit static density below the stagnation density rho03 (losses lower it further)
+        rho5 = self.subsonic_density(exit_residual, st03['D'], 'vaned diffuser exit')
         out = exit_state(rho5)
         V.update(v4=C4, v5=out['C5'], alpha5=alpha5, vm5=out['C5']*np.cos(alpha5), vu5=out['C5']*np.sin(alpha5))
         self.losses_vd = dict(inc=Dh_inc, sf=out['Dh_sf'], tot=Dh_inc + out['Dh_sf'])
@@ -481,7 +559,20 @@ class CompressorRadialMeanLine(BaseComponent):
             except CompressorChokedError:
                 return -np.inf
 
-        # Scan from the small angles, stop at the first sign change
+        # Usual case (2026-12-24, faster): p5 reached between alpha5_min and the vane inlet angle alpha3b (beyond alpha3b
+        # the vanes no longer diffuse; the exit area is larger than the throat area, no choking there)
+        alpha3b = p['alpha3b']
+        if alpha5_min < alpha3b < alpha5_max:
+            error_min = error_or_choked(alpha5_min)
+            if error_min < 0:
+                raise ValueError(f"vaned diffuser: p5 = {p5/1e5:.4f} bar not reached even at alpha5 = "
+                                 f"{np.degrees(alpha5_min):.0f} deg")
+            if error_or_choked(alpha3b) < 0:
+                alpha5 = brentq(pressure_error, alpha5_min, alpha3b, xtol=1e-12)
+                pressure_error(alpha5)
+                return alpha5
+
+        # Otherwise: scan from the small angles, stop at the first sign change
         angles = np.linspace(alpha5_min, alpha5_max, 18)
         bracket = None
         error_previous = error_or_choked(angles[0])
@@ -526,7 +617,7 @@ class CompressorRadialMeanLine(BaseComponent):
         self.W_dot = self.m_dot*self.work
 
     def set_inlet(self, P_su, T_su, fluid):
-        self.set_fluid(fluid)
+        self.set_fluid(fluid, P_su, T_su)
         self.states = {'0': self.state(CP.PT_INPUTS, P_su, T_su)}
 
     #%% Component use (off-design)
