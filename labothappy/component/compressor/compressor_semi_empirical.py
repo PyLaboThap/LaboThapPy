@@ -67,6 +67,8 @@ class CompressorSE(BaseComponent):
 
         V_s: Swept volume. [m^3]
 
+        reed_valve: True if the compressor has a discharge (reed/check) valve, False otherwise (default). [-]
+
     **Charge parameters** (optional, the charge is only computed if they are all given):
 
         V_int: Internal volume of the compressor. [m^3]
@@ -102,7 +104,15 @@ class CompressorSE(BaseComponent):
 
         charge: Refrigerant charge in the compressor, based on the mean of the suction and exhaust densities. None if V is not given. [kg]
 
+        rv_eff: Effective volume ratio of the internal compression (rv_in, or larger with a reed valve in under-compression). [-]
+
+        under_compression: True if the pressure at the built-in volume ratio is below the discharge pressure. [-]
+
     **Notes**:
+
+    Discharge reed valve (parameter 'reed_valve'):
+        - If the compressor is equipped with a reed-valve, the internal compression is 
+        isentropic IF we are in the case of an under-compression.
 
     The parameter 'mode' can be set to 'N_rot' or 'm_dot'. If 'N_rot' is selected, the rotational speed of the compressor is given as an 
     input and the mass flow rate is calculated. If 'm_dot' is selected, the mass flow rate is given as an input and the rotational speed of 
@@ -138,7 +148,8 @@ class CompressorSE(BaseComponent):
             'C_loss': 0, # Torque losses neglected
             'rv_in': 2.5,  # Default volume ratio
             'V_s': 0.0001,  # Default swept volume
-            'mode': 'N_rot'  # Default mode
+            'mode': 'N_rot',  # Default mode
+            'reed_valve': False  # No discharge valve: fixed built-in volume ratio
         }
 
         # Ensure all required parameters are set, assigning default values if missing (neglecting the effect associated)
@@ -341,9 +352,21 @@ class CompressorSE(BaseComponent):
         h_in = self.AS.hmass()
         w_in_is = h_in-h_su2
         
-        "Isochoric compression: in->ex2"
-        w_in_v = (P_ex2-P_in)/rho_in
-        
+        if self.params['reed_valve'] and P_in < P_ex2:
+            "Under-compression with a discharge reed valve: su2->ex2 isentropic"
+            # The valve stays closed while the chamber pressure is below P_ex2: the chamber keeps
+            # shrinking and the compression stays isentropic until P_ex2, where the valve opens.
+            # The effective volume ratio is larger than rv_in and there is no isochoric step
+            self.AS.update(CoolProp.PSmass_INPUTS, P_ex2, s_in)
+            w_in_is = self.AS.hmass()-h_su2
+            w_in_v = 0
+            self.rv_eff = self.AS.rhomass()/rho_su2
+        else:
+            "Isochoric compression (under-compression) or expansion (over-compression): in->ex2"
+            w_in_v = (P_ex2-P_in)/rho_in
+            self.rv_eff = self.params['rv_in']
+        self.under_compression = P_in < P_ex2 # Flag: internal pressure below the discharge pressure
+
         "Total internal work"
         w_in = w_in_is + w_in_v
         h_ex2 = h_su2 + w_in
@@ -467,6 +490,7 @@ class CompressorSE(BaseComponent):
         print(f"  - epsilon_is: {self.epsilon_is} [-]")
         print(f"  - m_dot: {self.m_dot} [kg/s]")
         print(f"  - epsilon_v: {self.epsilon_v} [-]")
+        print(f"  - rv_eff: {self.rv_eff} [-] (under-compression: {self.under_compression}, reed valve: {self.params['reed_valve']})")
         if self.charge is not None:
             print(f"  - charge: {self.charge} [kg]")
         print("=========================")
