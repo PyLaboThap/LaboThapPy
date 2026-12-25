@@ -3,13 +3,22 @@ Example of the radial compressor mean-line model (impeller + vaneless diffuser):
 Geometry and test conditions: Meroni A, PhD thesis DTU 2018, Table C.1 (p. 159); measured total-to-total
 efficiency 0.886 at the design point, pressure ratio about 2 (Table 4.4).
 Angles in rad from the meridional direction, given as magnitudes.
+
+    solve_type = "rows" : impeller and diffuser solved (modes M_N and P_N)
+    solve_type = "map"  : the compressor is read on its map (modes M_N, P_N and P_M)
 """
 
+import matplotlib.pyplot as plt
 import numpy as np
 
 from labothappy.component.compressor.compressor_radial_mean_line import CompressorRadialMeanLine
+from labothappy.toolbox.turbomachinery.mean_line_radial_compressor_mapping import compressor_map_plot
 
 if __name__ == "__main__":
+
+    solve_type = "rows"    # "rows" or "map"
+    mode       = "M_N"     # "M_N" (P_ex computed), "P_N" (m_dot computed) or "P_M" (N_rot computed, map only)
+    map_plots  = True      # figures of the map (solve_type = "map")
 
     Comp = CompressorRadialMeanLine()
 
@@ -18,7 +27,8 @@ if __name__ == "__main__":
         P_su  = 1.01325*1e5,   # Pa (total)
         T_su  = 288.15,        # K (total)
         N_rot = 14000,         # RPM
-        m_dot = 5.32,          # kg/s
+        m_dot = 5.32,          # kg/s (computed in mode P_N)
+        P_ex  = 1.7709*1.01325*1e5,  # Pa (static, computed in mode M_N)
     )
 
     Comp.set_parameters(
@@ -44,5 +54,17 @@ if __name__ == "__main__":
         b3 = 0.51*0.026,           # m : exit width
     )
 
+    Comp.set_parameters(solve_type=solve_type, mode=mode)
+
+    if solve_type == "map":
+        # Speed lines from 60 to 110 % of the speed. Several inlet states: P_su_levels [Pa], T_su_levels [K].
+        # To keep the map: df_map.to_parquet(path), then Comp.load_map(path)
+        df_map = Comp.generate_map(N_grid=np.linspace(0.6, 1.1, 11)*14000, n_points=15)
+
     Comp.solve()
     Comp.print_results()
+
+    if solve_type == "map" and map_plots:
+        compressor_map_plot(df_map, operating_point=dict(m_dot=Comp.m_dot, P_su=Comp.su.p, P_ex=Comp.ex.p,
+                                                         W_dot=Comp.W_dot))
+        plt.show()

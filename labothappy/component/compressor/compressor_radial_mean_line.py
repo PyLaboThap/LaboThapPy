@@ -15,11 +15,14 @@ from labothappy.connector.mass_connector import MassConnector
 from labothappy.connector.work_connector import WorkConnector
 from labothappy.correlations.turbomachinery.loss_models import radial_compressor_losses as losses
 
+from joblib import Parallel, delayed
 from scipy.integrate import solve_ivp
+from scipy.interpolate import PchipInterpolator
 from scipy.optimize import brentq
 
 import CoolProp.CoolProp as CP
 import numpy as np
+import pandas as pd
 
 
 class CompressorChokedError(ValueError):
@@ -34,7 +37,20 @@ class CompressorRadialMeanLine(BaseComponent):
     """
     Radial compressor, impeller + vaneless diffuser (+ optional vaned diffuser), mean line.
 
-    Inputs : P_su [Pa], T_su [K] (TOTAL inlet state), N_rot [rpm], m_dot [kg/s], fluid.
+    Inputs : P_su [Pa], T_su [K] (TOTAL inlet state), fluid, and two of N_rot [rpm], m_dot [kg/s], P_ex [Pa]:
+    Parameter 'mode':
+      'M_N' : m_dot and N_rot given, P_ex computed (default)
+      'P_N' : P_ex (static) and N_rot given, m_dot computed
+      'P_M' : P_ex and m_dot given, N_rot computed (map only)
+    Parameter 'solve_type': 'map' = read on the map (generate_map, load_map), else the rows are solved.
+    Parameter 'choking' (2026-12-25), when the largest mass flow of the compressor is reached:
+      'error' : CompressorChokedError (default of M_N: the mass flow asked for cannot pass)
+      'limit' : m_dot = largest mass flow (default of P_N: P_ex below the choking pressure; the work stays the one at
+                choking, the pressure difference is lost after the compressor).
+    When limited: choked = True, choked_row, m_dot_requested (M_N), P_ex_choke. map_outside: variables outside the map.
+    WARNING: surge is NOT predicted. P_ex keeps rising when m_dot decreases (no maximum on most speed lines), so P_N can
+    return a mass flow at which the real compressor surges.
+
     Result : P_ex = static pressure at the diffuser exit (station 3, or 5 with vanes) [Pa], h_ex = total enthalpy [J/kg],
              W_dot [W], eta_is (total-to-static), eta_is_tt.
 
@@ -71,11 +87,27 @@ class CompressorRadialMeanLine(BaseComponent):
         self.states = {}
         self.velocities = {}
         self.losses = {}
+        self.map = None
+        self.reset_limits()
+
+    def mode(self):
+        mode = self.params.get('mode', 'M_N')
+        if mode not in ('M_N', 'P_N', 'P_M'):
+            raise ValueError(f"mode must be 'M_N', 'P_N' or 'P_M'; got {mode!r}")
+        return mode
+
+    def reset_limits(self):
+        self.choked, self.choked_row = False, ''
+        self.m_dot_requested, self.P_ex_choke = None, None
+        self.map_outside = []
 
     def get_required_inputs(self):
-        return ['P_su', 'T_su', 'N_rot', 'fluid', 'm_dot']
+        given = {'M_N': ['N_rot', 'm_dot'], 'P_N': ['N_rot', 'P_ex'], 'P_M': ['m_dot', 'P_ex']}
+        return ['P_su', 'T_su', 'fluid'] + given[self.mode()]
 
     def get_required_parameters(self):
+        if self.params.get('solve_type') == 'map':
+            return []
         return ['r1s', 'r1h', 'r2', 'b2', 'L_z', 'Z_full', 'beta1bs', 'beta1bh', 'beta2b', 't_b1', 't_b2',
                 'eps_a', 'eps_r', 'eps_b', 'k_s', 'r3', 'b3']
 
@@ -87,7 +119,8 @@ class CompressorRadialMeanLine(BaseComponent):
         the two-phase region, else CoolProp tables (BICUBIC&HEOS, about 10 times faster, density within ~1e-6 of HEOS).
         params 'backend': 'auto' (default), 'HEOS' or 'BICUBIC' (forced). Choice from the inlet total state (P_su, T_su):
           HEOS when 0.9 < T/Tc < 1.2 and 0.5 < p/pc < 2 (near critical), or when the isentropic expansion from the inlet
-          to h01 - 0.75 a01^2 (local Mach number about 1.2) is two-phase.
+          to h01 - 0.75 a01^2 (local Mach number about 1.2) is two-phase, or when the inlet is less than 20 K above
+          saturation (2026-12-25, heat pumps: the tables can be wrong close to the saturation line, e.g. R1233zd(E)).
         Result: self.backend, self.backend_reason.
         """
         heos = getattr(self, 'AS_heos', None)
@@ -110,6 +143,11 @@ class CompressorRadialMeanLine(BaseComponent):
                     choice, reason = 'HEOS', f"near the critical point (T/Tc = {T_reduced:.3f}, p/pc = {p_reduced:.3f})"
                 elif heos.phase() == CP.iphase_twophase:
                     choice, reason = 'HEOS', "the expansion to Mach ~1.2 from the inlet is two-phase"
+                elif p_reduced < 1:
+                    heos.update(CP.PQ_INPUTS, P_su, 1)
+                    superheat = T_su - heos.T()
+                    if superheat < 20:
+                        choice, reason = 'HEOS', f"inlet close to saturation (superheat {superheat:.1f} K)"
         if choice == 'HEOS':
             self.AS = heos
         else:
@@ -154,7 +192,13 @@ class CompressorRadialMeanLine(BaseComponent):
             result['V'] = (1 - quality)*mu_liquid + quality*mu_vapour
         else:
             result['A'] = self.AS.speed_sound()
-            result['V'] = self.AS.viscosity()
+            if self.backend == 'HEOS':
+                result['V'] = self.AS.viscosity()
+            else:
+                # Viscosity from the exact model, not from the tables (2026-12-25): their interpolation is wrong near
+                # saturation for some fluids (R1233zd(E) at 103 C, 10.4 bar: 2.71e-5 instead of 1.46e-5 Pa.s)
+                self.AS_heos.update(CP.DmassT_INPUTS, result['D'], result['T'])
+                result['V'] = self.AS_heos.viscosity()
         return result
 
     def property(self, CP_INPUTS, value_1, value_2, key):
@@ -403,18 +447,31 @@ class CompressorRadialMeanLine(BaseComponent):
             dp = rho*(F - vm*dvm)
             return [dvm, dvu, drho, dp]
 
-        events = None
+        # Choking (2026-12-25): the equations are singular where the meridional velocity reaches the speed of sound (the
+        # integration then never ends). Stop at a meridional Mach number of 0.99.
+        def reach_sonic(r, y):
+            vm, vu, rho, pressure = y
+            self.AS.update(CP.DmassP_INPUTS, rho, pressure)
+            dh_drho = self.AS.first_partial_deriv(CP.iHmass, CP.iDmass, CP.iP)
+            dh_dp = self.AS.first_partial_deriv(CP.iHmass, CP.iP, CP.iDmass)
+            sound_speed_squared = rho*dh_drho/(1 - rho*dh_dp)
+            return vm**2/sound_speed_squared - 0.99**2
+        reach_sonic.terminal = True
+
+        events = [reach_sonic]
         if p_stop is not None:
             def reach_pressure(r, y):
                 return y[3] - p_stop
             reach_pressure.terminal = True
             reach_pressure.direction = 1
-            events = reach_pressure
+            events = [reach_sonic, reach_pressure]
 
         sol = solve_ivp(derivatives, (r2, r3), self.vaneless_start(), method='LSODA', events=events,
                         rtol=1e-8, atol=[1e-8, 1e-8, 1e-10, 1e-4])
         if not sol.success:
             raise ValueError(f"vaneless diffuser: {sol.message}")
+        if len(sol.t_events[0]) > 0:
+            raise CompressorChokedError('vaneless diffuser', self.m_dot)
         return sol
 
     def vaneless_exit(self, y):
@@ -451,7 +508,7 @@ class CompressorRadialMeanLine(BaseComponent):
             if sol.status != 1:
                 raise ValueError(f"vaneless diffuser: p3 = {p3/1e5:.4f} bar not reached before r3/r2 = {r3_r2_max} "
                                  f"(reached {sol.y[3, -1]/1e5:.4f} bar)")
-            r3 = sol.t_events[0][0]
+            r3 = sol.t_events[1][0]
         else:
             # Width profile depends on r3: root of p(r3) - p3, one integration per trial
             def pressure_error(r3_trial):
@@ -608,13 +665,24 @@ class CompressorRadialMeanLine(BaseComponent):
     #%% Performance
 
     def performance(self, exit_static, exit_total):
+        """Results from the exit states (static and total)."""
+        self.set_performance(exit_total['H'] - self.states['0']['H'], exit_static['P'], exit_total['P'])
+
+    def set_performance(self, work, P_ex, p0_ex=None):
+        """Efficiencies and power. work [J/kg]: total enthalpy rise, P_ex [Pa]: static exit pressure, p0_ex [Pa]: total
+        exit pressure (None: unknown, eta_is_tt = nan)."""
         s0 = self.states['0']
-        self.work = exit_total['H'] - s0['H']
-        h_is_ts = self.state(CP.PSmass_INPUTS, exit_static['P'], s0['S'])['H']
-        h_is_tt = self.state(CP.PSmass_INPUTS, exit_total['P'], s0['S'])['H']
-        self.eta_is = (h_is_ts - s0['H'])/self.work
-        self.eta_is_tt = (h_is_tt - s0['H'])/self.work
-        self.W_dot = self.m_dot*self.work
+        self.work, self.P_ex_calc = work, P_ex
+        self.p0_ex_calc = np.nan if p0_ex is None else p0_ex
+        self.eta_is = self.isentropic_work(P_ex)/work
+        self.eta_is_tt = np.nan if p0_ex is None else self.isentropic_work(p0_ex)/work
+        self.h_ex = s0['H'] + work
+        self.W_dot = self.m_dot*work
+
+    def isentropic_work(self, pressure):
+        """Isentropic enthalpy rise [J/kg] from the inlet total state to the pressure [Pa]."""
+        s0 = self.states['0']
+        return self.property(CP.PSmass_INPUTS, pressure, s0['S'], 'H') - s0['H']
 
     def set_inlet(self, P_su, T_su, fluid):
         self.set_fluid(fluid, P_su, T_su)
@@ -622,19 +690,91 @@ class CompressorRadialMeanLine(BaseComponent):
 
     #%% Component use (off-design)
 
+    def solve_rows(self, m_dot):
+        """Impeller and diffuser(s) at m_dot [kg/s] and the speed of the inputs. Returns the exit static pressure [Pa]."""
+        self.states = {'0': self.states['0']}
+        self.solve_impeller(m_dot, self.inputs['N_rot'])
+        self.vaneless_offdesign()
+        if self.has_vaned_diffuser():
+            self.vaned_offdesign()
+        return self.states[self.exit_station()]['P']
+
+    def solve_mass_flow(self, P_ex):
+        """
+        Mass flow [kg/s] that gives the static exit pressure P_ex [Pa] (P_ex decreases when the mass flow increases), or
+        the largest mass flow when P_ex is below the choking pressure (P_ex = 0: always).
+        The rows are left solved at this mass flow. Returns the CompressorChokedError when limited, else None.
+        """
+        # Largest possible mass flow: sonic at the inlet density and speed of sound of the total state
+        s0 = self.states['0']
+        A1 = np.pi*(self.params['r1s']**2 - self.params['r1h']**2)
+        m_sonic = s0['D']*s0['A']*A1
+
+        # Bisection between lo (exit pressure above P_ex) and hi (choked, or exit pressure below P_ex)
+        lo, hi = 0, m_sonic
+        choked, hi_solved = None, False
+        while hi - lo > 1e-6*hi and hi > 0.01*m_sonic:
+            m_dot = (lo + hi)/2
+            try:
+                above = self.solve_rows(m_dot) > P_ex
+            except CompressorChokedError as error:
+                hi, choked, hi_solved = m_dot, error, False
+                continue
+            if above:
+                lo = m_dot
+            else:
+                hi, hi_solved = m_dot, True
+            if lo > 0 and hi_solved:                              # both ends solved: faster search
+                def pressure_error(m_dot):
+                    return self.solve_rows(m_dot)/P_ex - 1
+                self.solve_rows(brentq(pressure_error, lo, hi, rtol=1e-9))
+                return None
+        if lo == 0:
+            raise ValueError(f"no mass flow gives P_ex = {P_ex/1e5:.4g} bar at {self.inputs['N_rot']:.0f} rpm: "
+                             "pressure too high for this speed")
+        self.solve_rows(lo)
+        return choked
+
+    def set_choking(self, row, P_ex_choke):
+        self.choked, self.choked_row, self.P_ex_choke = True, row, P_ex_choke
+
     def solve(self):
         self.solved = False
+        self.reset_limits()
         self.check_calculable()
         self.check_parametrized()
         if not (self.calculable and self.parametrized):
             return
+        mode = self.mode()
         self.set_inlet(self.su.p, self.su.T, self.su.fluid)
-        self.solve_impeller(self.inputs['m_dot'], self.inputs['N_rot'])
-        self.vaneless_offdesign()
-        if self.has_vaned_diffuser():
-            self.vaned_offdesign()
+        if self.params.get('solve_type') == 'map':
+            self.solve_from_map()
+            return
+        if mode == 'P_M':
+            raise ValueError("mode 'P_M' (N_rot computed) needs a map: solve_type = 'map'")
+
+        limit = None
+        if mode == 'P_N':
+            limit = self.solve_mass_flow(self.inputs['P_ex'])
+            if limit is not None and self.params.get('choking', 'limit') == 'error':
+                raise limit
+        else:
+            m_dot = self.inputs['m_dot']
+            try:
+                self.solve_rows(m_dot)
+            except CompressorChokedError:
+                if self.params.get('choking', 'error') == 'error':
+                    raise
+                limit = self.solve_mass_flow(0)
+                self.m_dot_requested = m_dot
+
         exit_station = self.exit_station()
         self.performance(self.states[exit_station], self.states['0' + exit_station])
+        if limit is not None:
+            self.set_choking(limit.row, self.P_ex_calc)
+            if mode == 'P_N':
+                self.set_performance(self.work, self.inputs['P_ex'])          # same work, lower exit pressure
+        self.inputs['m_dot'] = self.m_dot
         self.update_connectors()
         self.solved = True
 
@@ -646,8 +786,8 @@ class CompressorRadialMeanLine(BaseComponent):
         self.su.set_m_dot(self.m_dot)
         self.ex.reset()
         self.ex.set_fluid(self.su.fluid)
-        self.ex.set_p(self.states[self.exit_station()]['P'])
-        self.ex.set_h(self.states['0' + self.exit_station()]['H'])
+        self.ex.set_p(self.P_ex_calc)
+        self.ex.set_h(self.h_ex)
         self.ex.set_m_dot(self.m_dot)
         self.W.set_W_dot(self.W_dot)
         self.W.set_N_rot(self.inputs['N_rot'])
@@ -655,7 +795,223 @@ class CompressorRadialMeanLine(BaseComponent):
     def print_results(self):
         print("=== Radial compressor ===")
         print(f"  m_dot = {self.m_dot:.4g} kg/s, N = {self.inputs['N_rot']:.0f} rpm")
-        exit_station = self.exit_station()
-        print(f"  P_ex (static, diffuser exit) = {self.states[exit_station]['P']/1e5:.4f} bar, "
-              f"total {self.states['0' + exit_station]['P']/1e5:.4f} bar")
+        print(f"  P_ex (static, diffuser exit) = {self.P_ex_calc/1e5:.4f} bar, total {self.p0_ex_calc/1e5:.4f} bar")
         print(f"  W_dot = {self.W_dot/1e3:.2f} kW, eta_ts = {self.eta_is:.4f}, eta_tt = {self.eta_is_tt:.4f}")
+        if self.choked:
+            print(f"  largest mass flow ({self.choked_row} choked), choking pressure {self.P_ex_choke/1e5:.4f} bar")
+        if self.map_outside:
+            print(f"  outside the map: {self.map_outside}")
+
+    #%% Performance map (2026-12-25)
+
+    def generate_map(self, N_grid, P_su_levels=None, T_su_levels=None, n_points=15, m_min=0.3, n_jobs=-1):
+        """
+        Map of the compressor, loaded in the component and returned (DataFrame). One speed line per speed of N_grid [rpm]
+        and inlet state (P_su_levels [Pa] x T_su_levels [K], default: present inlet state): n_points mass flows from
+        m_min times the largest mass flow to the largest one, closer to each other near choking.
+        m_min is only the start of the lines, not a surge limit (surge is not predicted).
+        To save it: df.to_parquet(path), then load_map(path).
+        """
+        P_su_levels = [self.su.p] if P_su_levels is None else P_su_levels
+        T_su_levels = [self.su.T] if T_su_levels is None else T_su_levels
+        lines = Parallel(n_jobs=n_jobs)(delayed(map_line)(self.su.fluid, self.params, P, T, N, n_points, m_min)
+                                        for P in P_su_levels for T in T_su_levels for N in N_grid)
+        df = pd.DataFrame([point for line in lines for point in line])
+        self.load_map(df)
+        return df
+
+    def load_map(self, df):
+        """df: DataFrame of generate_map, or path of its parquet file."""
+        if not isinstance(df, pd.DataFrame):
+            df = pd.read_parquet(df)
+        self.map = CompressorMap(df)
+
+    def solve_from_map(self):
+        """Same results as the rows, read on the map (states inside the compressor not computed)."""
+        if self.map is None:
+            raise ValueError("no map: call generate_map or load_map first")
+        mode, P, T, rho = self.mode(), self.su.p, self.su.T, self.states['0']['D']
+        if mode != 'M_N':
+            Dh_target = self.isentropic_work(self.inputs['P_ex'])
+
+        # Speed (P_M): the mass flow at P_ex increases with the speed
+        if mode == 'P_M':
+            m_dot = self.inputs['m_dot']
+
+            def flow_error(N):
+                line = self.map.speed_line(P, T, N)
+                return rho*float(line['flow'](line['position'](Dh_target))) - m_dot
+            speeds = np.linspace(*self.map.N_range(P, T), 25)
+            errors = np.array([flow_error(N) for N in speeds])
+            k = np.nonzero(errors[:-1]*errors[1:] <= 0)[0]
+            if len(k) == 0:
+                raise ValueError(f"no speed of the map gives {m_dot:.4g} kg/s at P_ex = "
+                                 f"{self.inputs['P_ex']/1e5:.4g} bar")
+            self.inputs['N_rot'] = brentq(flow_error, speeds[k[0]], speeds[k[0] + 1], xtol=1e-6)
+
+        N = self.inputs['N_rot']
+        self.map_outside = self.map.outside(P, T, N)
+        line = self.map.speed_line(P, T, N)
+
+        # Position t on the speed line: 0 = smallest mass flow of the map, 1 = choking
+        if mode == 'M_N':
+            m_dot = self.inputs['m_dot']
+            m_low, m_high = rho*float(line['flow'](0)), rho*float(line['flow'](1))
+            limited = m_dot > m_high*(1 + 1e-9)
+            if limited and self.params.get('choking', 'error') == 'error':
+                raise CompressorChokedError(self.map.choked_row(P, T, N), m_dot)
+            if m_dot < m_low:
+                raise ValueError(f"{m_dot:.4g} kg/s is below the smallest mass flow of the map ({m_low:.4g} kg/s)")
+            if limited:
+                t, self.m_dot_requested = 1.0, m_dot
+            else:
+                t = brentq(lambda t: rho*float(line['flow'](t)) - min(m_dot, m_high), 0, 1, xtol=1e-12)
+        else:
+            t = line['position'](Dh_target)
+            if t == 0 and Dh_target > float(line['Dh_is'](0))*(1 + 1e-9):
+                raise ValueError(f"P_ex = {self.inputs['P_ex']/1e5:.4g} bar is above the pressures of the map at "
+                                 f"{N:.0f} rpm (smallest mass flow {rho*float(line['flow'](0)):.4g} kg/s)")
+            limited = Dh_target < float(line['Dh_is'](1))
+            if limited and self.params.get('choking', 'limit') == 'error':
+                raise CompressorChokedError(self.map.choked_row(P, T, N), rho*float(line['flow'](1)))
+
+        # Exit pressures from the isentropic enthalpy rises
+        h0, s0 = self.states['0']['H'], self.states['0']['S']
+        self.m_dot = rho*float(line['flow'](t))
+        P_ex = self.property(CP.HmassSmass_INPUTS, h0 + float(line['Dh_is'](t)), s0, 'P')
+        p0_ex = self.property(CP.HmassSmass_INPUTS, h0 + float(line['Dh_is_tt'](t)), s0, 'P')
+        if limited:
+            self.set_choking(self.map.choked_row(P, T, N), P_ex)
+        if limited and mode != 'M_N':
+            P_ex, p0_ex = self.inputs['P_ex'], None
+        self.set_performance(float(line['work'](t)), P_ex, p0_ex)
+        self.inputs['m_dot'] = self.m_dot
+        self.update_connectors()
+        self.solved = True
+
+
+class CompressorMap:
+    """
+    Compressor map at one or several inlet states, read along 'beta lines': position t on each speed line, 0 at the
+    smallest mass flow and 1 at choking. Speed lines are interpolated at the same t (not at the same pressure: the
+    pressure ranges of two speeds may not overlap).
+    Quantities interpolated: m_dot/rho0 [m3/s] (rho0: density of the inlet total state), work [J/kg] and isentropic
+    enthalpy rises to P_ex and p0_ex [J/kg]. They change much less with the inlet state than m_dot and P_ex/P_su,
+    above all near the critical point.
+    Interpolation: PCHIP along t and N_rot, linear in P_su and T_su. Outside the levels: nearest level.
+    left_out: (P_su, T_su, N_rot) of the speed lines not complete, not used.
+    """
+
+    quantities = ('flow', 'work', 'Dh_is', 'Dh_is_tt')
+
+    def __init__(self, df):
+        self.P = np.sort(df['P_su'].unique())
+        self.T = np.sort(df['T_su'].unique())
+        self.t = np.sort(df['t'].unique())
+        self.left_out = []
+        self.levels = {}
+        for (P, T, N), points in df.groupby(['P_su', 'T_su', 'N_rot']):
+            points = points.sort_values('t')
+            if len(points) < len(self.t) or not points['converged'].all():
+                self.left_out.append((P, T, N))
+                continue
+            line = {'N': N, 'row': points['choked_row'].iloc[-1]}
+            for key in self.quantities:
+                line[key] = points[key].to_numpy(float)
+            self.levels.setdefault((P, T), []).append(line)          # groupby: speeds already in increasing order
+
+    def neighbours(self, P, T):
+        """Levels around (P, T): list of (weight, speed lines of the level), linear weights."""
+        def weights(levels, value):
+            value = min(max(value, levels[0]), levels[-1])
+            k = int(np.searchsorted(levels, value))
+            if levels[k] == value:
+                return [(1.0, levels[k])]
+            share = (value - levels[k - 1])/(levels[k] - levels[k - 1])
+            return [(1 - share, levels[k - 1]), (share, levels[k])]
+        result = []
+        for weight_P, level_P in weights(self.P, P):
+            for weight_T, level_T in weights(self.T, T):
+                lines = self.levels.get((level_P, level_T), [])
+                if len(lines) < 2:
+                    raise ValueError(f"map at P_su = {level_P/1e5:.2f} bar, T_su = {level_T:.1f} K: "
+                                     "less than 2 usable speeds")
+                result.append((weight_P*weight_T, lines))
+        return result
+
+    def N_range(self, P, T):
+        """Speeds [rpm] covered by all the levels used at (P, T)."""
+        levels = self.neighbours(P, T)
+        return max(lines[0]['N'] for _, lines in levels), min(lines[-1]['N'] for _, lines in levels)
+
+    def speed_line(self, P, T, N):
+        """Speed line at (P [Pa], T [K], N [rpm]): functions of t 'flow', 'work', 'Dh_is', 'Dh_is_tt', and
+        'position' = t at an isentropic enthalpy rise Dh_is [J/kg] (limited to 0-1)."""
+        N_min, N_max = self.N_range(P, T)
+        N = min(max(N, N_min), N_max)
+        line = {}
+        for key in self.quantities:
+            values = 0
+            for weight, lines in self.neighbours(P, T):
+                speeds = [speed_line['N'] for speed_line in lines]
+                table = np.array([speed_line[key] for speed_line in lines])
+                values = values + weight*PchipInterpolator(speeds, table)(N)
+            line[key] = PchipInterpolator(self.t, values)
+        nodes = line['Dh_is'](self.t)
+
+        def position(Dh_target):
+            if Dh_target <= nodes[-1]:
+                return 1.0
+            # From choking towards the small mass flows: first crossing = stable side of the speed line
+            for k in range(len(self.t) - 1, 0, -1):
+                if nodes[k - 1] >= Dh_target:
+                    return brentq(lambda t: float(line['Dh_is'](t)) - Dh_target, self.t[k - 1], self.t[k], xtol=1e-12)
+            return 0.0
+        line['position'] = position
+        return line
+
+    def choked_row(self, P, T, N):
+        """Row that chokes at the nearest speed of the level with the largest weight."""
+        _, lines = max(self.neighbours(P, T), key=lambda level: level[0])
+        return min(lines, key=lambda speed_line: abs(speed_line['N'] - N))['row']
+
+    def outside(self, P, T, N):
+        """Names of the variables outside the map."""
+        names = []
+        N_min, N_max = self.N_range(P, T)
+        for name, value, low, high in (('P_su', P, self.P[0], self.P[-1]), ('T_su', T, self.T[0], self.T[-1]),
+                                       ('N_rot', N, N_min, N_max)):
+            if not low*(1 - 1e-6) <= value <= high*(1 + 1e-6):
+                names.append(name)
+        return names
+
+
+def map_line(fluid, params, P_su, T_su, N_rot, n_points, m_min):
+    """One speed line of the map: list of points (dict). A point that cannot be computed is kept with converged = False."""
+    comp = CompressorRadialMeanLine()
+    comp.set_parameters(**{**params, 'mode': 'M_N', 'solve_type': 'rows', 'choking': 'error'})
+    comp.set_inputs(fluid=fluid, P_su=P_su, T_su=T_su, N_rot=N_rot)
+    comp.set_inlet(P_su, T_su, fluid)
+    rho0 = comp.states['0']['D']
+    points = []
+    row = ''
+    try:
+        limit = comp.solve_mass_flow(0)
+        m_max, row = comp.m_dot, limit.row
+    except ValueError:
+        m_max = np.nan
+    for t in np.linspace(0, 1, n_points):
+        m_dot = m_max*(1 - (1 - m_min)*(1 - t)**2)
+        point = dict(P_su=P_su, T_su=T_su, N_rot=N_rot, t=t, m_dot=m_dot, choked_row=row, converged=False)
+        points.append(point)
+        if np.isnan(m_max):
+            continue
+        comp.set_inputs(m_dot=m_dot)
+        try:
+            comp.solve()
+        except ValueError:
+            continue
+        point.update(converged=True, P_ex_calc=comp.P_ex_calc, p0_ex_calc=comp.p0_ex_calc, W_dot=comp.W_dot,
+                     eta_is=comp.eta_is, eta_is_tt=comp.eta_is_tt, flow=m_dot/rho0, work=comp.work,
+                     Dh_is=comp.eta_is*comp.work, Dh_is_tt=comp.eta_is_tt*comp.work)
+    return points

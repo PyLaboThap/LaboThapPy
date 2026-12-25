@@ -20,6 +20,9 @@ warnings.filterwarnings("ignore")
 
 class AxialCPMLLossCorrDesign(object):
 
+    # 2026-12-25: minimum thickness rule used by compute_stator_t_max (borrowed from turbine A for the IGV)
+    t_c_min = AxialTurbineMeanLineDesign.t_c_min
+
     def __init__(self, fluid):
         # Inputs
         self.inputs = {}
